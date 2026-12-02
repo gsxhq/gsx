@@ -706,16 +706,17 @@ func (a lspAnalyzer) AnalyzeEphemeralNonBlocking(dir, path string, content []byt
 	return adaptPackageResult(pr), true, nil
 }
 
-// ReferenceScope returns the package dirs, in dir's module, whose shards can
-// hold an occurrence of key: its declaring package and every package that
-// transitively imports it (see codegen.Module.ReferenceScope). gsxOnly keeps
-// only gsx packages.
-func (a lspAnalyzer) ReferenceScope(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]string, error) {
-	m, _, err := a.moduleForDir(dir)
+// ReferenceShards returns the shards of key's reference scope other than dir's
+// own package (see codegen.Module.ReferenceShards). The Module is resolved once
+// for the whole scope: every scope dir belongs to dir's module, and resolving
+// it per dir would re-read go.mod and gsx.toml each time — and a nested
+// gsx.toml would name a different config identity and reopen the Module.
+func (a lspAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	return m.ReferenceScope(key.PackagePath(), gsxOnly)
+	return m.ReferenceShards(abs, key.PackagePath(), gsxOnly)
 }
 
 // PackageSymbolGraph returns the cached symbol-graph shard of the one package
@@ -762,18 +763,6 @@ func (a lspAnalyzer) moduleForDir(dir string) (*codegen.Module, string, error) {
 	return m, abs, nil
 }
 
-// AnalyzeModuleParams returns complete GSX-authored parameter families for
-// semantic rename. Unlike references and workspace symbols, rename cannot use
-// partial module results: an un-analyzable GSX package could contain an omitted
-// invocation, which would make the resulting WorkspaceEdit silently partial.
-//
-// Codegen publishes declarations, semantic body uses, and exact planner-bound
-// invocation attrs independently per package. This method performs the sole
-// module-wide join by the stable semantic key (target package path, component
-// key, ordinal). A ref
-// without a GSX declaration family is intentionally ignored: it belongs to a
-// plain-Go callable or an invalid/non-equivalent GSX family and is not a safe
-// rename target.
 // packageOutcome is one dir's Package result.
 type packageOutcome struct {
 	result *codegen.PackageResult
@@ -792,6 +781,19 @@ func packagesInDependencyOrder(m *codegen.Module, dirs []string) map[string]pack
 	return byDir
 }
 
+// AnalyzeModuleParams returns complete GSX-authored parameter families for
+// semantic rename: every family dir's package declares or references. Unlike
+// references, rename cannot use partial results: an un-analyzable GSX package
+// in a family's scope could contain an omitted invocation, which would make the
+// resulting WorkspaceEdit silently partial, so any analysis error there fails.
+//
+// Codegen publishes declarations, semantic body uses, and exact planner-bound
+// invocation attrs independently per package. This method joins them by the
+// stable semantic key (target package path, component key, ordinal) over each
+// declaring package's reverse closure — the only packages that can invoke it.
+// A ref without a GSX declaration family is intentionally ignored: it belongs
+// to a plain-Go callable or an invalid/non-equivalent GSX family and is not a
+// safe rename target.
 func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp.ComponentParamRenameFact, error) {
 	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
@@ -922,7 +924,7 @@ func sortTokenPositions(positions []token.Position) {
 
 // ModuleSymbols returns every symbol declared in every .gsx package in the
 // module containing dir, for workspace/symbol. It reuses the warm per-root
-// Module (same instance Analyze/AnalyzeModule use) and calls lsp.FileSymbols on
+// Module (the same instance every other method uses) and calls lsp.FileSymbols on
 // each package's parsed files. Un-analyzable dirs are skipped (partial results
 // tolerated). Serialized buffer transitions already updated the warm Module.
 func (a lspAnalyzer) ModuleSymbols(dir string, override map[string][]byte) ([]lsp.Symbol, error) {

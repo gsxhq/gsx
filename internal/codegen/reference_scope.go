@@ -130,6 +130,28 @@ func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, erro
 	return scope, nil
 }
 
+// ReferenceShards returns the shards of every ReferenceScope dir except
+// exclude (the caller's cursor package, whose shard it already holds). A dir
+// that cannot be analyzed contributes nothing: references tolerate a partial
+// answer.
+func (m *Module) ReferenceShards(exclude, importPath string, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+	dirs, err := m.ReferenceScope(importPath, gsxOnly)
+	if err != nil {
+		return nil, err
+	}
+	exclude = filepath.Clean(exclude)
+	shards := make([]*sourceintel.SymbolGraph, 0, len(dirs))
+	for _, dir := range dirs {
+		if dir == exclude {
+			continue
+		}
+		if shard, err := m.PackageShard(dir); err == nil && shard != nil {
+			shards = append(shards, shard)
+		}
+	}
+	return shards, nil
+}
+
 // gsxPackageDirs lists every dir that currently authors .gsx (saved or open),
 // the same facts isGsxPackage answers from.
 func (m *Module) gsxPackageDirs() []string {

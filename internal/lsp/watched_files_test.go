@@ -159,7 +159,7 @@ func (a *watchedFilesAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([
 	return append([]ComponentParamRenameFact(nil), a.renameFacts...), nil
 }
 
-func (a *watchedFilesAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
+func (a *watchedFilesAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	a.moduleCalls++
 	return nil, nil
 }

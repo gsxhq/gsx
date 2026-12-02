@@ -13,7 +13,7 @@ import (
 // the cursor — in any indexed .gsx or .go file, including a component tag
 // name, an `attr=` binding and a `|> pipe` stage — to an ObjectKey; the reply
 // is every reference span of that key in the declaring package and its reverse
-// dependencies (Analyzer.ReferenceScope), plus its definition spans when
+// dependencies (Analyzer.ReferenceShards), plus its definition spans when
 // includeDeclaration is set. Nothing outside that closure can name the object,
 // so the rest of the module is never analyzed. When the cursor's shard does not
 // cover it, the retained per-package index answers same-package requests.
@@ -76,18 +76,11 @@ func (s *Server) referenceSpans(dir, path string, source []byte, off int, gsxOnl
 	if key.IsPackageLocal() {
 		return definitions, references, true
 	}
-	scope, err := s.analyzer.ReferenceScope(dir, key, gsxOnly)
+	shards, err := s.analyzer.ReferenceShards(dir, key, gsxOnly)
 	if err != nil {
 		return definitions, references, true
 	}
-	for _, scopeDir := range scope {
-		if filepath.Clean(scopeDir) == filepath.Clean(dir) {
-			continue // answered by the cursor's shard above
-		}
-		shard, err := s.analyzer.PackageSymbolGraph(scopeDir)
-		if err != nil || shard == nil {
-			continue // an un-analyzable package contributes nothing (partial answer)
-		}
+	for _, shard := range shards {
 		definitions = append(definitions, shard.Definitions(key)...)
 		references = append(references, shard.References(key)...)
 	}

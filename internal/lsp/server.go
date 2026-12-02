@@ -62,12 +62,13 @@ type Analyzer interface {
 	// omitting a path from a later Analyze override map is not that transition,
 	// because analyzers may retain warm per-module state between calls.
 	ClearOverride(path string) (affected []string, err error)
-	// ReferenceScope returns the package dirs, in dir's module, whose symbol
-	// graphs can hold an occurrence of key: the declaring package and its
-	// reverse dependencies. gsxOnly keeps only packages that author .gsx. Used
+	// ReferenceShards returns the package shards (see PackageSymbolGraph), in
+	// dir's module, that can hold an occurrence of key — the declaring package
+	// and its reverse dependencies — except dir's own package, whose shard the
+	// caller already holds. gsxOnly keeps only packages that author .gsx. Used
 	// by find-references; failure is non-fatal (the server answers from the
 	// cursor's package alone).
-	ReferenceScope(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]string, error)
+	ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error)
 	// PackageSymbolGraph returns the symbol graph of the one package in dir — a
 	// gsx package's retained analysis or a Go-only package's index — without
 	// analyzing the rest of the module. The graph is a per-package shard: it is

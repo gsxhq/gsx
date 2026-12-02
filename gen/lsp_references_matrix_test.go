@@ -126,6 +126,12 @@ func writeNavModule(t *testing.T, extras int) *navModule {
 	write("app/helper.go", navHelper)
 	write("cmd/main.go", navMain)
 	write("util/util.go", "package util\n\nfunc U() {}\n")
+	// deep/ is in components' reverse closure (it imports components) and has
+	// its own gsx.toml: a request that resolved the Module per scope dir would
+	// see a different config identity there and reopen it. No request ever
+	// starts in deep/, so only the references scope walk reaches it.
+	write("deep/deep.gsx", "package deep\n\nimport _ \"example.com/nav/components\"\n\ncomponent D() {\n\t<i>d</i>\n}\n")
+	write("deep/gsx.toml", "[lint]\nduplicate-attribute = \"off\"\n")
 	for i := range extras {
 		write(fmt.Sprintf("extra%d/extra%d.gsx", i, i), fmt.Sprintf("package extra%d\n\ncomponent X() {\n\t<i>x</i>\n}\n", i))
 	}
@@ -354,7 +360,8 @@ func TestReferencesNavigationMatrix(t *testing.T) {
 	// Rename's parameter families, asked for first on the cold Module: from
 	// app/ they are the families app declares (Page) or references
 	// (components' Input and Icon), joined over those declaring packages'
-	// reverse closures — components and app. No extraN package is analyzed.
+	// reverse closures — components, app and deep (which imports components,
+	// so it could invoke them). No extraN package is analyzed.
 	t.Run("rename families are scoped to the declaring packages", func(t *testing.T) {
 		facts, err := nav.analyzer.AnalyzeModuleParams(filepath.Dir(nav.paths["page.gsx"]), nil)
 		if err != nil {
@@ -376,8 +383,8 @@ func TestReferencesNavigationMatrix(t *testing.T) {
 		if got, want := slices.Sorted(slices.Values(refs["Input.name"])), []string{at("kit.gsx", "{ name }", 2), at("page.gsx", `name="a"`, 0)}; !slices.Equal(got, want) {
 			t.Fatalf("Input.name refs = %v, want %v", got, want)
 		}
-		if got := nav.counters(t); got.PackageAnalyses != 2 {
-			t.Fatalf("rename analyzed %d gsx packages, want 2 (components, app)", got.PackageAnalyses)
+		if got := nav.counters(t); got.PackageAnalyses != 3 {
+			t.Fatalf("rename analyzed %d gsx packages, want 3 (components, app, deep)", got.PackageAnalyses)
 		}
 	})
 
@@ -440,7 +447,11 @@ func TestReferencesCounterGates(t *testing.T) {
 			s.references(t, "main.go", "components.Input", len("components."))
 		}
 		measure("cold references from a Go-only package", fromGo)
+		warm := nav.module(t)
 		measure("warm repeat", fromGo)
+		if nav.module(t) != warm {
+			t.Fatal("a warm references request reopened the Module")
+		}
 		measure("edit in an unrelated gsx package", func(s *navSession) {
 			s.open("extra0.gsx", nav.files["extra0.gsx"]+"\n")
 			fromGo(s)
@@ -461,11 +472,11 @@ func TestReferencesCounterGates(t *testing.T) {
 	}
 
 	small := scenario(t, 2)
-	// Exact budgets at N. components and app are the only gsx packages in
+	// Exact budgets at N. components, app and deep are the gsx packages in
 	// components' closure; cmd is the cursor's Go-only package. No extraN, and
 	// not util, is ever analyzed.
 	want := []step{
-		{"cold references from a Go-only package", codegen.IndexCounters{PackageAnalyses: 2, GoPackageAnalyses: 1, ShardBuilds: 3}},
+		{"cold references from a Go-only package", codegen.IndexCounters{PackageAnalyses: 3, GoPackageAnalyses: 1, ShardBuilds: 4}},
 		{"warm repeat", codegen.IndexCounters{}},
 		// didOpen analyzes the edited package itself for diagnostics; no shard
 		// the query reads is rebuilt.
@@ -475,9 +486,9 @@ func TestReferencesCounterGates(t *testing.T) {
 		// re-analyzed by didOpen and re-keyed; components' and cmd's shards
 		// survive.
 		{"edit in an in-scope importer", codegen.IndexCounters{PackageAnalyses: 1, ShardBuilds: 1}},
-		// kit.gsx's affected set is components plus its importers app and cmd:
-		// all three are re-analyzed (components by didOpen) and re-keyed.
-		{"edit in the declaring package", codegen.IndexCounters{PackageAnalyses: 2, GoPackageAnalyses: 1, ShardBuilds: 3}},
+		// kit.gsx's affected set is components plus its importers app, deep and
+		// cmd: all four are re-analyzed (components by didOpen) and re-keyed.
+		{"edit in the declaring package", codegen.IndexCounters{PackageAnalyses: 3, GoPackageAnalyses: 1, ShardBuilds: 4}},
 	}
 	if !slices.Equal(small, want) {
 		t.Fatalf("counters at N:\n got %+v\nwant %+v", small, want)

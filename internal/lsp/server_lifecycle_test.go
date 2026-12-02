@@ -30,7 +30,7 @@ func (nilAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package
 	return nil, true, errors.New("not implemented")
 }
 func (nilAnalyzer) ClearOverride(string) ([]string, error) { return nil, nil }
-func (nilAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
+func (nilAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (nilAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

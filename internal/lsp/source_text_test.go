@@ -431,7 +431,7 @@ func (a *authoritativeLocationAnalyzer) Analyze(string, map[string][]byte) (*Pac
 	}
 	return &Package{}, nil
 }
-func (a *authoritativeLocationAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
+func (a *authoritativeLocationAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

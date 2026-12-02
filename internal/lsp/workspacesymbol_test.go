@@ -41,7 +41,7 @@ func (a *wsSymAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Pa
 }
 
 func (a *wsSymAnalyzer) Analyze(string, map[string][]byte) (*Package, error) { return &Package{}, nil }
-func (a *wsSymAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
+func (a *wsSymAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *wsSymAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

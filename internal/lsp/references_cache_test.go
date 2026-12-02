@@ -41,7 +41,8 @@ type moduleRefsAnalyzer struct {
 	// no entry for; graphsByDir is one shard per package directory.
 	moduleGraph *sourceintel.SymbolGraph
 	graphsByDir map[string]*sourceintel.SymbolGraph
-	// scope answers ReferenceScope for every key; scopeErr fails it.
+	// scope is the reference scope ReferenceShards serves for every key;
+	// scopeErr fails it.
 	scope    []string
 	scopeErr error
 	shardErr error
@@ -72,9 +73,24 @@ func (a *moduleRefsAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package,
 func (a *moduleRefsAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
 	return nil, true, errFake
 }
-func (a *moduleRefsAnalyzer) ReferenceScope(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]string, error) {
+
+// ReferenceShards answers from scope, recording each shard it serves in
+// shardDirs exactly as PackageSymbolGraph does.
+func (a *moduleRefsAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
 	a.scopeCalls = append(a.scopeCalls, referenceScopeCall{dir, key, gsxOnly})
-	return a.scope, a.scopeErr
+	if a.scopeErr != nil {
+		return nil, a.scopeErr
+	}
+	var shards []*sourceintel.SymbolGraph
+	for _, scopeDir := range a.scope {
+		if scopeDir == dir {
+			continue
+		}
+		if graph, err := a.PackageSymbolGraph(scopeDir); err == nil && graph != nil {
+			shards = append(shards, graph)
+		}
+	}
+	return shards, nil
 }
 func (a *moduleRefsAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
 	a.shardDirs = append(a.shardDirs, dir)
