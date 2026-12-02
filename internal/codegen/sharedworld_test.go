@@ -278,8 +278,9 @@ func TestPositionResolverSurvivesFsetRebuild(t *testing.T) {
 		}
 	}
 	write("go.mod", "module example.com/x\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n\nreplace github.com/gsxhq/gsx => "+repoRoot+"\n")
-	// helper.go exists in the manifest from the start; overriding a tracked Go
-	// source is what dirties the source inventory and forces the rebuild.
+	// helper.go exists in the manifest from the start; an override that changes
+	// its load header (here, an added import) is what dirties the source
+	// inventory and forces the rebuild. A body-only edit would stay warm.
 	write("components/helper.go", "package components\n\nconst helperTag = \"one\"\n")
 	write("components/card.gsx", "package components\n\ncomponent X(title string) {\n\t<div>{title}{helperTag}</div>\n}\n")
 	write("pages/page.gsx", "package pages\n\nimport \"example.com/x/components\"\n\ncomponent Page() {\n\t<main><components.X title=\"hello\"/></main>\n}\n")
@@ -304,7 +305,7 @@ func TestPositionResolverSurvivesFsetRebuild(t *testing.T) {
 	m.mu.Lock()
 	oldFset := m.fset
 	m.mu.Unlock()
-	m.SetOverride(filepath.Join(root, "components", "helper.go"), []byte("package components\n\nconst helperTag = \"two\"\n"))
+	m.SetOverride(filepath.Join(root, "components", "helper.go"), []byte("package components\n\nimport _ \"strings\"\n\nconst helperTag = \"two\"\n"))
 	if _, err := m.Package(filepath.Join(root, "pages")); err != nil {
 		t.Fatalf("second Package: %v", err)
 	}

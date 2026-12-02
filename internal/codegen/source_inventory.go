@@ -137,9 +137,9 @@ func inspectGsxSourceInventory(path string, source []byte, present bool) (gsxSou
 // changes, or an import addition absent from the published importer, mark the
 // source inventory for an atomic FileSet/importer rebuild at the next analysis.
 // Authored-Go transitions committed by the refresh are handled the same way
-// regardless of caller: an existing active file edit refreshes the retained
-// syntax in place, and anything the bounded fast path cannot prove safe
-// schedules the authoritative cmd/go reload (see refreshDiskSources).
+// regardless of caller: an edit that leaves the file's load header unchanged
+// refreshes the retained syntax in place, and anything the fast path cannot
+// prove safe schedules the authoritative cmd/go reload (see refreshDiskSources).
 // RefreshDiskSources serializes the refresh itself against analysis. Callers
 // that also need invalidation should use RefreshDiskSourcesAndInvalidate so no
 // analysis can observe refreshed saved bytes through stale retained facts.
@@ -278,17 +278,22 @@ func (m *Module) RefreshGoSourcesAndInvalidate(dirs ...string) ([]string, Refres
 	return affected, verdict, nil
 }
 
-// refreshGoSyntaxLocked replaces retained syntax for common existing active
-// file edits. It returns false unless the complete transition can reuse the
-// published cmd/go package selection; a dir whose authored Go files are all
-// byte-unchanged is a trivially safe no-op. Assumes analysisMu and m.mu.
+// refreshGoSyntaxLocked replaces retained syntax for edits to existing
+// authored Go files whose load header is unchanged (sameGoLoadHeader). It
+// returns false unless the complete transition can reuse the published cmd/go
+// package metadata: a file added or removed, a changed header, a parse error,
+// or a package that already carries load errors all need cmd/go. A dir whose
+// authored Go files are all byte-unchanged is a trivially safe no-op, and so is
+// a header-preserving edit to a file cmd/go does not compile. Assumes
+// analysisMu and m.mu.
 //
-// before is the effective (saved+override) helper-Go manifest published by the
-// previous refresh or cold load; the after side is the one this refresh just
-// published. Both are the EFFECTIVE views deliberately: they are the bytes the
-// authoritative packages.Load overlay would carry, so a disk write masked by an
-// open editor override produces no edit here (the override's own transition
-// already marked the reload) instead of installing syntax the world never sees.
+// before is the effective (saved+override) helper-Go manifest whose bytes the
+// retained syntax was parsed from; the after side is the one the caller just
+// published as m.helperGoSourceManifest. Both are the EFFECTIVE views
+// deliberately: they are the bytes the authoritative packages.Load overlay
+// would carry, so a disk write masked by an open editor override produces no
+// edit here instead of installing syntax the world never sees. The override's
+// own transition reaches this function through settleGoOverrides.
 func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []string) bool {
 	after := m.helperGoSourceManifest
 	if before == nil || after == nil || !m.sourceInventoryReady {
@@ -346,57 +351,47 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 				return false
 			}
 		}
-		// The retained package is required only once a byte-changed file needs
-		// its compiled selection; a dir with unchanged authored Go (e.g. a pure
-		// .gsx refresh, or a brand-new GSX dir) must not fail on its absence.
-		pkg, pkgFound := projectSourcePackage{}, false
+		pkg, pkgFound := m.sourcePackages[dir]
 		for path, oldSnapshot := range oldFiles {
 			newSnapshot := newFiles[path]
 			if fileSnapshotEquals(oldSnapshot, newSnapshot) {
 				continue
 			}
-			if !pkgFound {
-				pkg, pkgFound = m.sourcePackages[dir]
-				if !pkgFound {
-					return false
-				}
-				// A prior authoritative load may have published the package with
-				// syntax or metadata errors. Its retained syntax is not a valid
-				// baseline for a warm repair: replacing one file would leave those
-				// errors attached to the package indefinitely. Force cmd/go to
-				// reload the repaired package instead.
-				if len(pkg.metadataErrors) != 0 || len(pkg.invariantErrors) != 0 {
-					return false
-				}
-			}
 			oldSource, oldPresent := oldSnapshot.Source()
 			newSource, newPresent := newSnapshot.Source()
-			if !oldPresent || !newPresent || !sortedContains(pkg.compiledGoFiles, path) {
+			if !oldPresent || !newPresent || !sameGoLoadHeader(oldSource, newSource) {
 				return false
 			}
-			oldFile := pkg.syntaxByFile[path].file
-			if oldFile == nil || oldFile.Name == nil || !equalBuildConstraints(oldSource, newSource) {
+			// The header cmd/go reads is unchanged, so the package's load
+			// metadata is too. A file cmd/go does not compile (a _test.go file,
+			// or one its build constraints exclude) has no retained syntax:
+			// go/packages never parsed it, so there is nothing to swap.
+			if !pkgFound || !sortedContains(pkg.compiledGoFiles, path) {
+				continue
+			}
+			// A prior authoritative load may have published the package with
+			// syntax or metadata errors. Its retained syntax is not a valid
+			// baseline for a warm repair: replacing one file would leave those
+			// errors attached to the package indefinitely. Force cmd/go to
+			// reload the repaired package instead.
+			if len(pkg.metadataErrors) != 0 || len(pkg.invariantErrors) != 0 {
 				return false
 			}
-			newFile, err := parser.ParseFile(m.fset, path, newSource, parser.ParseComments|parser.AllErrors)
-			if err != nil || newFile.Name == nil || newFile.Name.Name != oldFile.Name.Name {
+			old := pkg.syntaxByFile[path]
+			if old.file == nil {
 				return false
 			}
-			imports, ok := parsedImportPaths(newFile)
-			if !ok {
+			// Parse exactly as go/packages does (parsedSourceHashes.parseFile)
+			// and under the name the authoritative load gave this file, so
+			// positions and diagnostics match a fresh load. A parse error would
+			// be a load-time ParseError on the package; leave that to cmd/go.
+			newFile, err := parser.ParseFile(m.fset, old.tokenName, newSource, parser.AllErrors|parser.ParseComments)
+			if err != nil {
 				return false
-			}
-			for _, importPath := range imports {
-				if importPath == "C" {
-					return false
-				}
-				if _, local := m.sourcePackageDirs[importPath]; !local && !m.externalImportPaths[importPath] {
-					return false
-				}
 			}
 			edits = append(edits, syntaxEdit{dir: dir, path: path, source: retainedGoSource{
 				file:      newFile,
-				tokenName: filepath.Clean(path),
+				tokenName: old.tokenName,
 				hash:      sha256.Sum256(newSource),
 			}})
 		}
@@ -408,6 +403,107 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 		m.sourcePackages[edit.dir] = pkg
 	}
 	return true
+}
+
+// goOverrideChangedLocked records an effective authored-Go override transition
+// from SetOverride or ClearOverride. The manifest epoch advances so a cold load
+// that began from the previous bytes retries.
+//
+// With a published world the transition is deferred to settleGoOverrides,
+// which runs before the next analysis under analysisMu: the notification stays
+// cheap, a burst of edits costs one parse, and the swap happens under the same
+// locks as a disk refresh. Before the first load, or with a reload already
+// scheduled, the next cold load reads the override with everything else.
+// Assumes m.mu.
+func (m *Module) goOverrideChangedLocked(path string) {
+	m.sourceManifestEpoch++
+	if !m.sourceInventoryReady || m.goSourceReload || m.helperGoSourceManifest == nil {
+		m.goSourceReload = true
+		m.sourceInventoryDirty = true
+		return
+	}
+	if m.goOverridesPending == nil {
+		m.goOverridesPending = map[string]bool{}
+	}
+	m.goOverridesPending[path] = true
+}
+
+// settleGoOverrides brings the retained world up to date with the pending
+// authored-Go override transitions: it publishes their effective bytes into the
+// helper-Go view and offers them to refreshGoSyntaxLocked. What that refuses —
+// a changed load header, an added or removed file, a parse error — schedules
+// the authoritative reload, exactly as a disk refresh does. SetOverride and
+// ClearOverride already marked each dir dirty, so applyDirty evicts the edited
+// packages and their reverse closure. Assumes analysisMu.
+func (m *Module) settleGoOverrides() {
+	for {
+		m.mu.Lock()
+		if len(m.goOverridesPending) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		// A scheduled reload, or no world to repair, makes the next cold load
+		// the authority for these bytes. The transitions become goSourceReload
+		// rather than being dropped: a reload scheduled for a .gsx reason can be
+		// withdrawn by a concurrent SetOverride before maybeRebuildFset reads
+		// sourceInventoryDirty, and these edits must still reach the world.
+		if m.sourceInventoryDirty || !m.sourceInventoryReady || m.helperGoSourceManifest == nil {
+			m.goOverridesPending = nil
+			m.goSourceReload = true
+			m.sourceInventoryDirty = true
+			m.mu.Unlock()
+			return
+		}
+		before := m.helperGoSourceManifest
+		snapshotEpoch := m.sourceSnapshotEpoch
+		snapshots := make(map[string]sourceview.FileSnapshot, len(m.goOverridesPending))
+		for path := range m.goOverridesPending {
+			snapshots[path] = m.effectiveFileSnapshotLocked(path)
+		}
+		m.mu.Unlock()
+
+		after, err := before.WithFileSnapshots(snapshots)
+
+		m.mu.Lock()
+		if m.sourceSnapshotEpoch != snapshotEpoch || m.helperGoSourceManifest != before {
+			m.mu.Unlock()
+			continue
+		}
+		dirs := make([]string, 0, len(snapshots))
+		for path := range snapshots {
+			dirs = append(dirs, filepath.Dir(path))
+		}
+		m.goOverridesPending = nil
+		if err == nil {
+			m.helperGoSourceManifest = after
+		}
+		if err != nil || !m.refreshGoSyntaxLocked(before, dirs) {
+			m.goSourceReload = true
+			m.sourceInventoryDirty = true
+		}
+		m.mu.Unlock()
+		return
+	}
+}
+
+// effectiveFileSnapshotLocked is the exact state backing absPath: its override,
+// else the saved state frozen when buffer authority began, else the saved
+// manifest. SetOverride and ClearOverride capture the saved state before they
+// record a transition, so a path they record always resolves without a disk
+// read. Assumes m.mu.
+func (m *Module) effectiveFileSnapshotLocked(absPath string) sourceview.FileSnapshot {
+	if src, ok := m.overrides[absPath]; ok {
+		return sourceview.PresentFile(src)
+	}
+	if snapshot, ok := m.savedFileSnapshots[absPath]; ok {
+		return cloneSourceFileSnapshot(snapshot)
+	}
+	if m.savedSourceManifest != nil {
+		if snapshot, ok := m.savedSourceManifest.FileSnapshot(absPath); ok {
+			return snapshot
+		}
+	}
+	return sourceview.AbsentFile()
 }
 
 // authoredGoSnapshots is the helper-Go view of dir minus the caller's excluded
@@ -442,21 +538,57 @@ func sortedContains(paths []string, target string) bool {
 	return index < len(paths) && paths[index] == target
 }
 
-func equalBuildConstraints(left, right []byte) bool {
-	// Directive placement and surrounding blank lines affect whether cmd/go
-	// recognizes a constraint. Keep every constrained-file transition on the
-	// authoritative reload path instead of approximating that selection here.
-	// Detection is the same faithful go/build header parse the variant-family
-	// analysis uses (sourceHasEffectiveBuildConstraint), so a constraint hidden
-	// behind a /* */ block or spelled with legacy tab separators is never
-	// mistaken for an unconstrained file; an invalid header is likewise routed
-	// to the authoritative path.
-	leftConstrained, leftErr := sourceHasEffectiveBuildConstraint(left)
-	if leftErr != nil || leftConstrained {
+// sameGoLoadHeader reports whether an edit from old to new leaves everything
+// cmd/go reads from the file unchanged, so the package's load metadata — file
+// selection, package name, imports, errors — is what a fresh packages.Load
+// would report.
+//
+// go/build reads a Go file only up to the end of its import declarations: the
+// leading comments (build constraints, //go:debug and other directives), the
+// package clause and the imports (go/build/read.go, readGoInfo). The one
+// exception is //go:embed, which it collects from the rest of the file when
+// "embed" is imported. So the rule is byte equality of that header, plus:
+//   - no "embed" import, whose directives live in the body;
+//   - no "C" import, whose cgo preamble cmd/go processes into generated files.
+//
+// Byte equality is deliberately stricter than comparing parsed imports: an
+// import that is already in the loaded world can still change metadata (a new
+// import cycle is a cmd/go error, not a type error), and a constraint's
+// recognition depends on blank lines around it.
+func sameGoLoadHeader(old, new []byte) bool {
+	oldHeader, ok := goLoadHeader(old)
+	if !ok {
 		return false
 	}
-	rightConstrained, rightErr := sourceHasEffectiveBuildConstraint(right)
-	return rightErr == nil && !rightConstrained
+	newHeader, ok := goLoadHeader(new)
+	return ok && bytes.Equal(oldHeader, newHeader)
+}
+
+// goLoadHeader returns the prefix of src that go/build reads (see
+// sameGoLoadHeader). It fails closed: a header that does not parse, or a file
+// whose metadata reaches past the header, reports false.
+func goLoadHeader(src []byte) ([]byte, bool) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", src, parser.ImportsOnly)
+	if err != nil || file.Name == nil {
+		return nil, false
+	}
+	end := file.Name.End()
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*goast.GenDecl)
+		if !ok || gen.Tok != token.IMPORT {
+			break
+		}
+		end = gen.End()
+	}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || path == "C" || path == "embed" {
+			return nil, false
+		}
+	}
+	offset := fset.File(file.Package).Offset(end)
+	return src[:offset], true
 }
 
 func parsedImportPaths(file *goast.File) ([]string, bool) {
@@ -626,28 +758,43 @@ func (m *Module) refreshDiskSources(dirs ...string) (RefreshVerdict, error) {
 		// sourceManifest so a helper-only disk event can stay warm without leaving
 		// direct generation on stale names.
 		m.helperGoSourceManifest = effective
-		// Disk counterpart of the override rule at module.go:443-445: a changed or
+		// Disk counterpart of the override rule (settleGoOverrides): a changed or
 		// added/removed authored .go file invalidates the retained cold world's
 		// types. Paired generated outputs are excluded — the session's own .x.go
 		// writes must never reload.
 		//
-		// The bounded warm fast path gets first refusal on every such change: an
-		// edit confined to files cmd/go has already selected re-parses into the
+		// The warm fast path gets first refusal on every such change: an edit
+		// that leaves the file's load header unchanged re-parses into the
 		// retained FileSet and swaps into the retained package, leaving the world
-		// warm. Only what it refuses — membership changes, build constraints, cgo,
-		// a new import, a package already carrying load errors — falls through to
-		// the authoritative inventory reload.
+		// warm. Only what it refuses — membership changes, a changed header
+		// (package clause, imports, build constraints, directives), cgo, embed,
+		// a parse error, a package already carrying load errors — falls through
+		// to the authoritative inventory reload.
 		//
 		// This runs for every caller, not just the Go-path one: a .gsx save can
 		// land in the same debounce window as a helper edit and commit the
 		// helper's new bytes through this path first, which would make a later
 		// Go-path diff see before==after and keep stale retained syntax forever.
+		//
+		// The effective view also publishes every pending override transition
+		// (settleGoOverrides has not run yet), so those dirs are offered to the
+		// fast path here too: oldHelperGoManifest still holds the bytes their
+		// retained syntax was parsed from.
 		goChanges := goSourceChangesInDirs(saved, refreshed, dirSet)
+		swapPaths := append([]string(nil), goChanges...)
+		for path := range m.goOverridesPending {
+			swapPaths = append(swapPaths, path)
+		}
+		sort.Strings(swapPaths)
+		m.goOverridesPending = nil
 		goChangedPath := ""
 		goReloadScheduled := false
-		if len(goChanges) != 0 {
-			goChangedPath = goChanges[0]
-			if !m.refreshGoSyntaxLocked(oldHelperGoManifest, changedGoDirs(goChanges)) {
+		if len(swapPaths) != 0 {
+			goChangedPath = swapPaths[0]
+			if len(goChanges) != 0 {
+				goChangedPath = goChanges[0]
+			}
+			if !m.refreshGoSyntaxLocked(oldHelperGoManifest, changedGoDirs(swapPaths)) {
 				m.sourceManifestEpoch++
 				m.goSourceReload = true
 				m.sourceInventoryDirty = true

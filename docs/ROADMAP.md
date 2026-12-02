@@ -540,9 +540,13 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   `gsx/stats` request (counters, heap, gopls-bucket latency histograms), the
   seeded synthetic module generator and subprocess harness (`make bench-lsp`,
   `cmd/gsx-lspbench`), and CI counter gates for C1 and C3
-  (`gen/lsp_counter_gate_test.go`). Open: cold first query (module-wide
-  load), `.go` edits still reload the whole world (content-keyed invalidation),
-  cold workspace/symbol, RSS, serial dispatch, progress reporting, cancellation.
+  (`gen/lsp_counter_gate_test.go`). An unsaved `.go` edit that leaves the
+  file's load header (leading comments, package clause, imports) unchanged
+  swaps its syntax in place and re-checks the edited package and its
+  dependants; only a change to what cmd/go reads reloads (C3 for `.go`, gated).
+  Open: cold first query (module-wide load), a `.go` edit through a parse
+  error still reloads, cold workspace/symbol, RSS, serial dispatch, progress
+  reporting, cancellation.
 
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`

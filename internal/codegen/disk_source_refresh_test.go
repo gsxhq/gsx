@@ -348,31 +348,39 @@ func TestRefreshGoSourcesAndInvalidateBeforeInventoryReturnsClosure(t *testing.T
 	}
 }
 
-func TestGoSourceFastPathRejectsBuildConstraintPlacementChanges(t *testing.T) {
-	ignoredLegacyConstraint := []byte("// +build linux\npackage probe\n")
-	activeLegacyConstraint := []byte("// +build linux\n\npackage probe\n")
-	if equalBuildConstraints(ignoredLegacyConstraint, activeLegacyConstraint) ||
-		equalBuildConstraints(activeLegacyConstraint, ignoredLegacyConstraint) {
-		t.Fatal("build-constrained files must use cmd/go selection even when directive text is unchanged")
-	}
-	// go/build recognizes both of these as effective constraints: the directive
-	// after a /* */ block whose text mentions "package", and the legacy form
-	// with tab separators. A line scan that stops at "package " or matches only
-	// the literal "// +build" treats them as unconstrained and keeps the warm
-	// fast path for files cmd/go may deselect.
-	unconstrained := []byte("package probe\n")
-	for name, constrained := range map[string][]byte{
-		"directive after block comment": []byte("/*\npackage probe helpers\n*/\n//go:build windows\n\npackage probe\n"),
-		"tab-separated legacy":          []byte("//\t+build linux\n\npackage probe\n"),
+// TestGoSourceFastPathKeysOnLoadHeader pins the rule that decides whether an
+// authored-Go edit may swap syntax in place: the bytes go/build reads (leading
+// comments, package clause, imports) must be identical, and the file may not
+// import "C" or "embed". Anything else reloads through cmd/go.
+func TestGoSourceFastPathKeysOnLoadHeader(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old, new string
+		warm     bool
+	}{
+		"body edit":             {"package probe\n\nfunc A() {}\n", "package probe\n\nfunc A() { _ = 1 }\n", true},
+		"comment after imports": {"package probe\n\nimport \"fmt\"\n\nvar _ = fmt.Sprint\n", "package probe\n\nimport \"fmt\"\n\n// note\nvar _ = fmt.Sprint\n", true},
+		// The same effective constraint, unchanged, selects the same file.
+		"constrained body edit": {"//go:build linux\n\npackage probe\n\nfunc A() {}\n", "//go:build linux\n\npackage probe\n\nfunc A() { _ = 1 }\n", true},
+		// A blank line decides whether "// +build" is a constraint.
+		"legacy constraint placement": {"// +build linux\npackage probe\n", "// +build linux\n\npackage probe\n", false},
+		"constraint added":            {"package probe\n", "//go:build linux\n\npackage probe\n", false},
+		"go:debug directive":          {"package main\n\nfunc main() {}\n", "//go:debug panicnil=1\n\npackage main\n\nfunc main() {}\n", false},
+		"package clause":              {"package probe\n", "package other\n", false},
+		// Even an import that is already loaded elsewhere can change metadata
+		// (a new import cycle is a cmd/go error, not a type error).
+		"import added":   {"package probe\n", "package probe\n\nimport \"fmt\"\n\nvar _ = fmt.Sprint\n", false},
+		"import renamed": {"package probe\n\nimport \"fmt\"\n\nvar _ = fmt.Sprint\n", "package probe\n\nimport f \"fmt\"\n\nvar _ = f.Sprint\n", false},
+		// //go:embed directives live in the body.
+		"embed body edit": {"package probe\n\nimport _ \"embed\"\n\n//go:embed a.txt\nvar a string\n", "package probe\n\nimport _ \"embed\"\n\n//go:embed b.txt\nvar a string\n", false},
+		"cgo body edit":   {"package probe\n\n// #define X 1\nimport \"C\"\n\nfunc A() {}\n", "package probe\n\n// #define X 1\nimport \"C\"\n\nfunc A() { _ = 1 }\n", false},
+		"broken header":   {"package probe\n", "package probe\n\nimport (\n", false},
+		// A body that does not parse is still the same header to cmd/go; the
+		// compiled-file swap refuses the parse error separately.
+		"body parse error": {"package probe\n\nfunc A() {}\n", "package probe\n\nfunc A( {}\n", true},
 	} {
-		if equalBuildConstraints(constrained, constrained) ||
-			equalBuildConstraints(unconstrained, constrained) ||
-			equalBuildConstraints(constrained, unconstrained) {
-			t.Fatalf("%s: constrained file transition must use cmd/go selection", name)
+		if got := sameGoLoadHeader([]byte(tc.old), []byte(tc.new)); got != tc.warm {
+			t.Errorf("%s: sameGoLoadHeader = %v, want %v", name, got, tc.warm)
 		}
-	}
-	if !equalBuildConstraints(unconstrained, []byte("package probe\n\nfunc probe() {}\n")) {
-		t.Fatal("unconstrained files on both sides must stay on the warm fast path")
 	}
 }
 
