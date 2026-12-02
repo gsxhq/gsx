@@ -107,17 +107,21 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
 
 ### Implementation
 
-- **`gsx/stats`** (`internal/lsp/stats.go`): `{Counters, Server, Memory, Latency, QueueWait}`; params `{"gc": true}` forces a collection before reading the heap. Logged to stderr at shutdown. Counters are process-wide and monotonic, so callers read deltas. Names ending `Retained` are gauges.
-  - `ProjectLoadCalls`, `SharedWorldLoads`/`Hits`/`CoverageFallbacks`: `packages.Load` and the shared world.
-  - `GSXPackagesAnalyzed` (every `analyze`: parse, skeleton, type-check), `GoPackagesChecked` (Go-only packages from source), `DeclarationPackagesChecked` (component-target and renderer declaration checks).
-  - `Invalidations`, `PackagesInvalidated`, `PackagesInvalidatedMax`: retained packages evicted, including the fset rebuild.
+- **`gsx/stats`** (`internal/lsp/stats.go`): `{Counters, Server, Memory, Latency, QueueWait}`; params `{"gc": true}` forces a collection before reading the heap. Logged to stderr at shutdown. Counters are monotonic, so callers read deltas. Names ending `Retained` are gauges.
+  - Process-wide, because no single Module owns the work: `ProjectLoadCalls`, `SharedWorldLoads`/`Hits`/`CoverageFallbacks` (`packages.Load` and the shared world), and the walks.
+  - Per Module (`codegen.IndexCounters`), summed over every Module the server has held; a Module replaced by a `go.mod`, `go.work` or config change keeps its work in the totals:
+    - `GSXPackagesAnalyzed` (every `analyze`: parse, skeleton, type-check, for any purpose) and `IndexedPackageAnalyses` (the subset that builds a retained index);
+    - `GoPackagesChecked` (Go-only packages from source) and `DeclarationPackagesChecked` (component-target and renderer declaration checks);
+    - `ShardBuilds` (index shards built), `ImportGraphBuilds`, `GSXParses`;
+    - `Invalidations`, `PackagesInvalidated`, `PackagesInvalidatedMax`: retained packages evicted, including the fset rebuild;
+    - `EphemeralLockDeclines`: the TryLock declines that can degrade a reply.
   - `ManifestWalks` + `GSXDirWalks` = `ModuleWalks`.
-  - `EphemeralLockDeclines`: the TryLock declines that can degrade a reply.
   - `PackageResultsRetained`, `GoAnalysesRetained`, `TypesPackagesRetained`, `ExternalPackagesRetained`; `Server.RetainedPackages`; `Memory.HeapInuse`.
   - Histograms count every client message. Queue wait starts when the reader decodes a frame; the reader hands frames over an unbuffered channel, so a backlog still in the pipe is invisible server-side (the harness measures it client-side). `$/cancelRequest` is counted; none is honored yet.
 - **Generator** (`internal/lspbench/synth.go`, `gsx-lspbench gen`): presets `S` (20+20), `2S`, `M` (231+256, 3.5 files, 8 hubs, depth 8, one 40-file package, 37k noise files), `L` (4x M). Writes `lspbench.json` probe positions. M's packages import fewer packages than eos's, so its import closures are shallower (11 gsx packages for the edit probe against 53 on eos).
 - **Harness** (`internal/lspbench`, `cmd/gsx-lspbench`, `make bench-lsp`): one subprocess per cold sample (RSS is `ru_maxrss`), one per warm scenario after an untimed pre-warm. Cold samples time `didOpen` plus the query. Warm after-edit samples park the debounce, so they measure the query alone; diagnostics are measured with debounce 0. Output: benchstat lines with counter deltas per op, and a p50/p95 table. External modules take a probe file in the same format.
-- **Counter gates** (`gen/lsp_counter_gate_test.go`): C1 and C3 for `.gsx` edits, equal at S and 2S.
+- **Counter gates** (`gen/lsp_counter_gate_test.go`): C1 and C3 for `.gsx` edits, equal at S and 2S. C5 is gated by `TestReferencesCounterGates` (#285).
+- **What the S-vs-2S check proves.** The shared world is process-wide, so the 2S run inherits S's warm world: 2S reports fewer shared-world loads than a fresh process would, and a regression that scales with the world rather than the module can match at both sizes. The equality catches work that scales with the gsx module; the absolute budgets are what catch regressions.
 
 ### Failing CI without flakiness
 
@@ -228,6 +232,7 @@ First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. E
 - Synthetic: preset M, generator version 2.
 - Machine: Apple Silicon laptop, shared with other sessions. The load average was 10–40 during the runs, so p95 values are inflated; read the p50 values and the counters.
 - Counters are the median delta per operation and were identical across samples unless noted.
+- The C5 rows were re-run after #285 merged, at commit d95a6bbe (20 samples each, same probes). The load average reached 54 during the eos run, so its p95 values, and the workspace/symbol p50, which #285 did not touch, are noisier than the rest. The other rows are from aa14fcc3, before #285.
 
 **eos probes**, described by shape:
 - `.go`→`.gsx`: a Go-only package's route handler calling a component from a gsx package.
@@ -248,9 +253,9 @@ First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. E
 | C3 | definition after `.go` edit | 4.30 / 7.65 s | 726 ms / 1.10 s | 100 / 200 ms | 1 · 9 · 29 · 0; 37 invalidated | **not met**: every authored `.go` edit reloads the project (`packages.Load`) and re-checks the declaring package's closure. Section 4's "~71 ms" was a `.gsx` edit |
 | C4 | cold definition `.go`→`.gsx` | 3.84 / 4.38 s | 1.23 / 1.28 s | 1 / 2 s | 1 · 9 · 29 · 1 | not met |
 | C4 | cold definition `.gsx`→`.gsx` | 4.50 / 5.25 s | 1.24 / 1.79 s | 1 / 2 s | 1 · 53 · 54 · 1 | not met |
-| C5 | references cold / warm | 13.8 / 22.2 s · 10 / 18 ms | 1.73 / 1.91 s · 5.9 / 8.5 ms | warm 200 / 500 ms; cold 2 / 5 s | cold 1 · 231 · 720 · 2 | warm met; cold not met (the whole module) |
-| C5 | rename cold / warm | 11.0 / 18.8 s · 38 / 64 ms | 1.77 / 2.09 s · 12 / 13 ms | same | cold 1 · 231 · 389 · 2 | warm met; cold not met |
-| C5 | workspace/symbol cold / warm | 11.5 / 14.9 s · 23 / 27 ms | 1.77 / 1.91 s · 19 / 22 ms | same | cold 1 · 283 · 389 · 2 | warm met; cold not met |
+| C5 | references cold / warm (after #285) | 11.2 / 13.6 s · 11 / 12 ms | 1.77 / 2.60 s · 6.4 / 7.4 ms | warm 200 / 500 ms; cold 2 / 5 s | cold 1 · 230 · 492 · 1; 284 shards | warm met; cold not met. Before #285: 13.8 / 22.2 s, 1 · 231 · 720 · 2 |
+| C5 | rename cold / warm (after #285) | 10.1 / 17.1 s · 27 / 31 ms | 1.71 / 1.92 s · 6.7 / 7.4 ms | same | cold 1 · 229 · 389 · 1 | warm met; cold not met. Before #285: 11.0 / 18.8 s · 38 / 64 ms, 2 walks |
+| C5 | workspace/symbol cold / warm (after #285) | 13.5 / 28.9 s · 25 / 29 ms | 1.74 / 1.89 s · 16 / 17 ms | same | cold 1 · 283 · 389 · 2 | warm met; cold not met; #285 did not change it. Before #285: 11.5 / 14.9 s |
 | C6 | first diagnostics, cold (debounce 0) | 5.09 / 9.94 s | 1.16 / 1.22 s | 1 / 2 s | 1 · 53 · 54 · 1 | not met (it is the cold load) |
 | C6 | edit to publish (debounce 0) | 217 / 244 ms | 1.8 / 2.6 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
 | C7 | hover issued while cold references runs | 2.36 / 2.69 s | 96 / 101 ms | queue wait 10 / 50 ms | — | **not met**: serial dispatch |
