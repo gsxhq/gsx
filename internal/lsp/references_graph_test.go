@@ -106,6 +106,7 @@ func TestSymbolGraphHandlers(t *testing.T) {
 	})
 
 	t.Run("go definition", func(t *testing.T) {
+		moduleCalls := analyzer.moduleCalls
 		for _, tc := range []struct{ needle, wantFile string }{
 			{"Model{}", "page.gsx"}, // type declared in .gsx
 			// Embedded field: the ident is a field DEFINITION in helper.go and a
@@ -135,6 +136,25 @@ func TestSymbolGraphHandlers(t *testing.T) {
 			if got == nil || filepath.Base(uriToPath(got.URI)) != tc.wantFile {
 				t.Fatalf("%s: definition = %+v, want %s\n%s", tc.needle, got, tc.wantFile, out)
 			}
+		}
+		// Definition is answered by the cursor's package and the declaring
+		// package alone: the whole-module graph is references' cost, not its.
+		if analyzer.moduleCalls != moduleCalls {
+			t.Fatalf("go definition built the whole-module graph %d times", analyzer.moduleCalls-moduleCalls)
+		}
+	})
+
+	t.Run("go definition, declaring package without gsx", func(t *testing.T) {
+		// The cursor resolves, but its declaring package authors no .gsx, so no
+		// .gsx declaration can exist: null, without consulting any declaration.
+		withoutGSX := &moduleRefsAnalyzer{moduleGraph: graph, pkg: pkg, withoutDeclarations: true}
+		off := strings.Index(symbolGraphHelper, "Model{}")
+		out := drive(t, withoutGSX, opened+definitionFrame(9, helperURI, positionForByteOffset(symbolGraphHelper, off, encUTF16))+exitFrame())
+		if got := definitionLocation(t, out, 9); got != nil {
+			t.Fatalf("definition = %+v, want null\n%s", got, out)
+		}
+		if len(withoutGSX.declarationKeys) != 1 || withoutGSX.declarationKeys[0].PackagePath() == "" {
+			t.Fatalf("declaration requests = %q, want the cursor's one key", withoutGSX.declarationKeys)
 		}
 	})
 }

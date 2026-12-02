@@ -26,6 +26,12 @@ func (a fakeAnalyzer) SetOverride(string, []byte) ([]string, error) { return nil
 func (a fakeAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
+func (a fakeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
+func (a fakeAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
 func (a fakeAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }

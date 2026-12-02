@@ -46,6 +46,12 @@ func (a *countingAnalyzer) SetOverride(path string, _ []byte) ([]string, error) 
 func (a *countingAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
+func (a *countingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
+func (a *countingAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
 func (a *countingAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }

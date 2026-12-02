@@ -44,6 +44,12 @@ func (a *wsSymAnalyzer) Analyze(string, map[string][]byte) (*Package, error) { r
 func (a *wsSymAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
+func (a *wsSymAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
+func (a *wsSymAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
 func (a *wsSymAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }

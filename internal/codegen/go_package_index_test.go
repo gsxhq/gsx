@@ -251,3 +251,81 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		}
 	})
 }
+
+// TestDefinitionTargetedPackages pins the two-package definition contract the
+// LSP's .go go-to-definition relies on, on a cold Module so the load count is
+// meaningful: Package on a Go-only dir loads nothing; PackageIndex resolves a
+// cursor in either kind of package; GSXPackageDir admits only packages that
+// author .gsx; and the declaring package's index alone holds the .gsx span.
+func TestDefinitionTargetedPackages(t *testing.T) {
+	root := writeReverseDepModule(t)
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/rd", FilterPkgs: []string{StdImportPath}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdDir, utilDir := filepath.Join(root, "cmd"), filepath.Join(root, "util")
+	for _, dir := range []string{cmdDir, utilDir} {
+		result, err := m.Package(dir)
+		if err != nil || result != nil {
+			t.Fatalf("Package(%s) = %v, %v; want nil, nil for a Go-only dir", filepath.Base(dir), result, err)
+		}
+	}
+	if loads := m.externalLoads(); loads != 0 {
+		t.Fatalf("Package on Go-only dirs ran %d external loads, want 0", loads)
+	}
+
+	mainPath := filepath.Join(root, "cmd", "main.go")
+	index, pkg, err := m.PackageIndex(cmdDir)
+	if err != nil || index == nil {
+		t.Fatalf("PackageIndex(cmd) = %v, %v", index, err)
+	}
+	cursor := sourceintel.NewSymbolGraph()
+	cursor.AddIndex(index, sourceintel.NewKeyer(pkg))
+	declaredIn := func(t *testing.T, selector string) []sourceintel.Span {
+		t.Helper()
+		key, _, ok := cursor.UseAt(mainPath, strings.Index(reverseDepMainSource, selector)+strings.Index(selector, ".")+1)
+		if !ok {
+			t.Fatalf("%s: cursor resolved nothing", selector)
+		}
+		dir, ok := m.GSXPackageDir(key.PackagePath())
+		if !ok {
+			return nil
+		}
+		index, pkg, err := m.PackageIndex(dir)
+		if err != nil || index == nil {
+			t.Fatalf("PackageIndex(%s) = %v, %v", dir, index, err)
+		}
+		declarations := sourceintel.NewSymbolGraph()
+		declarations.AddIndex(index, sourceintel.NewKeyer(pkg))
+		return declarations.Definitions(key)
+	}
+	for _, tc := range []struct{ selector, file string }{
+		{"components.Input", "input.gsx"}, // component
+		{"components.Size", "input.gsx"},  // Go type declared in .gsx
+		{"app.Home", "page.gsx"},          // through a different gsx package
+	} {
+		defs := declaredIn(t, tc.selector)
+		if len(defs) != 1 || filepath.Base(defs[0].Path) != tc.file {
+			t.Errorf("%s definitions = %+v, want one in %s", tc.selector, defs, tc.file)
+		}
+	}
+	if defs := declaredIn(t, "util.U"); defs != nil {
+		t.Errorf("util.U resolved a gsx declaring package: %+v", defs)
+	}
+	for _, importPath := range []string{"example.com/rd/util", "example.com/rd/cmd", "fmt", "example.com/elsewhere"} {
+		if dir, ok := m.GSXPackageDir(importPath); ok {
+			t.Errorf("GSXPackageDir(%q) = %s, want false", importPath, dir)
+		}
+	}
+
+	t.Run("new gsx buffer makes a Go-only dir a gsx package", func(t *testing.T) {
+		m.SetOverride(filepath.Join(utilDir, "badge.gsx"), []byte("package util\n\ncomponent Badge() {\n\t<b>x</b>\n}\n"))
+		if dir, ok := m.GSXPackageDir("example.com/rd/util"); !ok || dir != utilDir {
+			t.Fatalf("GSXPackageDir(util) = %q, %v after a .gsx override", dir, ok)
+		}
+		result, err := m.Package(utilDir)
+		if err != nil || result == nil || result.SourceIndex == nil {
+			t.Fatalf("Package(util) = %v, %v; want an analyzed gsx package", result, err)
+		}
+	})
+}

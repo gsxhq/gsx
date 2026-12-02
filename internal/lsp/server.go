@@ -66,6 +66,15 @@ type Analyzer interface {
 	// returns the merged module-wide symbol graph. Used by find-references;
 	// failure is non-fatal (the server falls back to per-package facts).
 	AnalyzeModule(dir string, override map[string][]byte) (*sourceintel.SymbolGraph, error)
+	// PackageSymbolGraph returns the symbol graph of the one package in dir — a
+	// gsx package's retained analysis or a Go-only package's index — without
+	// analyzing the rest of the module. Used by go-to-definition from a .go
+	// cursor.
+	PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error)
+	// DeclarationSymbolGraph returns the symbol graph of the gsx package that
+	// declares key, in the module containing dir. It returns (nil, nil) when
+	// key's package authors no .gsx source: no .gsx declaration can answer it.
+	DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error)
 	// AnalyzeModuleParams returns complete, exact GSX parameter declarations,
 	// semantic body uses, and invocation facts for rename. It must not return
 	// partial families.
@@ -944,9 +953,10 @@ func sortedUniqueDirs(dirs []string) []string {
 	return out
 }
 
-// analyzeDirsNow refreshes each open directory exactly once. A directory with
+// analyzeDirsNow refreshes each open directory exactly once. A gsx package with
 // only open Go documents is still analyzed so read intelligence stays current,
-// but publishAnalysis deliberately emits no Go diagnostics.
+// but publishAnalysis deliberately emits no Go diagnostics; a Go-only directory
+// analyzes to an empty package.
 func (s *Server) analyzeDirsNow(dirs []string) error {
 	for _, dir := range sortedUniqueDirs(dirs) {
 		if len(s.docs.snapshotDir(dir)) == 0 {

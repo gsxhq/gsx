@@ -1347,11 +1347,17 @@ func (m *Module) companionIndexSkipCount() int {
 // without codegen (Files stays empty; Generate fills it). It populates the
 // FileSets, *types.Info,
 // *types.Package, ExprMap, GSXFiles, and the cross/nav indexes used by the LSP.
+// A dir with no .gsx source is not a gsx package and returns (nil, nil) without
+// loading anything: an editor opening a Go-only file must not pay for the
+// module-wide load.
 func (m *Module) Package(dir string) (*PackageResult, error) {
 	m.analysisMu.Lock()
 	defer m.analysisMu.Unlock()
 	m.maybeRebuildFset()
 	m.applyDirty()
+	if !m.isGsxPackage(dir) {
+		return nil, nil
+	}
 	m.mu.Lock()
 	cached := m.pkgResults[dir]
 	m.mu.Unlock()

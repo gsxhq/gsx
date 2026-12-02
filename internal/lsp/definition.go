@@ -831,13 +831,15 @@ func ctrlDefinitionPos(pkg *Package, node gsxast.Node, exprPos token.Pos, off in
 	return dp, true
 }
 
-// handleGoDefinition answers definition for a cursor in a .go file from the
-// module symbol graph: any dir in the module, a Go-only package that imports a
-// gsx package included. gopls owns .go->.go navigation, so the reply is
-// filtered to .gsx declarations only (filterAuthoredGSX) — otherwise an editor
-// that merges gsx's and gopls' results would show every .go declaration twice.
-// A build-tag variant family has one declaration per variant, so the reply is a
-// []Location picker; a single declaration replies with a plain Location.
+// handleGoDefinition answers definition for a cursor in a .go file. gopls owns
+// .go->.go navigation, so only a .gsx declaration answers (filterAuthoredGSX) —
+// otherwise an editor that merges gsx's and gopls' results would show every .go
+// declaration twice. That makes the answer local: the cursor's own package
+// resolves the symbol, and only the package declaring it can hold the span, so
+// neither the rest of the module nor any package without .gsx source is
+// analyzed. A build-tag variant family has one declaration per variant, so the
+// reply is a []Location picker; a single declaration replies with a plain
+// Location.
 func (s *Server) handleGoDefinition(f frame, path string, sources *requestSourceSnapshot) error {
 	var p textDocumentPositionParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
@@ -851,16 +853,16 @@ func (s *Server) handleGoDefinition(f frame, path string, sources *requestSource
 	dir := filepath.Dir(path)
 	off := byteOffsetForPosition(text, p.Position.Line, p.Position.Character, s.enc)
 
-	graph := s.moduleSymbolGraph(sources, dir)
+	graph, _ := s.analyzer.PackageSymbolGraph(dir)
 	key, found := symbolDefinitionAt(graph, path, source, off)
-	if !found {
-		graph = packageSymbolGraph(s.pkgs[dir])
-		key, found = symbolDefinitionAt(graph, path, source, off)
-	}
 	if !found {
 		return s.reply(f.ID, nil)
 	}
-	locations := appendSpanLocations(nil, sources, filterAuthoredGSX(graph.Definitions(key)))
+	declarations, _ := s.analyzer.DeclarationSymbolGraph(dir, key)
+	if declarations == nil {
+		return s.reply(f.ID, nil)
+	}
+	locations := appendSpanLocations(nil, sources, filterAuthoredGSX(declarations.Definitions(key)))
 	switch len(locations) {
 	case 0:
 		return s.reply(f.ID, nil)

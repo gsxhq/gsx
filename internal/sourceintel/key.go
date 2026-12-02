@@ -3,6 +3,7 @@ package sourceintel
 import (
 	"go/types"
 	"strconv"
+	"strings"
 
 	"golang.org/x/tools/go/types/objectpath"
 )
@@ -19,6 +20,12 @@ import (
 //   - "#<n>" for the Keyer's own package's remaining objects (locals): only
 //     referenced from within that package, so per-Keyer ordinals suffice.
 type ObjectKey string
+
+// PackagePath is the import path of the package that declares the keyed object.
+func (k ObjectKey) PackagePath() string {
+	path, _, _ := strings.Cut(string(k), " ")
+	return path
+}
 
 // Keyer assigns ObjectKeys for one type-checked package's objects. Objects of
 // other packages are keyed too (they are what cross-package references point

@@ -6,6 +6,14 @@ syntax or APIs; a patch bump does not. See
 
 ## Unreleased
 
+- **The language server stays light on `.go` files.** Opening a Go file in a
+  package with no `.gsx` no longer analyzes anything (it loaded and
+  type-checked the whole module). Go-to-definition from a `.go` file checks
+  only the cursor's package and the gsx package declaring the symbol, instead
+  of every package in the module, and stays fast after edits. On a
+  230-package module: opening a file went from 6.5 s to instant, and
+  definition after an edit from 3.4 s to under 0.1 s.
+
 ## v0.5.0 — 2026-11-05
 
 - **Breaking: whitespace beside text renders one space.** A newline between

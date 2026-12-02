@@ -434,6 +434,12 @@ func (a *authoritativeLocationAnalyzer) Analyze(string, map[string][]byte) (*Pac
 func (a *authoritativeLocationAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
 	return a.graph, nil
 }
+func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	return a.graph, nil
+}
+func (a *authoritativeLocationAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	return a.graph, nil
+}
 func (a *authoritativeLocationAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
