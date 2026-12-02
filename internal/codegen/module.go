@@ -157,7 +157,10 @@ type Options struct {
 // call applyDirty at the start of each run: it drops that
 // reverse-reflexive-transitive closure from both type-package caches, then
 // clears dirty. This means only the affected subgraph is re-type-checked;
-// unchanged packages and the warm ext importer stay cached. A configured
+// unchanged packages and the warm ext importer stay cached. An authored-Go
+// override is settled first (settleGoOverrides): an edit that leaves the
+// file's load header unchanged swaps its retained syntax in place, and only
+// a change to what cmd/go reads reloads the world. A configured
 // module-local renderer dir is the intentional exception: its result
 // classification is module-wide, so its declaration/table caches and every
 // retained package analysis are dropped while the ext importer stays warm.
@@ -211,7 +214,8 @@ type Module struct {
 	sourceManifestEpoch       uint64                              // increments when an override or saved-disk refresh changes package/import/path facts used by the cold manifest
 	sourceInventoryReady      bool                                // distinguishes an authoritative empty selection from Bundle/uninitialized mode
 	sourceInventoryDirty      bool                                // source selection or an unpublished import changed; rebuild before the next analysis
-	goSourceReload            bool                                // an effective Go override transition requires the authoritative cold overlay to reload
+	goSourceReload            bool                                // an authored-Go transition changed what cmd/go reads; the authoritative cold overlay must reload
+	goOverridesPending        map[string]bool                     // abs .go paths whose override transition is not yet reflected in helperGoSourceManifest or retained syntax; settled by settleGoOverridesLocked before the next analysis
 	reloadAttribution         reloadAttribution                   // persisted cause of a pending Go-source reload; goSourceReload has no per-path memory of its own. Cleared alongside goSourceReload (module.go landing sites)
 	extLoads                  int                                 // count of external packages.Load calls (observability; test hook)
 	funcTbl                   funcTables                          // lazily built filter-only fmt table (see cachedFuncTables)
@@ -461,9 +465,7 @@ func (m *Module) SetOverride(absPath string, src []byte) []string {
 			m.updateSourceReloadReasonLocked(absPath, newInventoryFact, true)
 		}
 		if strings.HasSuffix(absPath, ".go") && changed {
-			m.sourceManifestEpoch++
-			m.goSourceReload = true
-			m.sourceInventoryDirty = true
+			m.goOverrideChangedLocked(absPath)
 		}
 		m.mu.Unlock()
 		return affected
@@ -551,9 +553,7 @@ func (m *Module) ClearOverride(absPath string) ([]string, error) {
 			m.updateSourceReloadReasonLocked(absPath, newFact, basePresent)
 		}
 		if strings.HasSuffix(absPath, ".go") && changed {
-			m.sourceManifestEpoch++
-			m.goSourceReload = true
-			m.sourceInventoryDirty = true
+			m.goOverrideChangedLocked(absPath)
 		}
 		m.mu.Unlock()
 		if base.State() == sourceview.FileUnreadable {
@@ -848,6 +848,9 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		m.sourceInventoryReady = true
 		m.sourceInventoryDirty = false
 		m.goSourceReload = false
+		// The epoch check above proves every pending transition predates this
+		// load's snapshot, so its syntax and helper view already carry them.
+		m.goOverridesPending = nil
 		m.reloadAttribution = reloadAttribution{}
 		m.fsetBaseline = fset.Base()
 		m.mu.Unlock()
@@ -1265,6 +1268,7 @@ func (m *Module) rendererTableFor(dir string, filterPkgs []string) (rendererTabl
 // growth since the last load exceeds fsetRebuildBytes. A zero threshold disables it.
 // Called at the start of Package/Generate (under analysisMu), before applyDirty.
 func (m *Module) maybeRebuildFset() {
+	m.settleGoOverrides()
 	m.mu.Lock()
 	over := m.sourceInventoryDirty || m.fsetRebuildBytes > 0 && m.fset.Base()-m.fsetBaseline > m.fsetRebuildBytes
 	m.mu.Unlock()
@@ -1304,6 +1308,7 @@ func (m *Module) rebuildFset() {
 	m.sourceInventoryReady = false
 	m.sourceInventoryDirty = false
 	m.goSourceReload = false
+	m.goOverridesPending = nil
 	m.reloadAttribution = reloadAttribution{}
 	m.funcTbl, m.funcTblErr, m.funcTblDone = funcTables{}, nil, false
 	m.rendererPkgs, m.rendererLocal = nil, nil

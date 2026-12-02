@@ -24,6 +24,8 @@ import (
 //     no type-check and no module walk.
 //   - C3: definition after a .gsx edit re-analyzes exactly the edited package,
 //     with no load and no module walk.
+//   - C3 for .go: definition after a body edit to a Go-only package re-checks
+//     that package alone, with no load; an import edit still reloads.
 //
 // Both scenarios must report equal counters at N and 2N packages: they may
 // scale with the edited package, never with the module.
@@ -90,6 +92,28 @@ func TestLSPCounterGates(t *testing.T) {
 			"contentChanges": []map[string]any{{"text": edited}}}})
 		in += definition(6, gsxURI, edited, probes.DefGSXToGSX) // C3
 		in += stats(7)
+		// C3 for .go: a body edit swaps the file's syntax in place; an import
+		// edit changes what cmd/go reads and must reload.
+		defGoURI, defGoText := read(probes.DefGoToGSX.File)
+		goBody := defGoText + "\n// edit-gate\n"
+		goImport := strings.Replace(defGoText, "import (", "import (\n\t_ \"unicode/utf8\"", 1)
+		if goImport == defGoText {
+			t.Fatalf("%s: %s has no import block to edit", preset, probes.DefGoToGSX.File)
+		}
+		change := func(uri string, version int, text string) string {
+			return frame(map[string]any{"method": "textDocument/didChange", "params": map[string]any{
+				"textDocument":   map[string]any{"uri": uri, "version": version},
+				"contentChanges": []map[string]any{{"text": text}}}})
+		}
+		in += open(defGoURI, "go", defGoText)
+		in += definition(8, defGoURI, defGoText, probes.DefGoToGSX) // warms the .go package
+		in += stats(9)
+		in += change(defGoURI, 2, goBody)
+		in += definition(10, defGoURI, goBody, probes.DefGoToGSX)
+		in += stats(11)
+		in += change(defGoURI, 3, goImport)
+		in += definition(12, defGoURI, goImport, probes.DefGoToGSX)
+		in += stats(13)
 		in += frame(map[string]any{"method": "exit"})
 
 		var out, errBuf bytes.Buffer
@@ -123,6 +147,11 @@ func TestLSPCounterGates(t *testing.T) {
 				t.Fatalf("%s: definition #%d = %v, want %s; stderr: %s", preset, id, paths, wantDecl, errBuf.String())
 			}
 		}
+		for _, id := range []int{8, 10, 12} {
+			if paths := lspLocationPaths(t, root, lspTestResponse(t, stream, id).Result); len(paths) != 1 || !strings.HasSuffix(paths[0], ".gsx") {
+				t.Fatalf("%s: definition #%d from .go = %v, want one .gsx declaration; stderr: %s", preset, id, paths, errBuf.String())
+			}
+		}
 		// The warm-up between the windows must really load and analyze, or
 		// the zero budgets above would hold vacuously.
 		if loaded, analyzed := delta(2, 5)["ProjectLoadCalls"], delta(3, 5)["GSXPackagesAnalyzed"]; loaded == 0 || analyzed == 0 {
@@ -148,8 +177,10 @@ func TestLSPCounterGates(t *testing.T) {
 			}
 		}
 		return scenarioCounters{
-			"C1 open Go-only .go":           delta(2, 3),
-			"C3 definition after .gsx edit": delta(5, 7),
+			"C1 open Go-only .go":              delta(2, 3),
+			"C3 definition after .gsx edit":    delta(5, 7),
+			"C3 definition after .go edit":     delta(9, 11),
+			"definition after .go import edit": delta(11, 13),
 		}
 	}
 
@@ -159,9 +190,18 @@ func TestLSPCounterGates(t *testing.T) {
 	want := scenarioCounters{
 		"C1 open Go-only .go":           {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
 		"C3 definition after .gsx edit": {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
+		"C3 definition after .go edit":  {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		// Not a budget to meet but behavior to keep: the reload is the
+		// authoritative answer to a changed import. What it re-analyzes is
+		// the probe's import closure, which the generator draws differently
+		// at S and 2S, so only the load is gated (-1: not gated).
+		"definition after .go import edit": {"ProjectLoadCalls": 1, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 0},
 	}
 	for scenario, budget := range want {
 		for _, k := range gated {
+			if budget[k] < 0 {
+				continue
+			}
 			if small[scenario][k] != budget[k] {
 				t.Errorf("%s at S: %s = %d, want %d", scenario, k, small[scenario][k], budget[k])
 			}
