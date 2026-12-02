@@ -26,20 +26,79 @@ Use Neovim's built-in LSP client for language features.
 
 ### Language server
 
+gsx serves `.gsx` buffers and, in projects that contain `.gsx`, `.go` buffers
+too: go to definition and find references from Go reach `.gsx` declarations
+and usages (see [Language features](#language-features)).
+
 ```lua
 vim.filetype.add({ extension = { gsx = "gsx" } })
 
+-- Whether root contains a .gsx file, skipping node_modules and dot dirs.
+local gsx_roots = {}
+local function has_gsx(root)
+	if gsx_roots[root] == nil then
+		local skip = function(dir)
+			local name = vim.fs.basename(dir)
+			return name ~= "node_modules" and name:sub(1, 1) ~= "."
+		end
+		gsx_roots[root] = false
+		for name, type in vim.fs.dir(root, { depth = math.huge, skip = skip }) do
+			if type == "file" and name:match("%.gsx$") then
+				gsx_roots[root] = true
+				break
+			end
+		end
+	end
+	return gsx_roots[root]
+end
+
 vim.api.nvim_create_autocmd("FileType", {
-	pattern = "gsx",
+	pattern = { "gsx", "go" },
 	callback = function(args)
-		vim.lsp.start({
-			name = "gsx",
-			cmd = { "gsx", "lsp" },
-			root_dir = vim.fs.root(args.buf, { "gsx.toml", "go.mod" }),
-		})
+		local root = vim.fs.root(args.buf, { "gsx.toml", "go.mod" })
+		if not root then
+			return
+		end
+		if vim.bo[args.buf].filetype == "go" and not has_gsx(root) then
+			return -- a pure Go project: gopls alone
+		end
+		vim.lsp.start({ name = "gsx", cmd = { "gsx", "lsp" }, root_dir = root })
 	end,
 })
 ```
+
+### Duplicate locations
+
+gopls reports each `.gsx` usage at its generated line in `<base>.x.go`, and gsx
+reports the same site in `<base>.gsx`, so a location list shows it twice. Hide
+`.x.go` locations that have a `.gsx` sibling; an `.x.go` without one is authored
+source and stays. With [snacks.nvim](https://github.com/folke/snacks.nvim)
+pickers (LazyVim's default), as a lazy.nvim spec:
+
+```lua
+local function hide_generated_xgo(item)
+	local base = item.file and item.file:match("^(.*)%.x%.go$")
+	if base and vim.uv.fs_stat(base .. ".gsx") then
+		return false
+	end
+end
+
+local sources = {}
+for _, name in ipairs({
+	"lsp_definitions",
+	"lsp_declarations",
+	"lsp_implementations",
+	"lsp_references",
+	"lsp_type_definitions",
+}) do
+	sources[name] = { transform = hide_generated_xgo }
+end
+
+return { "folke/snacks.nvim", opts = { picker = { sources = sources } } }
+```
+
+Until gsx answers, a usage it reports is absent rather than shown twice. Other
+pickers and the quickfix list need the same filter.
 
 ### Syntax highlighting
 
@@ -77,6 +136,10 @@ Configure any LSP client with these values:
 For highlighting, use
 [tree-sitter-gsx](https://github.com/gsxhq/tree-sitter-gsx) when your editor
 supports tree-sitter.
+
+To navigate from `.go` files, also start `gsx lsp` for Go buffers in projects
+that contain `.gsx`, and hide `.x.go` locations that have a `.gsx` sibling (see
+[Duplicate locations](#duplicate-locations)).
 
 ## Language features
 
