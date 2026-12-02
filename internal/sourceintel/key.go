@@ -8,8 +8,8 @@ import (
 	"golang.org/x/tools/go/types/objectpath"
 )
 
-// ObjectKey is the stable, cross-analysis identity of a Go object inside the
-// module symbol graph. Two independent type-checks of the same source produce
+// ObjectKey is the stable, cross-analysis identity of a Go object across
+// per-package symbol graphs. Two independent type-checks of the same source produce
 // the same key for the same declaration, which pointer identity does not.
 //
 // Format: "<import path> <path>" where <path> is
@@ -25,6 +25,16 @@ type ObjectKey string
 func (k ObjectKey) PackagePath() string {
 	path, _, _ := strings.Cut(string(k), " ")
 	return path
+}
+
+// IsPackageLocal reports whether k is a per-Keyer "#<n>" key: an object only
+// its own package can reference (a local, or a field of an anonymous struct
+// objectpath cannot address). Such a key names nothing outside the graph whose
+// Keyer minted it, so it is answered from that one graph and never looked up in
+// another — another Keyer numbers its "#n" keys differently.
+func (k ObjectKey) IsPackageLocal() bool {
+	_, path, _ := strings.Cut(string(k), " ")
+	return strings.HasPrefix(path, "#")
 }
 
 // Keyer assigns ObjectKeys for one type-checked package's objects. Objects of

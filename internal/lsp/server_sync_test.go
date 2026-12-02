@@ -23,7 +23,7 @@ type fakeAnalyzer struct {
 func (a fakeAnalyzer) ClearOverride(string) ([]string, error)       { return nil, nil }
 func (a fakeAnalyzer) SetOverride(string, []byte) ([]string, error) { return nil, nil }
 
-func (a fakeAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a fakeAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	return nil, nil
 }
 func (a fakeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

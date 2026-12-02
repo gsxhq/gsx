@@ -43,7 +43,7 @@ func (a *countingAnalyzer) SetOverride(path string, _ []byte) ([]string, error) 
 	return []string{filepath.Dir(path)}, nil
 }
 
-func (a *countingAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *countingAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	return nil, nil
 }
 func (a *countingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

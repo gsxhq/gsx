@@ -106,7 +106,7 @@ func TestSymbolGraphHandlers(t *testing.T) {
 	})
 
 	t.Run("go definition", func(t *testing.T) {
-		moduleCalls := analyzer.moduleCalls
+		scopeCalls := len(analyzer.scopeCalls)
 		for _, tc := range []struct{ needle, wantFile string }{
 			{"Model{}", "page.gsx"}, // type declared in .gsx
 			// Embedded field: the ident is a field DEFINITION in helper.go and a
@@ -139,8 +139,8 @@ func TestSymbolGraphHandlers(t *testing.T) {
 		}
 		// Definition is answered by the cursor's package and the declaring
 		// package alone: the whole-module graph is references' cost, not its.
-		if analyzer.moduleCalls != moduleCalls {
-			t.Fatalf("go definition built the whole-module graph %d times", analyzer.moduleCalls-moduleCalls)
+		if len(analyzer.scopeCalls) != scopeCalls {
+			t.Fatalf("go definition asked for a reference scope %d times", len(analyzer.scopeCalls)-scopeCalls)
 		}
 	})
 

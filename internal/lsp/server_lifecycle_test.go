@@ -30,7 +30,7 @@ func (nilAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package
 	return nil, true, errors.New("not implemented")
 }
 func (nilAnalyzer) ClearOverride(string) ([]string, error) { return nil, nil }
-func (nilAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (nilAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	return nil, nil
 }
 func (nilAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -299,9 +299,6 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	pkg := &Package{}
 	server.pkgs[first] = pkg
 	primeModuleCaches := func() {
-		server.moduleGraph = sourceintel.NewSymbolGraph()
-		server.moduleGraphValid = true
-		server.moduleGraphRoot = first
 		server.moduleParams = []ComponentParamRenameFact{{Name: "param"}}
 		server.moduleParamsValid = true
 		server.moduleParamsDir = first
@@ -312,9 +309,8 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	}
 	assertOnlyNonSymbolCachesInvalidated := func(t *testing.T, wantSymbolModules ...string) {
 		t.Helper()
-		if server.moduleGraph != nil || server.moduleGraphValid || server.moduleGraphRoot != "" ||
-			server.moduleParams != nil || server.moduleParamsValid || server.moduleParamsDir != "" {
-			t.Fatalf("whole-module caches retained: graph=%v/%v/%q params=%v/%v/%q", server.moduleGraph, server.moduleGraphValid, server.moduleGraphRoot, server.moduleParams, server.moduleParamsValid, server.moduleParamsDir)
+		if server.moduleParams != nil || server.moduleParamsValid || server.moduleParamsDir != "" {
+			t.Fatalf("whole-module caches retained: params=%v/%v/%q", server.moduleParams, server.moduleParamsValid, server.moduleParamsDir)
 		}
 		if len(server.moduleSyms) != len(wantSymbolModules) {
 			t.Fatalf("symbol cache modules = %v, want %v", server.moduleSyms, wantSymbolModules)
@@ -366,7 +362,7 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	if !slices.Equal(server.workspaceFolders, beforeFolders) || !slices.Equal(server.workspaceModules, beforeModules) {
 		t.Fatalf("rejected update partially applied: folders=%v modules=%v", server.workspaceFolders, server.workspaceModules)
 	}
-	if !server.workspaceViewValid || !server.moduleGraphValid || !server.moduleParamsValid || len(server.moduleSyms) != 1 || !server.moduleSyms[second].valid {
+	if !server.workspaceViewValid || !server.moduleParamsValid || len(server.moduleSyms) != 1 || !server.moduleSyms[second].valid {
 		t.Fatal("rejected workspace update invalidated whole-module caches")
 	}
 	if server.pkgs[first] != pkg {

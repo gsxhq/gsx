@@ -45,7 +45,7 @@ func (symbolFileAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, er
 func (symbolFileAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
 	return nil, true, errors.New("not implemented")
 }
-func (symbolFileAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (symbolFileAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	return nil, nil
 }
 func (symbolFileAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

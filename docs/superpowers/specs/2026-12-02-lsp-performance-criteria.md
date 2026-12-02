@@ -120,7 +120,7 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
 | C2 warm definition | not isolated | ~80 ms (14 ms `.go`→`.gsx` component) | 50 / 100 ms | marginal; no distribution |
 | C3 definition after edit | 3.4 s | ~71 ms | 100 / 200 ms | met for definition; hover and completion unmeasured |
 | C4 cold first definition | 16–19 s | 6–9 s (4.4 s `.go`→`.gsx`) | 1 / 2 s | 3–9x over; this is the `./...` load |
-| C5 references, rename, symbols | whole-module graph, rebuilt after every edit | unchanged | 200 / 500 ms warm | unmeasured; three separate walks |
+| C5 references, rename, symbols | whole-module graph, rebuilt after every edit | unchanged | 200 / 500 ms warm | references: 15–21 s cold, 7–9 s first after load, 1.5 s after an unrelated edit; scoped shards (#284) bring these to 10 s cold (the load), 0.7–1.0 s first after load, 2–4 ms warm and after a `.gsx` edit; a `.go` edit still costs ~3 s (world reload). Workspace symbols: 12 s cold, 84 ms after an edit |
 | C6 diagnostics | unmeasured | unmeasured | see C6 | unknown |
 | C7 queue wait | up to 19 s | up to 6–9 s | 10 / 50 ms | unbounded; serial loop, no cancellation |
 | C8 RSS idle / peak | 18 MB / 3.2 GB | 19 MB / 2.5 GB | 50 MB / 600 MB steady | about 4x; nothing is evicted |

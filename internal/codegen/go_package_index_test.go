@@ -86,37 +86,89 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		t.Fatalf("expected re-analysis after dependency invalidation, count %d → %d", before, m.goPackageAnalysisCount())
 	}
 
-	t.Run("module graph", func(t *testing.T) {
-		g, err := m.SymbolGraph([]string{filepath.Join(root, "components"), filepath.Join(root, "app")})
+	t.Run("reference scope", func(t *testing.T) {
+		base := func(dirs []string) []string {
+			out := make([]string, len(dirs))
+			for i, dir := range dirs {
+				out[i] = filepath.Base(dir)
+			}
+			return out
+		}
+		for _, tc := range []struct {
+			importPath string
+			gsxOnly    bool
+			want       string
+		}{
+			// The declaring package and every transitive importer; util imports
+			// nothing and is never in a closure it does not belong to.
+			{"example.com/rd/components", false, "app cmd components"},
+			{"example.com/rd/components", true, "app components"},
+			{"example.com/rd/app", false, "app cmd"},
+			{"example.com/rd/util", false, "cmd util"},
+			{"example.com/rd/util", true, ""},
+			// Not a main-module package: every gsx package plus the Go-only
+			// packages that reach one — the old whole-module coverage.
+			{"fmt", false, "app cmd components"},
+			{"fmt", true, "app components"},
+		} {
+			dirs, err := m.ReferenceScope(tc.importPath, tc.gsxOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(base(dirs), " "); got != tc.want {
+				t.Errorf("ReferenceScope(%s, gsxOnly=%v) = %q, want %q", tc.importPath, tc.gsxOnly, got, tc.want)
+			}
+		}
+
+		// The union of the scope's shards is the reference set.
+		inputGSX := filepath.Join(root, "components", "input.gsx")
+		components, err := m.PackageShard(filepath.Join(root, "components"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputGSX := filepath.Join(root, "components", "input.gsx")
-		inputSrc := reverseDepInputSource
-		key, _, ok := g.At(inputGSX, strings.Index(inputSrc, "Input"))
+		key, _, ok := components.At(inputGSX, strings.Index(reverseDepInputSource, "Input"))
 		if !ok || string(key) != "example.com/rd/components Input" {
 			t.Fatalf("Input key = %q %v", key, ok)
 		}
+		dirs, err := m.ReferenceScope(key.PackagePath(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
 		byFile := map[string]int{}
-		for _, s := range g.References(key) {
-			byFile[filepath.Base(s.Path)]++
+		for _, dir := range dirs {
+			shard, err := m.PackageShard(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range shard.References(key) {
+				byFile[filepath.Base(s.Path)]++
+			}
 		}
 		if byFile["page.gsx"] != 1 || byFile["main.go"] != 1 {
 			t.Fatalf("Input refs = %v; want page.gsx tag + main.go value", byFile)
 		}
-		// main.go cursor → definitions in .gsx
-		mainKey, _, ok := g.At(mainPath, strings.Index(src, "components.Size")+11)
+		// main.go cursor → definitions in .gsx, through the declaring shard.
+		cmd, err := m.PackageShard(dirs[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sizeKey, _, ok := cmd.At(mainPath, strings.Index(src, "components.Size")+11)
 		if !ok {
 			t.Fatal("main.go Size cursor missed")
 		}
-		defs := g.Definitions(mainKey)
-		if len(defs) != 1 || filepath.Base(defs[0].Path) != "input.gsx" {
+		if defs := components.Definitions(sizeKey); len(defs) != 1 || filepath.Base(defs[0].Path) != "input.gsx" {
 			t.Fatalf("Size defs = %+v", defs)
 		}
-		// Home type: def in page.gsx, ref in main.go
-		homeKey, _, _ := g.At(mainPath, strings.Index(src, "app.Home")+4)
-		if d := g.Definitions(homeKey); len(d) != 1 || filepath.Base(d[0].Path) != "page.gsx" {
-			t.Fatalf("Home defs = %+v", d)
+
+		// A shard is cached with its analysis: a second request is the same
+		// instance and builds nothing.
+		before := m.IndexCounters()
+		again, err := m.PackageShard(filepath.Join(root, "components"))
+		if err != nil || again != components {
+			t.Fatalf("PackageShard rebuilt a cached shard: %p vs %p, %v", again, components, err)
+		}
+		if after := m.IndexCounters(); after != before {
+			t.Fatalf("cached shard read moved counters %+v → %+v", before, after)
 		}
 	})
 

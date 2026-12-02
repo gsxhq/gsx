@@ -159,11 +159,12 @@ func (a *watchedFilesAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([
 	return append([]ComponentParamRenameFact(nil), a.renameFacts...), nil
 }
 
-func (a *watchedFilesAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *watchedFilesAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	a.moduleCalls++
 	return nil, nil
 }
 func (a *watchedFilesAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	a.moduleCalls++
 	return nil, nil
 }
 func (a *watchedFilesAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {

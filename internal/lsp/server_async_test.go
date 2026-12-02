@@ -71,7 +71,7 @@ func (a *overrideLifetimeAnalyzer) AnalyzeEphemeralNonBlocking(string, string, [
 	return nil, true, errors.New("not implemented")
 }
 
-func (a *overrideLifetimeAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *overrideLifetimeAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	return nil, nil
 }
 func (a *overrideLifetimeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -117,7 +117,7 @@ func (a *blockingAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (
 	return nil, true, errors.New("not implemented")
 }
 
-func (a *blockingAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *blockingAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
 	return nil, nil
 }
 func (a *blockingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {

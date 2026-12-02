@@ -28,24 +28,33 @@ import (
 // fallback path in handleReferences.
 var errFake = errors.New("module error")
 
-// moduleRefsAnalyzer is a test double that counts AnalyzeModule calls and
-// returns configurable results. Analyze returns pkg when set, else an empty
-// Package so s.pkgs[dir] is populated after didOpen.
+// moduleRefsAnalyzer is a test double serving per-package shards and a
+// configurable reference scope, and recording every shard it is asked for —
+// the counter the scoping gates assert on. Analyze returns pkg when set, else
+// an empty Package so s.pkgs[dir] is populated after didOpen.
 type moduleRefsAnalyzer struct {
-	moduleCalls int
 	// declarationKeys records every DeclarationSymbolGraph request;
 	// withoutDeclarations answers each as a package that authors no .gsx.
 	declarationKeys     []sourceintel.ObjectKey
 	withoutDeclarations bool
-	moduleGraph         *sourceintel.SymbolGraph
-	// graphsByDir answers AnalyzeModule per requested directory, standing in for
-	// a workspace whose modules each have their own graph. moduleGraph answers
-	// any directory it has no entry for.
+	// moduleGraph answers PackageSymbolGraph for any directory graphsByDir has
+	// no entry for; graphsByDir is one shard per package directory.
+	moduleGraph *sourceintel.SymbolGraph
 	graphsByDir map[string]*sourceintel.SymbolGraph
-	moduleDirs  []string
-	moduleErr   error
-	pkg         *Package
-	overrides   []map[string][]byte
+	// scope answers ReferenceScope for every key; scopeErr fails it.
+	scope    []string
+	scopeErr error
+	shardErr error
+	pkg      *Package
+
+	shardDirs  []string // every PackageSymbolGraph request, in order
+	scopeCalls []referenceScopeCall
+}
+
+type referenceScopeCall struct {
+	dir     string
+	key     sourceintel.ObjectKey
+	gsxOnly bool
 }
 
 func (a *moduleRefsAnalyzer) ClearOverride(string) ([]string, error)       { return nil, nil }
@@ -63,24 +72,16 @@ func (a *moduleRefsAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package,
 func (a *moduleRefsAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
 	return nil, true, errFake
 }
-func (a *moduleRefsAnalyzer) AnalyzeModule(dir string, overrides map[string][]byte) (*sourceintel.SymbolGraph, error) {
-	a.moduleCalls++
-	a.moduleDirs = append(a.moduleDirs, dir)
-	captured := make(map[string][]byte, len(overrides))
-	for path, source := range overrides {
-		captured[path] = append([]byte(nil), source...)
-	}
-	a.overrides = append(a.overrides, captured)
-	if graph, ok := a.graphsByDir[dir]; ok {
-		return graph, a.moduleErr
-	}
-	return a.moduleGraph, a.moduleErr
+func (a *moduleRefsAnalyzer) ReferenceScope(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]string, error) {
+	a.scopeCalls = append(a.scopeCalls, referenceScopeCall{dir, key, gsxOnly})
+	return a.scope, a.scopeErr
 }
 func (a *moduleRefsAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
+	a.shardDirs = append(a.shardDirs, dir)
 	if graph, ok := a.graphsByDir[dir]; ok {
-		return graph, a.moduleErr
+		return graph, a.shardErr
 	}
-	return a.moduleGraph, a.moduleErr
+	return a.moduleGraph, a.shardErr
 }
 func (a *moduleRefsAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	a.declarationKeys = append(a.declarationKeys, key)
@@ -245,55 +246,8 @@ func exitFrame() string {
 	return jsonFrame(map[string]any{"jsonrpc": "2.0", "method": "exit"})
 }
 
-// TestReferencesCacheInvalidation verifies the whole-module index is rebuilt
-// after a document mutation and reused when no mutation has occurred.
-func TestReferencesCacheInvalidation(t *testing.T) {
-	uri := "file:///m/a.gsx"
-	text := "package x\n\ncomponent Card() {\n\t<div/>\n}\n"
-	// Two references with no change between → one AnalyzeModule call (cached).
-	a := &moduleRefsAnalyzer{moduleGraph: nil} // nil result is valid (cached)
-	frames := initFrame() + didOpenFrame(uri, text) +
-		refsFrame(2, uri, 2, 10) + refsFrame(3, uri, 2, 10) + exitFrame()
-	drive(t, a, frames)
-	if a.moduleCalls != 1 {
-		t.Fatalf("cached: want 1 AnalyzeModule call, got %d", a.moduleCalls)
-	}
-
-	// A didChange between two references → two AnalyzeModule calls (invalidated).
-	a2 := &moduleRefsAnalyzer{}
-	frames2 := initFrame() + didOpenFrame(uri, text) +
-		refsFrame(2, uri, 2, 10) + didChangeFrame(uri, text+"\n") +
-		refsFrame(3, uri, 2, 10) + exitFrame()
-	drive(t, a2, frames2)
-	if a2.moduleCalls != 2 {
-		t.Fatalf("invalidated: want 2 AnalyzeModule calls, got %d", a2.moduleCalls)
-	}
-}
-
-func TestReferencesAnalysisUsesCapturedRequestOverrides(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "page.gsx")
-	uri := pathToURI(path)
-	const captured = "package page\ncomponent Card() {}\n"
-	const changed = "package page\ncomponent Changed() {}\n"
-	analyzer := &moduleRefsAnalyzer{}
-	server := &Server{analyzer: analyzer, docs: newDocStore()}
-	server.docs.open(uri, captured, 1)
-	sources := server.sourceSnapshot()
-
-	server.docs.update(uri, changed, 2)
-	server.refreshModuleGraph(sources, dir)
-
-	if len(analyzer.overrides) != 1 {
-		t.Fatalf("AnalyzeModule override calls = %d, want 1", len(analyzer.overrides))
-	}
-	if got := string(analyzer.overrides[0][path]); got != captured {
-		t.Fatalf("AnalyzeModule override = %q, want captured request source %q", got, captured)
-	}
-}
-
-// TestReferencesFallbackOnModuleError verifies that when AnalyzeModule returns
-// an error, handleReferences falls back to the retained single-package index:
+// TestReferencesFallbackOnModuleError verifies that when the cursor package's
+// shard cannot be built, handleReferences falls back to the retained single-package index:
 // the same-package reference in the sibling file is still reported.
 func TestReferencesFallbackOnModuleError(t *testing.T) {
 	dir := t.TempDir()
@@ -307,8 +261,8 @@ func TestReferencesFallbackOnModuleError(t *testing.T) {
 		}
 	}
 	a := &moduleRefsAnalyzer{
-		moduleErr: errFake,
-		pkg:       synthPackage(t, "x", map[string]string{declPath: declSource, refPath: refSource}),
+		shardErr: errFake,
+		pkg:      synthPackage(t, "x", map[string]string{declPath: declSource, refPath: refSource}),
 	}
 	uri := pathToURI(declPath)
 	declOffset := strings.Index(declSource, "Card")
@@ -323,16 +277,15 @@ func TestReferencesFallbackOnModuleError(t *testing.T) {
 	if len(locations) != 1 || locations[0] != want {
 		t.Fatalf("fallback references = %+v, want [%+v]\n%s", locations, want, out)
 	}
-	if a.moduleCalls == 0 {
-		t.Fatal("AnalyzeModule was never attempted before the fallback")
+	if len(a.shardDirs) == 0 {
+		t.Fatal("the cursor package's shard was never requested before the fallback")
 	}
 }
 
-// TestReferencesModuleGraphIsKeyedByModule pins that the single cached module
-// graph belongs to one module: a request in a second go.work module is a cache
-// miss that gets its OWN graph, instead of being served the first module's
-// graph (whose MatchesSource guard would fail and silently degrade the answer
-// to the per-package index).
+// TestReferencesModuleGraphIsKeyedByModule pins that a request in a second
+// go.work module is answered from that module's own package shard, never from
+// the first module's (whose MatchesSource guard would fail and silently
+// degrade the answer to the per-package index).
 func TestReferencesModuleGraphIsKeyedByModule(t *testing.T) {
 	root := t.TempDir()
 	first := writeWorkspaceSymbolModule(t, filepath.Join(root, "first"))
@@ -357,8 +310,8 @@ func TestReferencesModuleGraphIsKeyedByModule(t *testing.T) {
 		refsFrame(3, pathToURI(secondPath), secondCursor.Line, secondCursor.Character)+
 		exitFrame())
 
-	if a.moduleCalls != 2 {
-		t.Fatalf("AnalyzeModule calls = %d (dirs %v), want one per module", a.moduleCalls, a.moduleDirs)
+	if want := []string{first, second}; !slices.Equal(a.shardDirs, want) {
+		t.Fatalf("shard requests = %v, want each module's own package %v", a.shardDirs, want)
 	}
 	firstUse := strings.Index(firstSource, "_ = Card") + len("_ = ")
 	wantFirst := Location{URI: pathToURI(firstPath), Range: rangeForSpan(firstSource, firstUse, firstUse+len("Card"), encUTF16)}
@@ -369,5 +322,161 @@ func TestReferencesModuleGraphIsKeyedByModule(t *testing.T) {
 	wantSecond := Location{URI: pathToURI(secondPath), Range: rangeForSpan(secondSource, secondUse, secondUse+len("Panel"), encUTF16)}
 	if locations := referenceLocations(t, out, 3); len(locations) != 1 || locations[0] != wantSecond {
 		t.Fatalf("second-module references = %+v, want [%+v]\n%s", locations, wantSecond, out)
+	}
+}
+
+// writeSources writes each path's source to disk (locations are encoded from
+// the authoritative source a request reads, open or saved).
+func writeSources(t *testing.T, files map[string]string) {
+	t.Helper()
+	for path, source := range files {
+		if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func locationFiles(locations []Location) []string {
+	files := make([]string, 0, len(locations))
+	for _, location := range locations {
+		files = append(files, filepath.Base(uriToPath(location.URI)))
+	}
+	slices.Sort(files)
+	return files
+}
+
+// TestReferencesReadOnlyTheReferenceScope is the C5 counter gate at the
+// handler: a references request reads the cursor package's shard, asks for the
+// key's reference scope once, and reads exactly the scope's shards — a package
+// outside the scope is never asked for, however many the module has.
+func TestReferencesReadOnlyTheReferenceScope(t *testing.T) {
+	root := t.TempDir()
+	declDir, userDir, otherDir := filepath.Join(root, "decl"), filepath.Join(root, "user"), filepath.Join(root, "other")
+	for _, dir := range []string{declDir, userDir, otherDir} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	declPath := filepath.Join(declDir, "card.gsx")
+	declSource := "package x\n\nfunc Card() {}\n\nfunc self() { _ = Card }\n"
+	// The importer's shard is a second check of the same package path, so its
+	// occurrences carry the declaring package's (Keyer-independent) key.
+	userPath := filepath.Join(userDir, "page.gsx")
+	userSource := "package x\n\nfunc Card() {}\n\nfunc page() { _ = Card; _ = Card }\n"
+	otherPath := filepath.Join(otherDir, "other.gsx")
+	otherSource := "package x\n\nfunc Card() {}\n\nfunc other() { _ = Card }\n"
+	userGoPath := filepath.Join(declDir, "use.go")
+	userGoSource := "package x\n\nfunc use() { _ = Card }\n"
+	writeSources(t, map[string]string{declPath: declSource, userPath: userSource, otherPath: otherSource, userGoPath: userGoSource})
+
+	newAnalyzer := func() *moduleRefsAnalyzer {
+		return &moduleRefsAnalyzer{
+			graphsByDir: map[string]*sourceintel.SymbolGraph{
+				declDir:  synthGraph(t, "x", map[string]string{declPath: declSource, userGoPath: userGoSource}),
+				userDir:  synthGraph(t, "x", map[string]string{userPath: userSource}),
+				otherDir: synthGraph(t, "x", map[string]string{otherPath: otherSource}),
+			},
+			scope: []string{declDir, userDir},
+		}
+	}
+
+	t.Run("gsx cursor", func(t *testing.T) {
+		a := newAnalyzer()
+		cursor := positionForByteOffset(declSource, strings.Index(declSource, "Card"), encUTF16)
+		out := drive(t, a, initFrame()+didOpenFrame(pathToURI(declPath), declSource)+
+			refsFrameDecl(2, pathToURI(declPath), cursor.Line, cursor.Character, true)+exitFrame())
+		if want := []string{declDir, userDir}; !slices.Equal(a.shardDirs, want) {
+			t.Fatalf("shard requests = %v, want the cursor package then the scope %v", a.shardDirs, want)
+		}
+		if len(a.scopeCalls) != 1 || a.scopeCalls[0].key != "x Card" || a.scopeCalls[0].gsxOnly {
+			t.Fatalf("scope calls = %+v, want one for x Card covering Go packages too", a.scopeCalls)
+		}
+		// Declaration + same-package use + .go use in the declaring package, then
+		// the importer's two uses (and its own decl of the same key, as a second
+		// check of the package would report).
+		want := []string{"card.gsx", "card.gsx", "page.gsx", "page.gsx", "page.gsx", "use.go"}
+		if got := locationFiles(referenceLocations(t, out, 2)); !slices.Equal(got, want) {
+			t.Fatalf("references = %v, want %v\n%s", got, want, out)
+		}
+	})
+
+	t.Run("go cursor asks for gsx packages only", func(t *testing.T) {
+		a := newAnalyzer()
+		cursor := positionForByteOffset(userGoSource, strings.Index(userGoSource, "Card"), encUTF16)
+		out := drive(t, a, initFrame()+didOpenFrame(pathToURI(userGoPath), userGoSource)+
+			refsFrame(2, pathToURI(userGoPath), cursor.Line, cursor.Character)+exitFrame())
+		if len(a.scopeCalls) != 1 || !a.scopeCalls[0].gsxOnly {
+			t.Fatalf("scope calls = %+v, want one gsxOnly request from a .go cursor", a.scopeCalls)
+		}
+		if slices.Contains(a.shardDirs, otherDir) {
+			t.Fatalf("shard requests %v reached a package outside the scope", a.shardDirs)
+		}
+		want := []string{"card.gsx", "page.gsx", "page.gsx"}
+		if got := locationFiles(referenceLocations(t, out, 2)); !slices.Equal(got, want) {
+			t.Fatalf("references = %v, want %v (.gsx only)\n%s", got, want, out)
+		}
+	})
+
+	t.Run("scope failure answers from the cursor package", func(t *testing.T) {
+		a := newAnalyzer()
+		a.scopeErr = errFake
+		cursor := positionForByteOffset(declSource, strings.Index(declSource, "Card"), encUTF16)
+		out := drive(t, a, initFrame()+didOpenFrame(pathToURI(declPath), declSource)+
+			refsFrame(2, pathToURI(declPath), cursor.Line, cursor.Character)+exitFrame())
+		if want := []string{declDir}; !slices.Equal(a.shardDirs, want) {
+			t.Fatalf("shard requests = %v, want %v", a.shardDirs, want)
+		}
+		want := []string{"card.gsx", "use.go"}
+		if got := locationFiles(referenceLocations(t, out, 2)); !slices.Equal(got, want) {
+			t.Fatalf("references = %v, want %v\n%s", got, want, out)
+		}
+	})
+}
+
+// TestReferencesPackageLocalKeyStaysInItsShard pins the "#n" rule: a key the
+// cursor's shard minted for an object objectpath cannot address (here a local
+// and a field of an anonymous struct) is numbered by that shard's Keyer. It is
+// answered from that one shard — no reference scope is requested and no other
+// shard is read, even one of the same package path whose own Keyer gave "#0"
+// and "#1" to different objects.
+func TestReferencesPackageLocalKeyStaysInItsShard(t *testing.T) {
+	dir, otherDir := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "page.gsx")
+	source := "package x\n\nfunc f() {\n\tv := struct{ Hue string }{}\n\t_ = v.Hue\n\t_ = v\n}\n"
+	otherPath := filepath.Join(otherDir, "page.gsx")
+	otherSource := "package x\n\nfunc g() {\n\tw := struct{ Tone string }{}\n\t_ = w.Tone\n\t_ = w\n}\n"
+	writeSources(t, map[string]string{path: source, otherPath: otherSource})
+	a := &moduleRefsAnalyzer{
+		graphsByDir: map[string]*sourceintel.SymbolGraph{
+			dir:      synthGraph(t, "x", map[string]string{path: source}),
+			otherDir: synthGraph(t, "x", map[string]string{otherPath: otherSource}),
+		},
+		scope: []string{dir, otherDir},
+	}
+	for id, needle := range map[int]string{2: "v.Hue", 3: "Hue string"} {
+		offset := strings.Index(source, needle)
+		if needle == "v.Hue" {
+			offset += len("v.")
+		}
+		cursor := positionForByteOffset(source, offset, encUTF16)
+		out := drive(t, a, initFrame()+didOpenFrame(pathToURI(path), source)+
+			refsFrameDecl(id, pathToURI(path), cursor.Line, cursor.Character, true)+exitFrame())
+		locations := referenceLocations(t, out, id)
+		if len(locations) != 2 {
+			t.Fatalf("%s: references = %+v, want the field's declaration and its one use\n%s", needle, locations, out)
+		}
+		for _, location := range locations {
+			if uriToPath(location.URI) != path {
+				t.Fatalf("%s: a package-local key leaked into another shard: %+v", needle, location)
+			}
+		}
+	}
+	if len(a.scopeCalls) != 0 {
+		t.Fatalf("a package-local key asked for a reference scope: %+v", a.scopeCalls)
+	}
+	for _, requested := range a.shardDirs {
+		if requested != dir {
+			t.Fatalf("a package-local key read another package's shard: %v", a.shardDirs)
+		}
 	}
 }

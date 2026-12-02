@@ -384,6 +384,7 @@ func (m *Module) invalidateConfiguredSourceStateLocked() {
 	m.configuredDeclTypes = map[string]*types.Package{}
 	m.pkgResults = map[string]*PackageResult{}
 	m.goPkgAnalyses = map[string]*goPackageAnalysis{}
+	m.importDirs = nil
 }
 
 // invalidateLocked drops the reverse-closure of ordinary dirs from pkgTypes and
@@ -409,6 +410,7 @@ func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 		delete(m.configuredDeclTypes, d)
 		delete(m.pkgResults, d)
 		delete(m.goPkgAnalyses, d)
+		delete(m.importDirs, d)
 	}
 	return scope.sorted()
 }

@@ -706,49 +706,31 @@ func (a lspAnalyzer) AnalyzeEphemeralNonBlocking(dir, path string, content []byt
 	return adaptPackageResult(pr), true, nil
 }
 
-// AnalyzeModule analyzes every gsx package in the module containing dir and
-// returns the merged module-wide *sourceintel.SymbolGraph. It reuses the warm
-// per-root Module (same instance Analyze uses), so the warm type-cache is
-// shared across per-dir Package calls. (*codegen.Module).SymbolGraph performs
-// the merge — every listed gsx dir's PackageResult plus reverse-dependency
-// Go-only packages — tolerating per-dir errors (partial results). Serialized
-// SetOverride/ClearOverride transitions update the warm Module before this
-// read-only analysis begins.
-func (a lspAnalyzer) AnalyzeModule(dir string, _ map[string][]byte) (*sourceintel.SymbolGraph, error) {
-	root, modPath, err := moduleRoot(dir)
+// ReferenceScope returns the package dirs, in dir's module, whose shards can
+// hold an occurrence of key: its declaring package and every package that
+// transitively imports it (see codegen.Module.ReferenceScope). gsxOnly keeps
+// only gsx packages.
+func (a lspAnalyzer) ReferenceScope(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]string, error) {
+	m, _, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	dirs, err := discoverDirs([]string{root})
-	if err != nil {
-		return nil, err
-	}
-	merged := resolveConfigBestEffort(dir, a.optCfg, a.warnw)
-	m, _, err := a.module(root, modPath, merged)
-	if err != nil {
-		return nil, err
-	}
-	return m.SymbolGraph(dirs)
+	return m.ReferenceScope(key.PackagePath(), gsxOnly)
 }
 
-// PackageSymbolGraph returns the symbol graph of the one package in dir (see
-// codegen.Module.PackageIndex) from the warm Module for dir's module.
+// PackageSymbolGraph returns the cached symbol-graph shard of the one package
+// in dir (see codegen.Module.PackageShard) from the warm Module for dir's
+// module.
 func (a lspAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
 	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	index, pkg, err := m.PackageIndex(abs)
-	if err != nil || index == nil {
-		return nil, err
-	}
-	graph := sourceintel.NewSymbolGraph()
-	graph.AddIndex(index, sourceintel.NewKeyer(pkg))
-	return graph, nil
+	return m.PackageShard(abs)
 }
 
-// DeclarationSymbolGraph returns the symbol graph of the gsx package declaring
-// key, or (nil, nil) when key's package authors no .gsx in dir's module.
+// DeclarationSymbolGraph returns the shard of the gsx package declaring key, or
+// (nil, nil) when key's package authors no .gsx in dir's module.
 func (a lspAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	m, _, err := a.moduleForDir(dir)
 	if err != nil {
@@ -758,13 +740,7 @@ func (a lspAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKe
 	if !ok {
 		return nil, nil
 	}
-	result, err := m.Package(declDir)
-	if err != nil || result == nil || result.SourceIndex == nil {
-		return nil, err
-	}
-	graph := sourceintel.NewSymbolGraph()
-	graph.AddIndex(result.SourceIndex, sourceintel.NewKeyer(result.Types))
-	return graph, nil
+	return m.PackageShard(declDir)
 }
 
 // moduleForDir resolves dir's warm Module and dir's absolute path, the shared
@@ -817,19 +793,37 @@ func packagesInDependencyOrder(m *codegen.Module, dirs []string) map[string]pack
 }
 
 func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp.ComponentParamRenameFact, error) {
-	root, modPath, err := moduleRoot(dir)
+	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	dirs, err := discoverDirs([]string{root})
+	cursor, err := m.Package(abs)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("analyze component parameter package %s: %w", abs, err)
 	}
-	merged := resolveConfigBestEffort(dir, a.optCfg, a.warnw)
-	m, _, err := a.module(root, modPath, merged)
-	if err != nil {
-		return nil, err
+	if cursor == nil {
+		return nil, nil // a Go-only package holds no .gsx parameter site
 	}
+	// The families a cursor in dir can name are the ones dir's package declares
+	// or references. Each is complete over its declaring package's reverse
+	// dependencies: an invocation needs the component, so it lives in a
+	// package that imports the declaring one (or is it).
+	declaring := map[string]bool{}
+	for _, declaration := range cursor.ComponentParamDecls {
+		declaring[declaration.PackagePath] = true
+	}
+	for _, reference := range cursor.ComponentParamRefs {
+		declaring[reference.PackagePath] = true
+	}
+	scope := []string{abs}
+	for _, packagePath := range slices.Sorted(maps.Keys(declaring)) {
+		dirs, err := m.ReferenceScope(packagePath, true)
+		if err != nil {
+			return nil, err
+		}
+		scope = append(scope, dirs...)
+	}
+	dirs := sortedUniqueDirs(scope)
 
 	byDir := packagesInDependencyOrder(m, dirs)
 	results := make([]*codegen.PackageResult, 0, len(dirs))
@@ -860,6 +854,9 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 			if key.PackagePath == "" || key.ComponentKey == "" || key.Ordinal < 0 ||
 				declaration.Name == "" || declaration.Origin == nil || len(declaration.Decls) == 0 {
 				return nil, errors.New("codegen published an incomplete component parameter family")
+			}
+			if !declaring[key.PackagePath] {
+				continue // complete only over its own declaring package's closure
 			}
 			if _, exists := byKey[key]; exists {
 				return nil, fmt.Errorf("codegen published duplicate component parameter family %+v", key)

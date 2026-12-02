@@ -39,7 +39,8 @@ type goPackageAnalysis struct {
 	// package to an importable one on the second call.
 	typeErrs  []types.Error
 	sourceErr error
-	index     *sourceintel.Index // built lazily by GoPackageIndex
+	index     *sourceintel.Index       // built lazily by GoPackageIndex
+	shard     *sourceintel.SymbolGraph // built lazily by PackageShard; guarded by Module.shardMu
 }
 
 // goPackageAnalysisWith type-checks one Go-only main-module package inside the
@@ -168,29 +169,39 @@ func (m *Module) goPackageAnalysisCount() int {
 // package (see goPackageAnalysisWith) together with the package it was checked
 // into. Type errors are not fatal: whatever resolved is indexed.
 func (m *Module) GoPackageIndex(dir string) (*sourceintel.Index, *types.Package, error) {
+	a, err := m.goPackageIndexAnalysis(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	return a.index, a.pkg, nil
+}
+
+// goPackageIndexAnalysis is GoPackageIndex returning the cached analysis that
+// owns the index, so PackageShard can cache its shard beside it.
+func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) {
 	m.analysisMu.Lock()
 	defer m.analysisMu.Unlock()
 	m.maybeRebuildFset()
 	m.applyDirty()
 	ext, err := m.externalImporter()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	a, err := m.goPackageAnalysisWith(dir, newModuleImporter(m, ext), true)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	m.mu.Lock()
 	index := a.index
 	m.mu.Unlock()
 	if index != nil {
-		return index, a.pkg, nil
+		return a, nil
 	}
 	var mapped []sourceintel.MappedFile
 	for _, source := range a.files {
 		mappedFile, ok, mapErr := m.identityMappedCompanionFile(source, m.fset)
 		if mapErr != nil {
-			return nil, nil, mapErr
+			return nil, mapErr
 		}
 		if !ok {
 			continue // fail closed: bytes and retained syntax disagree
@@ -207,7 +218,7 @@ func (m *Module) GoPackageIndex(dir string) (*sourceintel.Index, *types.Package,
 	// is nil, so a later withInfo caller is not made to re-check this package.
 	a.info = nil
 	m.mu.Unlock()
-	return index, a.pkg, nil
+	return a, nil
 }
 
 // reverseDependencyGoDirs lists every Go-only main-module package whose
@@ -321,68 +332,4 @@ func (m *Module) GSXPackageDir(importPath string) (string, bool) {
 		return "", false
 	}
 	return dir, true
-}
-
-// SymbolGraph merges the retained analysis of every listed gsx package dir
-// (Package) with every reverse-dependency Go-only package (GoPackageIndex).
-// Un-analyzable dirs are skipped (partial graph), matching find-references'
-// historical tolerance. Returns an error only when nothing could be built.
-//
-// Threading: SymbolGraph holds no lock of its own; each Package/GoPackageIndex
-// call takes analysisMu independently, so a SetOverride landing between two of
-// them yields a graph whose packages were analyzed at different source epochs.
-// That is deliberate — holding analysisMu across the whole merge would block
-// the editor for the length of a module-wide analysis — and it is detectable:
-// every indexed file carries its SourceVersion, so a consumer answering against
-// a buffer checks MatchesSource before publishing a span, exactly as it must
-// for a graph that has simply gone stale since it was built.
-func (m *Module) SymbolGraph(gsxDirs []string) (*sourceintel.SymbolGraph, error) {
-	graph := sourceintel.NewSymbolGraph()
-	added := 0
-	var firstErr error
-	// Analyze dependencies first (DependencyOrder), merge in the caller's order.
-	type packageOutcome struct {
-		result *PackageResult
-		err    error
-	}
-	byDir := make(map[string]packageOutcome, len(gsxDirs))
-	for _, dir := range m.DependencyOrder(gsxDirs) {
-		result, err := m.Package(dir)
-		byDir[dir] = packageOutcome{result, err}
-	}
-	for _, dir := range gsxDirs {
-		result, err := byDir[dir].result, byDir[dir].err
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		// A diagnostics-only PackageResult carries neither an index nor a checked
-		// package; there is nothing keyable to merge.
-		if result == nil || result.SourceIndex == nil || result.Types == nil {
-			continue
-		}
-		graph.AddIndex(result.SourceIndex, sourceintel.NewKeyer(result.Types))
-		added++
-	}
-	goDirs, err := m.reverseDependencyGoDirs()
-	if err != nil && firstErr == nil {
-		firstErr = err
-	}
-	for _, dir := range goDirs {
-		index, pkg, err := m.GoPackageIndex(dir)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		graph.AddIndex(index, sourceintel.NewKeyer(pkg))
-		added++
-	}
-	if added == 0 && firstErr != nil {
-		return nil, firstErr
-	}
-	return graph, nil
 }

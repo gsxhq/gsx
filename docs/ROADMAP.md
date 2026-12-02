@@ -533,8 +533,13 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   targets, the benchmark harness, and the migration path toward them:
   `docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md`.
   Go-only `.go` files no longer trigger analysis, and `.go` definition reads two
-  packages instead of the module (#282). Open: cold first query (module-wide
-  load), RSS, serial dispatch, progress reporting, cancellation.
+  packages instead of the module (#282). References and component-parameter
+  rename read per-package symbol-graph shards scoped to the declaring package's
+  reverse dependencies; an edit evicts only its affected shards (C5 counter
+  gates: `TestReferencesCounterGates`). Open: cold first query (module-wide
+  load), `.go` edits still reload the whole world (content-keyed invalidation),
+  cold workspace/symbol, RSS, serial dispatch, progress reporting, cancellation,
+  `gsx/stats`.
 
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
@@ -554,9 +559,11 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
 - [x] **Workspace symbols** (`workspace/symbol`) - deterministic, module-owned
   inventories across initialized workspace folders and `go.work` modules, with
   open-buffer UTF-16 locations and transactional metadata invalidation.
-- [x] **Find-references / .go definition** — module symbol graph
-  (`sourceintel.SymbolGraph`): every Go symbol authored in `.gsx`, `.go`
-  siblings and Go-only importer packages; tag/attr/pipe edges. Spec:
+- [x] **Find-references / .go definition** — per-package symbol-graph shards
+  (`sourceintel.SymbolGraph`, `codegen.Module.PackageShard`) unioned over the
+  declaring package and its reverse dependencies (`Module.ReferenceScope`):
+  every Go symbol authored in `.gsx`, `.go` siblings and Go-only importer
+  packages; tag/attr/pipe edges. Spec:
   docs/superpowers/specs/2026-08-17-module-symbol-graph-design.md
 - [x] **Formatting** (`textDocument/formatting`) - canonical form with
   unused-import removal (reuses `gen.Format` / `gsxfmt.FormatRemovingImports`).

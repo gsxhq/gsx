@@ -431,8 +431,8 @@ func (a *authoritativeLocationAnalyzer) Analyze(string, map[string][]byte) (*Pac
 	}
 	return &Package{}, nil
 }
-func (a *authoritativeLocationAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
-	return a.graph, nil
+func (a *authoritativeLocationAnalyzer) ReferenceScope(string, sourceintel.ObjectKey, bool) ([]string, error) {
+	return nil, nil
 }
 func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
 	return a.graph, nil
