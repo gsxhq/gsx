@@ -294,6 +294,7 @@ func discoverComponentTargets(
 	// target facts, and type objects remain unpublished.
 	module.recordTargetImports(dir, importPaths)
 
+	module.work.declarationChecks.Add(1)
 	pkg, info, typeErrs := checkComponentTargetPackage(pkgPath, pkgName, goFiles, fset, importer, componentTargetCheckConfig{typeEnvironment: typeEnvironment})
 	// Computed from the markers and the info this check just produced, BEFORE
 	// any rejection path can discard them: an unimported component package is

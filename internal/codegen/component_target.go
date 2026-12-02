@@ -951,7 +951,6 @@ func checkComponentTargetPackage(pkgPath, pkgName string, files []*goast.File, f
 		},
 	}
 	pkg := types.NewPackage(pkgPath, pkgName)
-	declarationPackagesChecked.Add(1)
 	checker := types.NewChecker(&config, fset, pkg, info)
 	_ = checker.Files(files)
 	return pkg, info, typeErrs

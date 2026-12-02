@@ -28,8 +28,9 @@ import (
 // Both scenarios must report equal counters at N and 2N packages: they may
 // scale with the edited package, never with the module.
 //
-// Not parallel: the counters are process-wide, and Go runs every parallel
-// test after the sequential ones finish. Each size opens one Module.
+// Not parallel: the load, shared-world and walk counters are process-wide
+// (the work counters are per Module), and Go runs every parallel test after
+// the sequential ones finish. Each size opens one Module.
 func TestLSPCounterGates(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping module-load test in -short mode")
@@ -92,7 +93,8 @@ func TestLSPCounterGates(t *testing.T) {
 		in += frame(map[string]any{"method": "exit"})
 
 		var out, errBuf bytes.Buffer
-		srv := lsp.NewServer(strings.NewReader(in), &out, newLSPAnalyzer(config{}, &errBuf))
+		analyzer := newLSPAnalyzer(config{}, &errBuf)
+		srv := lsp.NewServer(strings.NewReader(in), &out, analyzer)
 		// No background analysis may land inside a measured window.
 		srv.SetDebounce(time.Hour)
 		if err := srv.Run(); err != nil {
@@ -125,6 +127,25 @@ func TestLSPCounterGates(t *testing.T) {
 		// the zero budgets above would hold vacuously.
 		if loaded, analyzed := delta(2, 5)["ProjectLoadCalls"], delta(3, 5)["GSXPackagesAnalyzed"]; loaded == 0 || analyzed == 0 {
 			t.Fatalf("%s: the warm-up loaded %d times and analyzed %d gsx packages; want both > 0", preset, loaded, analyzed)
+		}
+		// Work counters are monotonic across a Module's replacement (a go.mod,
+		// go.work or config change): evicting the warm Module folds its work
+		// into the totals instead of dropping it.
+		final := analyzer.Stats()
+		_, live := analyzer.mods.snapshot()
+		roots := map[string]bool{}
+		for root := range live {
+			roots[root] = true
+		}
+		analyzer.mods.evictRoots(roots)
+		evicted := analyzer.Stats()
+		if evicted["ModulesRetained"] != 0 {
+			t.Fatalf("%s: %d Modules retained after evicting every root", preset, evicted["ModulesRetained"])
+		}
+		for _, k := range []string{"GSXPackagesAnalyzed", "IndexedPackageAnalyses", "DeclarationPackagesChecked", "GSXParses", "Invalidations", "PackagesInvalidatedMax"} {
+			if evicted[k] != final[k] || final[k] == 0 {
+				t.Errorf("%s: %s = %d before evicting the Module, %d after; want equal and non-zero", preset, k, final[k], evicted[k])
+			}
 		}
 		return scenarioCounters{
 			"C1 open Go-only .go":           delta(2, 3),

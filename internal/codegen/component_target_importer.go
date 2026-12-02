@@ -177,6 +177,7 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 	// publication remains gated on the successful checker result below.
 	m.recordTargetImports(dir, importPaths)
 
+	m.work.declarationChecks.Add(1)
 	pkg, _, typeErrs := checkComponentTargetPackage(pkgPath, pkgName, files, m.fset, importer, componentTargetCheckConfig{
 		ignoreFuncBodies:         true,
 		disableUnusedImportCheck: true,

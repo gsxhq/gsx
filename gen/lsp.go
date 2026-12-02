@@ -50,6 +50,30 @@ type moduleSet struct {
 	modulePaths   map[string]string // module root -> module directive bound into byRoot[root]
 	configIDs     map[string]string // module root -> exact semantic config bound into byRoot[root]
 	overrideRoots map[string]moduleOverride
+	// retired holds the work counters of Modules dropped from byRoot, so
+	// gsx/stats stays monotonic across a Module's replacement.
+	retired codegen.IndexCounters
+}
+
+// retireLocked folds a Module leaving byRoot into retired. Assumes mods.mu.
+func (mods *moduleSet) retireLocked(root string) {
+	if m := mods.byRoot[root]; m != nil {
+		mods.retired = mods.retired.Add(m.IndexCounters())
+	}
+}
+
+// workCounters returns the work counters of every Module the set has held:
+// the live ones plus the retired. It reads both under mods.mu, so a Module
+// retired concurrently is counted exactly once (module() already takes a
+// Module's lock under mods.mu, through SetOverride).
+func (mods *moduleSet) workCounters() codegen.IndexCounters {
+	mods.mu.Lock()
+	defer mods.mu.Unlock()
+	total := mods.retired
+	for _, m := range mods.byRoot {
+		total = total.Add(m.IndexCounters())
+	}
+	return total
 }
 
 // moduleOverride records the exact Module instance holding one buffer's
@@ -119,6 +143,7 @@ func (mods *moduleSet) evictRoots(roots map[string]bool) {
 	mods.mu.Lock()
 	defer mods.mu.Unlock()
 	for root := range roots {
+		mods.retireLocked(root)
 		delete(mods.byRoot, root)
 		delete(mods.modulePaths, root)
 		delete(mods.configIDs, root)
@@ -218,6 +243,7 @@ func (a lspAnalyzer) module(root, modPath string, merged config) (*codegen.Modul
 		owner.module = m
 		a.mods.overrideRoots[path] = owner
 	}
+	a.mods.retireLocked(root)
 	a.mods.byRoot[root] = m
 	a.mods.modulePaths[root] = modPath
 	a.mods.configIDs[root] = configID

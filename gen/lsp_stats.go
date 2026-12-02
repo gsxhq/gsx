@@ -18,24 +18,30 @@ import (
 // workspace symbols); gsx/stats reports it as GSXDirWalks.
 var gsxDirWalks atomic.Int64
 
-// Stats implements lsp.StatsProvider: the process-wide codegen counters, the
-// whole-module walk counters, and what the warm Modules retain right now.
+// Stats implements lsp.StatsProvider: the process-wide load counters, the
+// whole-module walk counters, the work counters of every Module the server has
+// held (codegen.IndexCounters), and what the warm Modules retain right now.
 // Names ending in "Retained" are gauges and PackagesInvalidatedMax is a
 // high-water mark; the rest are monotonic counters.
 func (a lspAnalyzer) Stats() map[string]int64 {
 	c := codegen.Counters()
+	w := a.mods.workCounters()
 	out := map[string]int64{
 		"ProjectLoadCalls":             c.ProjectLoadCalls,
 		"SharedWorldLoads":             c.SharedWorldLoads,
 		"SharedWorldHits":              c.SharedWorldHits,
 		"SharedWorldCoverageFallbacks": c.SharedWorldCoverageFallbacks,
-		"GSXPackagesAnalyzed":          c.GSXPackagesAnalyzed,
-		"GoPackagesChecked":            c.GoPackagesChecked,
-		"DeclarationPackagesChecked":   c.DeclarationPackagesChecked,
-		"Invalidations":                c.Invalidations,
-		"PackagesInvalidated":          c.PackagesInvalidated,
-		"PackagesInvalidatedMax":       c.MaxPackagesInvalidated,
-		"EphemeralLockDeclines":        c.EphemeralLockDeclines,
+		"GSXPackagesAnalyzed":          int64(w.GSXAnalyses),
+		"IndexedPackageAnalyses":       int64(w.PackageAnalyses),
+		"GoPackagesChecked":            int64(w.GoPackageAnalyses),
+		"DeclarationPackagesChecked":   int64(w.DeclarationChecks),
+		"ShardBuilds":                  int64(w.ShardBuilds),
+		"ImportGraphBuilds":            int64(w.ImportGraphBuilds),
+		"GSXParses":                    int64(w.GSXParses),
+		"Invalidations":                int64(w.Invalidations),
+		"PackagesInvalidated":          int64(w.PackagesInvalidated),
+		"PackagesInvalidatedMax":       int64(w.MaxPackagesInvalidated),
+		"EphemeralLockDeclines":        int64(w.EphemeralLockDeclines),
 		"ManifestWalks":                sourceview.ManifestWalks(),
 		"GSXDirWalks":                  gsxDirWalks.Load(),
 	}

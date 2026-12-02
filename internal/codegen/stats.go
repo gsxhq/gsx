@@ -2,35 +2,17 @@ package codegen
 
 import "sync/atomic"
 
-// Process-wide analysis counters for the language server's gsx/stats request
-// (docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md, section 3).
-// They follow the ProjectLoadCalls idiom: monotonic, process-wide, incremented
-// at the single choke point that does the work, so a counter-gate test reads a
-// delta around a scenario. Tests that read them must not run in parallel with
+// AnalysisCounters are the process-wide codegen counters for the language
+// server's gsx/stats request (docs/superpowers/specs/
+// 2026-12-02-lsp-performance-criteria.md, section 3): work that belongs to no
+// one Module, because the shared world is shared across them. Per-Module work
+// is in IndexCounters. Tests that read these must not run in parallel with
 // other Module-backed tests in the same process.
-var (
-	gsxPackagesAnalyzed        atomic.Int64 // analyze() runs: one gsx package parsed, skeleton built, type-checked
-	goPackagesChecked          atomic.Int64 // Go-only packages type-checked from retained source
-	declarationPackagesChecked atomic.Int64 // declaration-universe checks: component targets and renderer declarations
-	invalidationEvents         atomic.Int64 // invalidations that evicted at least one retained package
-	packagesInvalidated        atomic.Int64 // retained packages evicted, summed over events
-	maxInvalidated             atomic.Int64 // largest single eviction
-	ephemeralLockDeclines      atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
-)
-
-// AnalysisCounters is a snapshot of the process-wide codegen counters.
 type AnalysisCounters struct {
 	ProjectLoadCalls             int64 // packages.Load calls (see ProjectLoadCalls)
 	SharedWorldLoads             int64
 	SharedWorldHits              int64
 	SharedWorldCoverageFallbacks int64
-	GSXPackagesAnalyzed          int64 // gsx packages analyzed: skeleton built and type-checked from source
-	GoPackagesChecked            int64 // Go-only packages type-checked from source
-	DeclarationPackagesChecked   int64 // packages type-checked for component-target or renderer declarations
-	Invalidations                int64 // mutations that evicted retained packages
-	PackagesInvalidated          int64 // retained packages evicted, summed
-	MaxPackagesInvalidated       int64 // largest eviction caused by one mutation
-	EphemeralLockDeclines        int64 // non-blocking analyses declined because analysis was busy
 }
 
 // Counters returns the current process-wide analysis counters.
@@ -40,26 +22,31 @@ func Counters() AnalysisCounters {
 		SharedWorldLoads:             SharedWorldLoads(),
 		SharedWorldHits:              SharedWorldHits(),
 		SharedWorldCoverageFallbacks: SharedWorldCoverageFallbacks(),
-		GSXPackagesAnalyzed:          gsxPackagesAnalyzed.Load(),
-		GoPackagesChecked:            goPackagesChecked.Load(),
-		DeclarationPackagesChecked:   declarationPackagesChecked.Load(),
-		Invalidations:                invalidationEvents.Load(),
-		PackagesInvalidated:          packagesInvalidated.Load(),
-		MaxPackagesInvalidated:       maxInvalidated.Load(),
-		EphemeralLockDeclines:        ephemeralLockDeclines.Load(),
 	}
 }
 
+// moduleWorkCounters are the IndexCounters incremented at choke points that
+// may or may not hold m.mu, so they are atomics rather than mu-guarded ints.
+type moduleWorkCounters struct {
+	gsxAnalyses         atomic.Int64 // analyze() runs, any purpose
+	declarationChecks   atomic.Int64 // component-target and renderer declaration checks
+	invalidations       atomic.Int64 // evictions of at least one retained package
+	packagesInvalidated atomic.Int64 // retained packages evicted, summed
+	maxInvalidated      atomic.Int64 // largest single eviction
+	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
+}
+
 // recordInvalidation accounts one eviction of n retained packages.
-func recordInvalidation(n int) {
+func (m *Module) recordInvalidation(n int) {
 	if n == 0 {
 		return
 	}
-	invalidationEvents.Add(1)
-	packagesInvalidated.Add(int64(n))
+	w := &m.work
+	w.invalidations.Add(1)
+	w.packagesInvalidated.Add(int64(n))
 	for {
-		cur := maxInvalidated.Load()
-		if int64(n) <= cur || maxInvalidated.CompareAndSwap(cur, int64(n)) {
+		cur := w.maxInvalidated.Load()
+		if int64(n) <= cur || w.maxInvalidated.CompareAndSwap(cur, int64(n)) {
 			return
 		}
 	}

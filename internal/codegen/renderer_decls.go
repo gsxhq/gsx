@@ -172,7 +172,7 @@ func (r *sourceDeclResolver) packageForDir(dir string) (*types.Package, error) {
 		},
 	}
 	pkg := types.NewPackage(pkgPath, pkgName)
-	declarationPackagesChecked.Add(1)
+	r.m.work.declarationChecks.Add(1)
 	checker := types.NewChecker(&conf, fset, pkg, nil)
 	_ = checker.Files(goFiles)
 	if r.sourceErr != nil {

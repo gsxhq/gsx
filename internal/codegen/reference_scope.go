@@ -28,6 +28,40 @@ type IndexCounters struct {
 	// GSXParses counts .gsx files parsed (parse-cache misses): a scope walk
 	// that parsed packages outside the scope would show here.
 	GSXParses int
+	// GSXAnalyses counts every gsx package analysis (parse, skeleton,
+	// type-check), whatever its purpose: PackageAnalyses plus the analyses of
+	// imported packages and generation, which build no index.
+	GSXAnalyses int
+	// DeclarationChecks counts component-target and renderer declaration
+	// type-checks.
+	DeclarationChecks int
+	// Invalidations counts evictions of at least one retained package;
+	// PackagesInvalidated sums the packages they evicted, and
+	// MaxPackagesInvalidated is the largest single eviction (a high-water mark).
+	Invalidations          int
+	PackagesInvalidated    int
+	MaxPackagesInvalidated int
+	// EphemeralLockDeclines counts TryAnalyzeEphemeral calls that found an
+	// analysis running and declined.
+	EphemeralLockDeclines int
+}
+
+// Add returns the counters of c and o together: sums, and the larger
+// high-water mark.
+func (c IndexCounters) Add(o IndexCounters) IndexCounters {
+	return IndexCounters{
+		PackageAnalyses:        c.PackageAnalyses + o.PackageAnalyses,
+		GoPackageAnalyses:      c.GoPackageAnalyses + o.GoPackageAnalyses,
+		ShardBuilds:            c.ShardBuilds + o.ShardBuilds,
+		ImportGraphBuilds:      c.ImportGraphBuilds + o.ImportGraphBuilds,
+		GSXParses:              c.GSXParses + o.GSXParses,
+		GSXAnalyses:            c.GSXAnalyses + o.GSXAnalyses,
+		DeclarationChecks:      c.DeclarationChecks + o.DeclarationChecks,
+		Invalidations:          c.Invalidations + o.Invalidations,
+		PackagesInvalidated:    c.PackagesInvalidated + o.PackagesInvalidated,
+		MaxPackagesInvalidated: max(c.MaxPackagesInvalidated, o.MaxPackagesInvalidated),
+		EphemeralLockDeclines:  c.EphemeralLockDeclines + o.EphemeralLockDeclines,
+	}
 }
 
 // IndexCounters returns the Module's index-work counters.
@@ -40,6 +74,13 @@ func (m *Module) IndexCounters() IndexCounters {
 		ShardBuilds:       m.shardBuilds,
 		ImportGraphBuilds: m.refGraphBuilds,
 		GSXParses:         m.gsxParses,
+
+		GSXAnalyses:            int(m.work.gsxAnalyses.Load()),
+		DeclarationChecks:      int(m.work.declarationChecks.Load()),
+		Invalidations:          int(m.work.invalidations.Load()),
+		PackagesInvalidated:    int(m.work.packagesInvalidated.Load()),
+		MaxPackagesInvalidated: int(m.work.maxInvalidated.Load()),
+		EphemeralLockDeclines:  int(m.work.ephemeralDeclines.Load()),
 	}
 }
 
