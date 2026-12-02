@@ -27,7 +27,7 @@ type workspaceSymbolResult struct {
 // name contains the query (case-insensitive substring; empty returns all).
 // Each module is cached independently and every location is encoded from one
 // immutable authoritative-source snapshot for this request.
-func (s *Server) handleWorkspaceSymbol(f frame) error {
+func (s *snapshot) handleWorkspaceSymbol(f frame) error {
 	sources := s.sourceSnapshot()
 	var p workspaceSymbolParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
@@ -36,22 +36,22 @@ func (s *Server) handleWorkspaceSymbol(f frame) error {
 	if !s.diskViewValid || !s.workspaceViewValid {
 		return s.reply(f.ID, []SymbolInformation{})
 	}
-	if s.moduleSyms == nil {
-		s.moduleSyms = make(map[string]moduleSymbolCache)
-	}
 
 	all := make([]workspaceSymbolResult, 0)
 	ambiguousPackages := make(map[string]map[string]struct{})
 	q := strings.ToLower(p.Query)
 	for _, module := range s.workspaceModules {
-		cached := s.moduleSyms[module]
+		if s.failedModules[module] {
+			continue // its load failed: answer without it, never retry it here (U6)
+		}
+		cached, _ := s.indexes.cachedSymbols(module)
 		if !cached.valid {
 			syms, err := s.analyzer.ModuleSymbols(module, sources.openGSXOverridesForModule(module, s.workspaceModules))
 			if err != nil {
 				return s.reply(f.ID, []SymbolInformation{})
 			}
 			cached = moduleSymbolCache{symbols: slices.Clone(syms), valid: true}
-			s.moduleSyms[module] = cached
+			s.indexes.storeSymbols(s.indexGen, module, cached)
 		}
 		for _, sym := range cached.symbols {
 			span, ok := authoredSpanForPosition(sym.NamePos, len(sym.Name))
@@ -160,7 +160,7 @@ func pathWithin(root, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (s *Server) workspaceRelativeSourcePath(module, path string) string {
+func (s *snapshot) workspaceRelativeSourcePath(module, path string) string {
 	owner := s.workspaceModuleOwners[module]
 	if owner == "" {
 		owner = module
@@ -172,7 +172,7 @@ func (s *Server) workspaceRelativeSourcePath(module, path string) string {
 	return filepath.ToSlash(rel)
 }
 
-func (s *Server) modulePackagePath(module, sourcePath string) string {
+func (s *snapshot) modulePackagePath(module, sourcePath string) string {
 	modulePath := s.workspaceModulePaths[module]
 	dir := filepath.Dir(sourcePath)
 	rel, err := filepath.Rel(module, dir)

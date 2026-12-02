@@ -20,7 +20,7 @@ func callResolve(t *testing.T, params any) CompletionItem {
 	}
 	var out bytes.Buffer
 	srv := NewServer(nil, &out, nilAnalyzer{})
-	if err := srv.handleCompletionResolve(frame{ID: json.RawMessage("7"), Params: data}); err != nil {
+	if err := srv.newSnapshot(nil).handleCompletionResolve(frame{ID: json.RawMessage("7"), Params: data}); err != nil {
 		t.Fatalf("handleCompletionResolve: %v", err)
 	}
 	msgs := readFrames(t, out.String())
@@ -134,7 +134,7 @@ func TestResolvablePathRejectsNonGoSuffix(t *testing.T) {
 	}
 	var out bytes.Buffer
 	srv := NewServer(nil, &out, nilAnalyzer{})
-	if srv.resolvablePath(path) {
+	if srv.newSnapshot(nil).resolvablePath(path) {
 		t.Errorf("resolvablePath(%q) = true, want false (not a .go file)", path)
 	}
 }
@@ -149,11 +149,11 @@ func TestResolvablePathRejectsRelativeAndEscapingPaths(t *testing.T) {
 	var out bytes.Buffer
 	srv := NewServer(nil, &out, nilAnalyzer{})
 
-	if srv.resolvablePath("relative/dep.go") {
+	if srv.newSnapshot(nil).resolvablePath("relative/dep.go") {
 		t.Error("resolvablePath accepted a relative path, want rejected")
 	}
 	escaped := filepath.Join(modCache, "..", "..", "escaped.go")
-	if srv.resolvablePath(escaped) {
+	if srv.newSnapshot(nil).resolvablePath(escaped) {
 		t.Errorf("resolvablePath(%q) = true, want false (escapes GOMODCACHE via ..)", escaped)
 	}
 }
@@ -172,11 +172,11 @@ func TestResolvablePathAllowsWorkspaceModuleRoot(t *testing.T) {
 	var out bytes.Buffer
 	srv := NewServer(nil, &out, nilAnalyzer{})
 	srv.workspaceModules = []string{moduleRoot}
-	if !srv.resolvablePath(path) {
+	if !srv.newSnapshot(nil).resolvablePath(path) {
 		t.Fatalf("resolvablePath(%q) = false, want true (under a workspace module root)", path)
 	}
 
-	if err := srv.handleCompletionResolve(frame{ID: json.RawMessage("1"), Params: mustMarshal(t, map[string]any{
+	if err := srv.newSnapshot(nil).handleCompletionResolve(frame{ID: json.RawMessage("1"), Params: mustMarshal(t, map[string]any{
 		"label": "Greet",
 		"data":  map[string]any{"file": path, "line": line},
 	})}); err != nil {

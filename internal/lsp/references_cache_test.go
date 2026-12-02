@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	gsxast "github.com/gsxhq/gsx/ast"
@@ -33,6 +34,7 @@ var errFake = errors.New("module error")
 // the counter the scoping gates assert on. Analyze returns pkg when set, else
 // an empty Package so s.pkgs[dir] is populated after didOpen.
 type moduleRefsAnalyzer struct {
+	mu sync.Mutex // requests call the analyzer concurrently
 	// declarationKeys records every DeclarationSymbolGraph request;
 	// withoutDeclarations answers each as a package that authors no .gsx.
 	declarationKeys     []sourceintel.ObjectKey
@@ -62,6 +64,8 @@ func (a *moduleRefsAnalyzer) ClearOverride(string) ([]string, error)       { ret
 func (a *moduleRefsAnalyzer) SetOverride(string, []byte) ([]string, error) { return nil, nil }
 
 func (a *moduleRefsAnalyzer) Analyze(string, map[string][]byte) (*Package, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.pkg != nil {
 		return a.pkg, nil
 	}
@@ -70,19 +74,19 @@ func (a *moduleRefsAnalyzer) Analyze(string, map[string][]byte) (*Package, error
 func (a *moduleRefsAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errFake
 }
-func (a *moduleRefsAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
-	return nil, true, errFake
-}
 
 // ReferenceShards answers from scope, recording each shard it serves in
 // shardDirs exactly as PackageSymbolGraph does.
 func (a *moduleRefsAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+	a.mu.Lock()
 	a.scopeCalls = append(a.scopeCalls, referenceScopeCall{dir, key, gsxOnly})
-	if a.scopeErr != nil {
-		return nil, a.scopeErr
+	scope, scopeErr := a.scope, a.scopeErr
+	a.mu.Unlock()
+	if scopeErr != nil {
+		return nil, scopeErr
 	}
 	var shards []*sourceintel.SymbolGraph
-	for _, scopeDir := range a.scope {
+	for _, scopeDir := range scope {
 		if scopeDir == dir {
 			continue
 		}
@@ -93,6 +97,8 @@ func (a *moduleRefsAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectK
 	return shards, nil
 }
 func (a *moduleRefsAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.shardDirs = append(a.shardDirs, dir)
 	if graph, ok := a.graphsByDir[dir]; ok {
 		return graph, a.shardErr
@@ -100,8 +106,11 @@ func (a *moduleRefsAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.Symbol
 	return a.moduleGraph, a.shardErr
 }
 func (a *moduleRefsAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	a.mu.Lock()
 	a.declarationKeys = append(a.declarationKeys, key)
-	if a.withoutDeclarations {
+	without := a.withoutDeclarations
+	a.mu.Unlock()
+	if without {
 		return nil, nil
 	}
 	return a.PackageSymbolGraph(dir)
@@ -323,6 +332,7 @@ func TestReferencesModuleGraphIsKeyedByModule(t *testing.T) {
 		didOpenFrame(pathToURI(firstPath), firstSource)+
 		didOpenFrame(pathToURI(secondPath), secondSource)+
 		refsFrame(2, pathToURI(firstPath), firstCursor.Line, firstCursor.Character)+
+		settleFrame(900)+
 		refsFrame(3, pathToURI(secondPath), secondCursor.Line, secondCursor.Character)+
 		exitFrame())
 

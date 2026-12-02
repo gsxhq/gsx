@@ -84,6 +84,9 @@ func TestLSPDidCloseRestoresSavedOrAbsentSourceInWarmModule(t *testing.T) {
 					"uri": uri, "version": 1, "text": test.bufferSource,
 				}},
 			})
+			// The open's analysis runs on a worker; let it land before the
+			// close supersedes it.
+			in += lspSettleFrame(t, 900)
 			in += frameMsg(t, map[string]any{
 				"jsonrpc": "2.0", "method": "textDocument/didClose",
 				"params": map[string]any{"textDocument": map[string]any{"uri": uri}},

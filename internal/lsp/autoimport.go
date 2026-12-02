@@ -327,7 +327,7 @@ func commonSuffixLen(a, b string) int {
 // own path (§5 of the design): honest, no relevance guessing. A candidate whose
 // import edit cannot be synthesized (already imported, unparseable buffer) is
 // skipped rather than offered without its import.
-func (s *Server) unimportedQualifierItems(dir, path, text, qualifier string, start, end int) []CompletionItem {
+func (s *snapshot) unimportedQualifierItems(dir, path, text, qualifier string, start, end int) []CompletionItem {
 	paths := s.analyzer.ResolveImport(dir, qualifier, "")
 	if len(paths) == 0 {
 		return nil
@@ -384,7 +384,7 @@ func (s *Server) unimportedQualifierItems(dir, path, text, qualifier string, sta
 //
 // parseSrc is the repaired buffer the import edit is located in — see
 // prepareImportEditIn for why a markup cursor cannot use the live text.
-func (s *Server) unimportedTagItems(dir, parseSrc, text, qualifier string, start, end int) []CompletionItem {
+func (s *snapshot) unimportedTagItems(dir, parseSrc, text, qualifier string, start, end int) []CompletionItem {
 	paths := s.analyzer.ResolveImport(dir, qualifier, "")
 	if len(paths) == 0 {
 		return nil
@@ -422,7 +422,7 @@ func (s *Server) unimportedTagItems(dir, parseSrc, text, qualifier string, start
 // character (the design's "cap noise" — a server-side narrowing that is safe
 // regardless of whether the client also filters). The path a candidate would
 // import is shown as its detail/labelDetails.
-func (s *Server) packageNameItems(dir, text, prefix string, start, end int) []CompletionItem {
+func (s *snapshot) packageNameItems(dir, text, prefix string, start, end int) []CompletionItem {
 	if prefix == "" {
 		return nil
 	}
@@ -456,7 +456,7 @@ func (s *Server) packageNameItems(dir, text, prefix string, start, end int) []Co
 // type signature kept in detail); one that does not falls back to the plain
 // detail string carrying the path — the path being the disambiguator worth the
 // single slot.
-func (s *Server) applyImportPathLabel(item *CompletionItem, typeSig, importPath string) {
+func (s *snapshot) applyImportPathLabel(item *CompletionItem, typeSig, importPath string) {
 	if s.labelDetailsSupport {
 		item.Detail = typeSig
 		item.LabelDetails = &CompletionItemLabelDetails{Description: importPath}

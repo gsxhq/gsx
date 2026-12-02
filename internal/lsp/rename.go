@@ -15,7 +15,7 @@ import (
 
 var errComponentParamNotRenamable = errors.New("component parameter is not available for semantic rename")
 
-func (s *Server) handlePrepareRename(f frame) error {
+func (s *snapshot) handlePrepareRename(f frame) error {
 	if !s.renamePrepareSupport {
 		return s.reply(f.ID, nil)
 	}
@@ -39,7 +39,7 @@ func (s *Server) handlePrepareRename(f frame) error {
 	})
 }
 
-func (s *Server) handleRename(f frame) error {
+func (s *snapshot) handleRename(f frame) error {
 	var params renameParams
 	if err := json.Unmarshal(f.Params, &params); err != nil {
 		return s.replyError(f.ID, -32602, "invalid rename parameters")
@@ -60,7 +60,7 @@ func (s *Server) handleRename(f frame) error {
 	if params.NewName != fact.Name && slices.Contains(fact.BlockedNames, params.NewName) {
 		return s.replyError(f.ID, -32602, fmt.Sprintf("component parameter %q conflicts with an existing declaration or call-site attribute", params.NewName))
 	}
-	for _, other := range s.moduleParams {
+	for _, other := range s.params {
 		if other.Key.PackagePath == fact.Key.PackagePath &&
 			other.Key.ComponentKey == fact.Key.ComponentKey &&
 			other.Key.Ordinal != fact.Key.Ordinal && other.Name == params.NewName {
@@ -75,7 +75,7 @@ func (s *Server) handleRename(f frame) error {
 	return s.reply(f.ID, edit)
 }
 
-func (s *Server) componentParamRenameAvailability() error {
+func (s *snapshot) componentParamRenameAvailability() error {
 	if !s.watchDynamicRegistration || !s.watchRegistrationActive {
 		return errors.New("component parameter rename unavailable until watched-file registration is active")
 	}
@@ -91,7 +91,7 @@ func (s *Server) componentParamRenameAvailability() error {
 // componentParamAt resolves only retained semantic parameter facts. It does not
 // inspect declaration or invocation text to infer identity; source is consulted
 // solely to translate and verify the exact span published by analysis.
-func (s *Server) componentParamAt(uri string, position Position) (*ComponentParamRenameFact, Range, error) {
+func (s *snapshot) componentParamAt(uri string, position Position) (*ComponentParamRenameFact, Range, error) {
 	path := filepath.Clean(uriToPath(uri))
 	text, ok := s.docs.text(uri)
 	if !ok {
@@ -103,8 +103,8 @@ func (s *Server) componentParamAt(uri string, position Position) (*ComponentPara
 	}
 	var found *ComponentParamRenameFact
 	var foundPos token.Position
-	for index := range s.moduleParams {
-		fact := &s.moduleParams[index]
+	for index := range s.params {
+		fact := &s.params[index]
 		for _, pos := range componentParamPositions(fact) {
 			if filepath.Clean(pos.Filename) != path || offset < pos.Offset || offset >= pos.Offset+len(fact.Name) {
 				continue
@@ -125,12 +125,13 @@ func (s *Server) componentParamAt(uri string, position Position) (*ComponentPara
 	return found, rangeForSpan(text, foundPos.Offset, foundPos.Offset+len(found.Name), s.enc), nil
 }
 
-// loadComponentParams loads the parameter families of the component whose
-// parameter the cursor names, cached for that cursor until any mutation
-// (prepareRename followed by rename at the same position reuses it).
-func (s *Server) loadComponentParams(path string, offset int) error {
+// loadComponentParams loads, into s.params, the parameter families of the
+// component whose parameter the cursor names, cached for that cursor until any
+// mutation (prepareRename followed by rename at the same position reuses it).
+func (s *snapshot) loadComponentParams(path string, offset int) error {
 	cursor := path + "#" + strconv.Itoa(offset)
-	if s.moduleParamsValid && s.moduleParamsCursor == cursor {
+	if facts, ok := s.indexes.cachedParams(cursor); ok {
+		s.params = facts
 		return nil
 	}
 	facts, err := s.analyzer.ComponentParamFamilies(path, offset)
@@ -149,9 +150,8 @@ func (s *Server) loadComponentParams(path string, offset int) error {
 		}
 		seen[fact.Key] = true
 	}
-	s.moduleParams = facts
-	s.moduleParamsValid = true
-	s.moduleParamsCursor = cursor
+	s.params = facts
+	s.indexes.storeParams(s.indexGen, cursor, facts)
 	return nil
 }
 
@@ -175,7 +175,7 @@ func validateComponentParamName(name string) error {
 	return nil
 }
 
-func (s *Server) componentParamWorkspaceEdit(fact *ComponentParamRenameFact, newName string) (WorkspaceEdit, error) {
+func (s *snapshot) componentParamWorkspaceEdit(fact *ComponentParamRenameFact, newName string) (WorkspaceEdit, error) {
 	positions := componentParamPositions(fact)
 	sort.Slice(positions, func(i, j int) bool {
 		left, right := filepath.Clean(positions[i].Filename), filepath.Clean(positions[j].Filename)
@@ -210,7 +210,7 @@ func (s *Server) componentParamWorkspaceEdit(fact *ComponentParamRenameFact, new
 	return WorkspaceEdit{Changes: changes}, nil
 }
 
-func (s *Server) componentParamSource(path string) (string, error) {
+func (s *snapshot) componentParamSource(path string) (string, error) {
 	if text, ok := s.docs.text(pathToURI(path)); ok {
 		return text, nil
 	}

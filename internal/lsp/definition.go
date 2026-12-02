@@ -555,7 +555,7 @@ func objectSourceLocation(sources *requestSourceSnapshot, pkg *Package, object t
 // unparseable, so analysis fell back to a diagnostics-only shell — it retries the
 // same resolver cascade against one ephemeral analysis of the completion-repaired
 // buffer (definitionFallback), healing go-to-definition on a half-typed tag.
-func (s *Server) handleDefinition(f frame) error {
+func (s *snapshot) handleDefinition(f frame) error {
 	var p textDocumentPositionParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, nil)
@@ -594,7 +594,7 @@ func (s *Server) handleDefinition(f frame) error {
 // may try the fallback. source is the exact bytes pkg was analyzed from — live
 // buffer for the retained pass, the repaired buffer for the ephemeral pass — so
 // the SourceIndex staleness guards compare against the right text.
-func (s *Server) definitionAnswerFromPkg(pkg *Package, path string, source []byte, off int, sources *requestSourceSnapshot) (any, bool) {
+func (s *snapshot) definitionAnswerFromPkg(pkg *Package, path string, source []byte, off int, sources *requestSourceSnapshot) (any, bool) {
 	if pkg == nil || pkg.Info == nil {
 		return nil, false
 	}
@@ -708,17 +708,16 @@ func (s *Server) definitionAnswerFromPkg(pkg *Package, path string, source []byt
 // (setRepair). answered=false — reply null as before — whenever the buffer is
 // unrepairable, analysis errors, or the result is a shell with neither type info
 // nor a parse.
-func (s *Server) definitionFallback(path, text string, off int, sources *requestSourceSnapshot) (any, bool) {
+func (s *snapshot) definitionFallback(path, text string, off int, sources *requestSourceSnapshot) (any, bool) {
 	r, insertOff, queryOff, ok := navRepair(path, text, off)
 	if !ok {
 		return nil, false
 	}
-	// Non-blocking: this fallback runs inline on the dispatch goroutine after the
-	// retained-snapshot primary missed. Under contention (acquired=false) just
-	// skip the ephemeral pass and reply null (answered=false), the pre-mid-edit-nav
-	// behavior — never block the whole server behind a background analysis.
-	eph, acquired, err := s.analyzer.AnalyzeEphemeralNonBlocking(filepath.Dir(path), path, r.src)
-	if !acquired || err != nil || eph == nil || (eph.Info == nil && eph.Files == nil) {
+	// This fallback runs after the retained-snapshot primary missed. It runs
+	// on the request's goroutine and waits for the Module's analysis lock; a
+	// client cancel answers the request meanwhile (decision 3).
+	eph, err := s.analyzer.AnalyzeEphemeral(filepath.Dir(path), path, r.src)
+	if err != nil || eph == nil || (eph.Info == nil && eph.Files == nil) {
 		return nil, false
 	}
 	sources.setRepair(path, insertOff, len(r.patch))
@@ -840,7 +839,7 @@ func ctrlDefinitionPos(pkg *Package, node gsxast.Node, exprPos token.Pos, off in
 // analyzed. A build-tag variant family has one declaration per variant, so the
 // reply is a []Location picker; a single declaration replies with a plain
 // Location.
-func (s *Server) handleGoDefinition(f frame, path string, sources *requestSourceSnapshot) error {
+func (s *snapshot) handleGoDefinition(f frame, path string, sources *requestSourceSnapshot) error {
 	var p textDocumentPositionParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, nil)

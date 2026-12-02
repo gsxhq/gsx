@@ -98,7 +98,7 @@ const (
 	pairedOwnershipGenerated
 )
 
-func (s *Server) sourceSnapshot() *requestSourceSnapshot {
+func (s *snapshot) sourceSnapshot() *requestSourceSnapshot {
 	snapshot := &requestSourceSnapshot{
 		enc:       s.enc,
 		sources:   make(map[string]*capturedSource),
@@ -233,7 +233,7 @@ func (snapshot *requestSourceSnapshot) isPairedGeneratedOutput(path string) bool
 
 // sourceText is the one-shot compatibility wrapper for callers outside a
 // request handler. Handlers create one requestSourceSnapshot and reuse it.
-func (s *Server) sourceText(path string) ([]byte, bool) {
+func (s *snapshot) sourceText(path string) ([]byte, bool) {
 	return s.sourceSnapshot().sourceText(path)
 }
 
@@ -245,7 +245,7 @@ func (snapshot *requestSourceSnapshot) position(path string, offset int) (Positi
 	return positionForByteOffset(text, offset, snapshot.enc), true
 }
 
-func (s *Server) position(path string, offset int) (Position, bool) {
+func (s *snapshot) position(path string, offset int) (Position, bool) {
 	return s.sourceSnapshot().position(path, offset)
 }
 
@@ -271,7 +271,7 @@ func (snapshot *requestSourceSnapshot) rangeForSpanRaw(span sourceintel.Span) (R
 	return rangeForSpan(text, span.Start, span.End, snapshot.enc), true
 }
 
-func (s *Server) rangeForSpan(span sourceintel.Span) (Range, bool) {
+func (s *snapshot) rangeForSpan(span sourceintel.Span) (Range, bool) {
 	return s.sourceSnapshot().rangeForSpan(span)
 }
 
@@ -300,7 +300,7 @@ func (snapshot *requestSourceSnapshot) spanTextEquals(span sourceintel.Span, wan
 	return true
 }
 
-func (s *Server) locationForSpan(span sourceintel.Span) (Location, bool) {
+func (s *snapshot) locationForSpan(span sourceintel.Span) (Location, bool) {
 	return s.sourceSnapshot().locationForSpan(span)
 }
 
@@ -334,7 +334,7 @@ func (snapshot *requestSourceSnapshot) locationForAuthoredPosition(pos token.Pos
 	return snapshot.locationForSpan(span)
 }
 
-func (s *Server) locationForAuthoredPosition(pos token.Position, length int) (Location, bool) {
+func (s *snapshot) locationForAuthoredPosition(pos token.Position, length int) (Location, bool) {
 	return s.sourceSnapshot().locationForAuthoredPosition(pos, length)
 }
 
@@ -423,7 +423,7 @@ func (snapshot *requestSourceSnapshot) locationForGoPosition(pos token.Position,
 	}, true
 }
 
-func (s *Server) locationForGoPosition(pos token.Position, length int) (Location, bool) {
+func (s *snapshot) locationForGoPosition(pos token.Position, length int) (Location, bool) {
 	return s.sourceSnapshot().locationForGoPosition(pos, length)
 }
 

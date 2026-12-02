@@ -37,7 +37,7 @@ import (
 // .gsx, when context.only excludes the kind, when the buffer does not parse
 // (mid-edit), or when the resulting document already equals the buffer — so an
 // on-save action is a true no-op rather than a redundant edit.
-func (s *Server) handleCodeAction(f frame) error {
+func (s *snapshot) handleCodeAction(f frame) error {
 	var p codeActionParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, []CodeAction{})
@@ -166,7 +166,7 @@ func positionLess(a, b Position) bool {
 
 // missingImportsFor returns the file's unresolved qualifiers, or nil when
 // analysis is unavailable for dir or reports none for path.
-func (s *Server) missingImportsFor(dir, path string) []MissingImport {
+func (s *snapshot) missingImportsFor(dir, path string) []MissingImport {
 	pkg := s.pkgs[dir]
 	if pkg == nil {
 		return nil
@@ -181,7 +181,7 @@ func (s *Server) missingImportsFor(dir, path string) []MissingImport {
 // no safe answer without asking the user, and a wrong import written on save is
 // unrecoverable — so ambiguity is left to the quickfix, which offers one action
 // per candidate. Never guess here.
-func (s *Server) addsForOrganize(dir string, missing []MissingImport) []gsxfmt.ImportRef {
+func (s *snapshot) addsForOrganize(dir string, missing []MissingImport) []gsxfmt.ImportRef {
 	seen := map[string]bool{}
 	var adds []gsxfmt.ImportRef
 	for _, mi := range missing {

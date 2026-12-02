@@ -44,19 +44,10 @@ type Analyzer interface {
 	// AnalyzeEphemeral runs one synchronous warm analysis of dir with path's
 	// source replaced by content, WITHOUT touching override lifetime, caches, or
 	// dirty tracking. Fails soft: source-level breakage returns a
-	// diagnostics-only Package. Kept for e2e/tooling callers that want the
-	// blocking guarantee; the completion/nav handlers use the non-blocking
-	// variant below.
+	// diagnostics-only Package. Request handlers call it on their own
+	// goroutine and wait for it; a busy analysis is never an empty answer
+	// (decision 3), and a client cancel answers the request while it waits.
 	AnalyzeEphemeral(dir, path string, content []byte) (*Package, error)
-	// AnalyzeEphemeralNonBlocking is AnalyzeEphemeral that never blocks on the
-	// warm Module's analysis lock: acquired=false (with a nil Package) means an
-	// in-flight background analysis held the lock and this request declined to
-	// wait. The completion/nav handlers run inline on the single dispatch
-	// goroutine, so they call this unconditionally — when uncontended it acquires
-	// at once and is identical to AnalyzeEphemeral; when contended they serve a
-	// retained-snapshot fallback (or reply empty/null) rather than stall the whole
-	// server behind a ~1 s background Package. Fails soft like AnalyzeEphemeral.
-	AnalyzeEphemeralNonBlocking(dir, path string, content []byte) (*Package, bool, error)
 	// ClearOverride ends the authoritative lifetime of one editor buffer. The
 	// analyzer must restore the path to saved-disk or absent-source semantics;
 	// omitting a path from a later Analyze override map is not that transition,
@@ -172,11 +163,10 @@ type Server struct {
 	workspaceViewValid    bool
 	pendingClientRequests map[string]func(frame) error
 
-	moduleParams       []ComponentParamRenameFact // complete GSX parameter families (lazy; rename)
-	moduleParamsValid  bool                       // false ⇒ rebuild on next rename request
-	moduleParamsCursor string                     // "path#offset" of the rename cursor the cached families answer
-
-	moduleSyms map[string]moduleSymbolCache // normalized module root → lazy workspace-symbol index
+	// indexes are the module-wide indexes requests build lazily and share
+	// (rename's parameter families, workspace symbols); mutations invalidate
+	// them here.
+	indexes *moduleIndexes
 
 	// depDocs caches completionItem/resolve's dependency-file doc extraction
 	// (see completion_resolve.go): module-cache/GOROOT source files are
@@ -205,6 +195,33 @@ type Server struct {
 	doneC    chan struct{}       // closed when Run returns; releases blocked workers
 
 	stats serverStats // gsx/stats dispatch histograms (stats.go)
+
+	// Concurrent requests (dispatch.go). inflight holds every request from
+	// dispatch until its goroutine returns; running counts those with a
+	// goroutine; queued holds, in arrival order, those waiting for one.
+	inflight map[string]*request
+	queued   []*request
+	running  int
+	loopC    chan func() error // work handed back to the Run goroutine (post)
+
+	// pending maps a directory to its launched, unpublished analysis at the
+	// current generation; a request for a document there waits on it.
+	pending          map[string]*pkgFuture
+	analysesInFlight int
+	analysisSlots    chan struct{} // bounds concurrently running analyses
+
+	// warm maps a module root to its background load (warmup.go).
+	warm            map[string]*warmUp
+	warmUpsInFlight int
+
+	workDoneProgress bool             // client capability window.workDoneProgress
+	progress         map[string]*work // work-done token → work, while its progress is open
+	progressSeq      int
+
+	closing       bool          // exit or end of input: finish in-flight work, then return
+	abandonC      chan struct{} // closed at the exit deadline; releases waits on warm-ups
+	abandoned     bool
+	settleWaiters []frame // gsx/stats requests waiting for the server to go idle
 }
 
 // debounceTimer and debounceEvent carry the document-mutation epoch that armed
@@ -231,6 +248,8 @@ type analysisResult struct {
 	snap        map[string]docSnap
 	pkg         *Package
 	err         error
+	future      *pkgFuture
+	work        *work
 }
 
 // NewServer builds a Server reading requests from r and writing responses and
@@ -246,7 +265,7 @@ func NewServer(r io.Reader, w io.Writer, a Analyzer) *Server {
 		diskViewValid:            true,
 		workspaceViewValid:       false,
 		pendingClientRequests:    map[string]func(frame) error{},
-		moduleSyms:               map[string]moduleSymbolCache{},
+		indexes:                  newModuleIndexes(),
 		depDocs:                  newDepDocCache(),
 		workspaceModuleOwners:    map[string]string{},
 		workspaceModulePaths:     map[string]string{},
@@ -262,8 +281,22 @@ func NewServer(r io.Reader, w io.Writer, a Analyzer) *Server {
 		epoch:    map[string]int{},
 		gen:      map[string]int{},
 		resultsC: make(chan analysisResult, 16),
+
+		inflight:      map[string]*request{},
+		loopC:         make(chan func() error),
+		pending:       map[string]*pkgFuture{},
+		analysisSlots: make(chan struct{}, maxConcurrentAnalyses),
+		warm:          map[string]*warmUp{},
+		progress:      map[string]*work{},
+		abandonC:      make(chan struct{}),
 	}
 }
+
+// maxConcurrentAnalyses bounds the diagnostics analyses running at once. A
+// Module serializes its own analyses, so more slots only help with several
+// modules open; an analysis waiting for a slot can still be skipped when an
+// edit supersedes it.
+const maxConcurrentAnalyses = 2
 
 // readResult is one frame (or terminal error) forwarded from the reader
 // goroutine to the Run loop.
@@ -273,9 +306,12 @@ type readResult struct {
 }
 
 // Run reads and dispatches messages until the stream closes or an `exit`
-// notification is received. A reader goroutine forwards frames over a channel so
-// the loop can also wake on debounce-timer fires and completed worker analyses;
-// all message handling and publishing stay on this single goroutine.
+// notification is received, then waits for in-flight requests, analyses and
+// warm-ups to finish before returning. A reader goroutine forwards frames over
+// a channel so the loop can also wake on debounce-timer fires, completed
+// worker analyses and work posted back by request goroutines. Notifications,
+// buffer transitions and publishing stay on this goroutine; requests run on
+// their own (dispatch.go).
 func (s *Server) Run() error {
 	frames := make(chan readResult)
 	s.doneC = make(chan struct{})
@@ -283,43 +319,94 @@ func (s *Server) Run() error {
 	go s.readLoop(frames, s.doneC)
 
 	for {
+		// No message is read while closing, or while a settling gsx/stats
+		// request holds the barrier.
+		var in <-chan readResult
+		if !s.closing && len(s.settleWaiters) == 0 {
+			in = frames
+		}
 		select {
-		case rr := <-frames:
-			if errors.Is(rr.err, io.EOF) {
-				return nil
-			}
-			if rr.err != nil {
+		case rr := <-in:
+			switch {
+			case errors.Is(rr.err, io.EOF):
+				s.beginClosing()
+			case rr.err != nil:
 				return rr.err
-			}
-			if err := s.handle(rr.f); err != nil {
-				return err
-			}
-			if s.exited {
-				return nil
+			default:
+				if err := s.handle(rr.f); err != nil {
+					return err
+				}
+				if s.exited {
+					s.beginClosing()
+				}
 			}
 		case event := <-s.fireC:
 			// A canceled timer callback may already have escaped Timer.Stop. Only
 			// the event armed by the current mutation epoch can analyze.
 			fallbackURI, generation, ok := s.takeDebounce(event)
-			if !ok {
+			if !ok || s.closing {
 				continue
 			}
-			s.launchAnalysis(event.dir, fallbackURI, generation)
-		case res := <-s.resultsC:
-			// Discard a result a newer edit has already superseded; else publish it.
-			if res.gen != s.gen[res.dir] {
-				continue
-			}
-			if err := s.publishAnalysis(res.dir, res.fallbackURI, res.snap, res.pkg, res.err); err != nil {
+			if err := s.launchAnalysis(event.dir, fallbackURI, generation); err != nil {
 				return err
 			}
+		case res := <-s.resultsC:
+			if err := s.finishAnalysis(res); err != nil {
+				return err
+			}
+		case fn := <-s.loopC:
+			if err := fn(); err != nil {
+				return err
+			}
+		}
+		if s.idle() {
+			if err := s.answerSettled(); err != nil {
+				return err
+			}
+		}
+		if s.closing && (s.idle() || s.abandoned && s.drained()) {
+			return nil
 		}
 	}
 }
 
+// beginClosing stops accepting work: pending debounce timers are disarmed,
+// and Run returns once in-flight work has finished.
+func (s *Server) beginClosing() {
+	if s.closing {
+		return
+	}
+	s.closing = true
+	s.schedule(exitDrainLimit, func() { s.post(func() error { s.abandonWarmUps(); return nil }) })
+	for dir, timer := range s.timers {
+		timer.cancel()
+		delete(s.timers, dir)
+	}
+}
+
+// finishAnalysis retires one worker analysis and publishes it unless a newer
+// edit has superseded it.
+func (s *Server) finishAnalysis(res analysisResult) error {
+	s.analysesInFlight--
+	if s.pending[res.dir] == res.future {
+		delete(s.pending, res.dir)
+	}
+	if err := s.endWork(res.work, ""); err != nil {
+		return err
+	}
+	if res.gen != s.gen[res.dir] || errors.Is(res.err, errSuperseded) {
+		return nil
+	}
+	if failure, ok := errors.AsType[loadFailure](res.err); ok {
+		// The module's load failed while this analysis waited for it: show
+		// the failure, not empty diagnostics (U6).
+		return s.publishLoadFailure(res.dir, failure.w)
+	}
+	return s.publishAnalysis(res.dir, res.fallbackURI, res.snap, res.pkg, res.err)
+}
+
 // readLoop reads frames until the stream closes or Run signals done, forwarding
-// each over out. It is the only goroutine other than Run, and it touches no
-// server state.
+// each over out. It touches no server state.
 func (s *Server) readLoop(out chan<- readResult, done <-chan struct{}) {
 	for {
 		f, err := s.conn.read()
@@ -336,6 +423,13 @@ func (s *Server) readLoop(out chan<- readResult, done <-chan struct{}) {
 
 func (s *Server) handle(f frame) error {
 	handled := true // false for methods the server does not implement
+	if len(f.ID) != 0 && asyncRequestMethods[f.Method] {
+		if s.closing || s.shutdown {
+			return writeError(s.conn, f.ID, -32600, "server is shutting down")
+		}
+		// Observed when its goroutine finishes (observeRequest).
+		return s.startRequest(f)
+	}
 	defer func(start time.Time) { s.observeDispatch(f, handled, start) }(time.Now())
 	if f.Method == "" && len(f.ID) != 0 {
 		if complete := s.pendingClientRequests[string(f.ID)]; complete != nil {
@@ -355,6 +449,10 @@ func (s *Server) handle(f frame) error {
 	case "exit":
 		s.exited = true
 		return nil
+	case "$/cancelRequest":
+		return s.handleCancelRequest(f)
+	case "window/workDoneProgress/cancel":
+		return s.handleProgressCancel(f)
 	case "textDocument/didOpen":
 		return s.handleDidOpen(f)
 	case "textDocument/didChange":
@@ -365,28 +463,6 @@ func (s *Server) handle(f frame) error {
 		return s.handleDidChangeWatchedFiles(f)
 	case "workspace/didChangeWorkspaceFolders":
 		return s.handleDidChangeWorkspaceFolders(f)
-	case "textDocument/definition":
-		return s.handleDefinition(f)
-	case "textDocument/references":
-		return s.handleReferences(f)
-	case "textDocument/prepareRename":
-		return s.handlePrepareRename(f)
-	case "textDocument/rename":
-		return s.handleRename(f)
-	case "textDocument/hover":
-		return s.handleHover(f)
-	case "textDocument/completion":
-		return s.handleCompletion(f)
-	case "completionItem/resolve":
-		return s.handleCompletionResolve(f)
-	case "textDocument/formatting":
-		return s.handleFormatting(f)
-	case "textDocument/codeAction":
-		return s.handleCodeAction(f)
-	case "textDocument/documentSymbol":
-		return s.handleDocumentSymbol(f)
-	case "workspace/symbol":
-		return s.handleWorkspaceSymbol(f)
 	case statsMethod:
 		return s.handleStats(f)
 	default:
@@ -414,6 +490,7 @@ func (s *Server) handleInitialize(f frame) error {
 	s.renamePrepareSupport = p.Capabilities.TextDocument.Rename.PrepareSupport
 	s.snippetSupport = p.Capabilities.TextDocument.Completion.CompletionItem.SnippetSupport
 	s.labelDetailsSupport = p.Capabilities.TextDocument.Completion.CompletionItem.LabelDetailsSupport
+	s.workDoneProgress = p.Capabilities.Window.WorkDoneProgress
 	var folders []workspaceFolder
 	switch {
 	case p.WorkspaceFolders != nil:
@@ -614,6 +691,13 @@ func (s *Server) handleDidChangeWatchedFiles(f frame) error {
 		})
 	}
 	affected = append(affected, ordinaryAffected...)
+	// Retry the loads the change can affect (U6) after the analyzer's
+	// transitions above, so a retried load sees the new metadata, and before
+	// the analyses below are launched, so they wait for the retried load
+	// instead of republishing the old failure.
+	if err := s.resetWarmUps(paths); err != nil {
+		return err
+	}
 	if refreshErr != nil {
 		s.diskViewValid = false
 		for dir := range s.docs.byDirSnapshot() {
@@ -729,47 +813,22 @@ func (s *Server) publishEmptyOpenDirs(dirs []string) error {
 }
 
 func (s *Server) reply(id json.RawMessage, result any) error {
-	return s.conn.writeMessage(struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Result  any             `json:"result"`
-	}{"2.0", id, result})
+	return writeResult(s.conn, id, result)
 }
 
 func (s *Server) replyError(id json.RawMessage, code int, msg string) error {
-	return s.conn.writeMessage(struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Error   struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}{JSONRPC: "2.0", ID: id, Error: struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}{code, msg}})
+	return writeError(s.conn, id, code, msg)
 }
 
 func (s *Server) notify(method string, params any) error {
-	return s.conn.writeMessage(struct {
-		JSONRPC string `json:"jsonrpc"`
-		Method  string `json:"method"`
-		Params  any    `json:"params"`
-	}{"2.0", method, params})
+	return writeNotification(s.conn, method, params)
 }
 
 // invalidateModuleIndexes drops every whole-module index. Workspace-structure
 // and saved configuration transitions use this conservative path because they
 // can change module ownership itself.
 func (s *Server) invalidateModuleIndexes() {
-	s.invalidateNonSymbolModuleIndexes()
-	clear(s.moduleSyms)
-}
-
-func (s *Server) invalidateNonSymbolModuleIndexes() {
-	s.moduleParams = nil
-	s.moduleParamsValid = false
-	s.moduleParamsCursor = ""
+	s.indexes.invalidateAll()
 }
 
 // invalidateModuleIndexesForPath keeps unrelated initialized modules warm.
@@ -778,10 +837,7 @@ func (s *Server) invalidateNonSymbolModuleIndexes() {
 // joined parameter families are dropped on any mutation; rebuilding them reads
 // only the declaring packages' closure from cached analyses.
 func (s *Server) invalidateModuleIndexesForPath(path string) {
-	s.invalidateNonSymbolModuleIndexes()
-	if module := workspaceModuleForPath(s.workspaceModules, path); module != "" {
-		delete(s.moduleSyms, module)
-	}
+	s.indexes.invalidateModule(workspaceModuleForPath(s.workspaceModules, path))
 }
 
 func (s *Server) handleDidOpen(f frame) error {
@@ -810,6 +866,7 @@ func (s *Server) handleDidOpen(f frame) error {
 		delete(s.pkgs, dir)
 		return s.publishEmptyOpenDirs(append(affected, dir))
 	}
+	s.maybeWarmUp(path)
 
 	// Open is not debounced: the buffer just became authoritative, so every open
 	// affected package is refreshed promptly. An identical-byte transition may
@@ -966,16 +1023,17 @@ func sortedUniqueDirs(dirs []string) []string {
 	return out
 }
 
-// analyzeDirsNow refreshes each open directory exactly once. A gsx package with
-// only open Go documents is still analyzed so read intelligence stays current,
-// but publishAnalysis deliberately emits no Go diagnostics; a Go-only directory
-// analyzes to an empty package.
+// analyzeDirsNow refreshes each open directory exactly once, without a
+// debounce, on a worker. A gsx package with only open Go documents is still
+// analyzed so read intelligence stays current, but publishAnalysis
+// deliberately emits no Go diagnostics; a Go-only directory analyzes to an
+// empty package.
 func (s *Server) analyzeDirsNow(dirs []string) error {
 	for _, dir := range sortedUniqueDirs(dirs) {
 		if len(s.docs.snapshotDir(dir)) == 0 {
 			continue
 		}
-		if err := s.analyzeAndPublishDir(dir, s.fallbackURI(dir)); err != nil {
+		if err := s.launchAnalysis(dir, s.fallbackURI(dir), s.gen[dir]); err != nil {
 			return err
 		}
 	}
@@ -1035,6 +1093,12 @@ func (s *Server) beginMutation(dir string) {
 		timer.cancel()
 		delete(s.timers, dir)
 	}
+	if future := s.pending[dir]; future != nil {
+		// Requests that already wait on it keep their answer; an analysis that
+		// has not started yet is skipped.
+		future.superseded.Store(true)
+		delete(s.pending, dir)
+	}
 	s.epoch[dir]++
 	s.gen[dir]++
 }
@@ -1087,28 +1151,71 @@ func (s *Server) snapshotOverride(dir string) (map[string]docSnap, map[string][]
 	return snap, override
 }
 
+// loadFailure is the outcome of an analysis that waited for its module's
+// warm-up, which failed.
+type loadFailure struct{ w *warmUp }
+
+func (e loadFailure) Error() string { return e.w.err.Error() }
+
+// errSuperseded is the outcome of an analysis that an edit superseded before
+// it started; it is never published.
+var errSuperseded = errors.New("lsp: analysis superseded by a newer edit")
+
 // launchAnalysis runs the analysis generation assigned at document mutation on
 // a worker so the Run loop stays responsive during a heavy type-check. The
 // worker sends its result back to Run, which publishes it only if no newer edit
-// has superseded that generation.
-func (s *Server) launchAnalysis(dir, fallbackURI string, generation int) {
+// has superseded that generation. While it runs, requests for documents in dir
+// wait for it (pending). An analysis in a module whose load failed is not run:
+// the failure is published instead (U6). One in a module still warming up
+// waits for the warm-up, so the load runs once.
+func (s *Server) launchAnalysis(dir, fallbackURI string, generation int) error {
+	if w := s.failedWarmUpFor(dir); w != nil {
+		return s.publishLoadFailure(dir, w)
+	}
+	warm := s.runningWarmUpFor(dir)
 	snap, override := s.snapshotOverride(dir)
+	future := &pkgFuture{dir: dir, gen: generation, done: make(chan struct{})}
+	if previous := s.pending[dir]; previous != nil {
+		previous.superseded.Store(true)
+	}
+	s.pending[dir] = future
+	s.analysesInFlight++
+	work := s.beginWork("analyzing", dir, nil)
 	go func() {
-		pkg, err := s.analyzer.Analyze(dir, override)
+		future.pkg, future.err = s.analyze(future, warm, override)
+		close(future.done)
+		res := analysisResult{dir: dir, gen: generation, fallbackURI: fallbackURI, snap: snap, pkg: future.pkg, err: future.err, future: future, work: work}
 		select {
-		case s.resultsC <- analysisResult{dir: dir, gen: generation, fallbackURI: fallbackURI, snap: snap, pkg: pkg, err: err}:
+		case s.resultsC <- res:
 		case <-s.doneC: // Run has exited; drop the result
 		}
 	}()
+	return nil
 }
 
-// analyzeAndPublishDir analyzes dir inline (on the Run goroutine) and publishes.
-// Used for the one-shot didOpen path; the bursty edit path goes through
-// launchAnalysis instead.
-func (s *Server) analyzeAndPublishDir(dir, fallbackURI string) error {
-	snap, override := s.snapshotOverride(dir)
-	pkg, err := s.analyzer.Analyze(dir, override)
-	return s.publishAnalysis(dir, fallbackURI, snap, pkg, err)
+// analyze is one worker analysis: it waits for the module's warm-up and an
+// analysis slot, then analyzes unless an edit has superseded it meanwhile.
+func (s *Server) analyze(future *pkgFuture, warm *warmUp, override map[string][]byte) (*Package, error) {
+	if warm != nil {
+		select {
+		case <-warm.done:
+		case <-s.abandonC:
+			return nil, errSuperseded
+		}
+		if warm.err != nil {
+			return nil, loadFailure{warm}
+		}
+	}
+	select {
+	case s.analysisSlots <- struct{}{}:
+	case <-s.doneC:
+		return nil, errSuperseded
+	}
+	defer func() { <-s.analysisSlots }()
+	if future.superseded.Load() && future.waiters.Load() == 0 {
+		return nil, errSuperseded
+	}
+	return s.analyzer.Analyze(future.dir, override)
 }
 
 // publishAnalysis publishes diagnostics for every open GSX document in dir

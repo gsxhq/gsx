@@ -42,9 +42,6 @@ func (symbolFileAnalyzer) Analyze(_ string, override map[string][]byte) (*Packag
 func (symbolFileAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errors.New("not implemented")
 }
-func (symbolFileAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
-	return nil, true, errors.New("not implemented")
-}
 func (symbolFileAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }

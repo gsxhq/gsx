@@ -20,7 +20,7 @@ import (
 // On a parse failure (the buffer is mid-edit and not valid gsx) it returns no
 // edits rather than a destructive whole-file replacement; the same for a buffer
 // that is already canonical.
-func (s *Server) handleFormatting(f frame) error {
+func (s *snapshot) handleFormatting(f frame) error {
 	var p documentFormattingParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, []TextEdit{})

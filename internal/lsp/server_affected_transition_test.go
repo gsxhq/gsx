@@ -167,6 +167,7 @@ func TestDidCloseErrorStillReanalyzesOpenAffectedImporters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	settle(t, server)
 	if !slices.Equal(analyzer.analyzed, []string{importerDir}) {
 		t.Fatalf("analyzed directories = %v, want importer despite clear error", analyzer.analyzed)
 	}
@@ -203,6 +204,7 @@ func TestGoBufferTriggersAnalysisWithoutReceivingGSXDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	settle(t, server)
 	if !slices.Equal(analyzer.analyzed, []string{dir}) {
 		t.Fatalf("analyzed directories = %v, want %s", analyzer.analyzed, dir)
 	}

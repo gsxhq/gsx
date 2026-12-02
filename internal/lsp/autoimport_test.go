@@ -184,7 +184,7 @@ func TestUnimportedQualifierItems(t *testing.T) {
 	}
 
 	t.Run("no labelDetails support", func(t *testing.T) {
-		s := &Server{analyzer: a, enc: encUTF8}
+		s := &snapshot{analyzer: a, enc: encUTF8}
 		items := s.unimportedQualifierItems("dir", "page.gsx", text, "fmt", start, end)
 		by := itemsByLabel(items)
 		sp, ok := by["Sprintf"]
@@ -213,7 +213,7 @@ func TestUnimportedQualifierItems(t *testing.T) {
 	})
 
 	t.Run("labelDetails support", func(t *testing.T) {
-		s := &Server{analyzer: a, enc: encUTF8, labelDetailsSupport: true}
+		s := &snapshot{analyzer: a, enc: encUTF8, labelDetailsSupport: true}
 		items := s.unimportedQualifierItems("dir", "page.gsx", text, "fmt", start, end)
 		sp := itemsByLabel(items)["Sprintf"]
 		if sp.LabelDetails == nil || sp.LabelDetails.Description != "fmt" {
@@ -235,7 +235,7 @@ func TestUnimportedQualifierAmbiguousPerPath(t *testing.T) {
 			"math/rand/v2": {{Name: "IntN", Kind: SymbolFunc, Detail: "func math/rand/v2.IntN(n int) int"}},
 		},
 	}
-	s := &Server{analyzer: a, enc: encUTF8, labelDetailsSupport: true}
+	s := &snapshot{analyzer: a, enc: encUTF8, labelDetailsSupport: true}
 	items := s.unimportedQualifierItems("dir", "page.gsx", text, "rand", start, start)
 	if len(items) != 2 {
 		t.Fatalf("ambiguous rand = %d items, want 2 (one per path)", len(items))
@@ -272,7 +272,7 @@ func TestPackageNameItemsTierAndPrefix(t *testing.T) {
 			{Name: "strings", Path: "strings"},
 		},
 	}
-	s := &Server{analyzer: a, enc: encUTF8}
+	s := &snapshot{analyzer: a, enc: encUTF8}
 	items := s.packageNameItems("dir", text, "fm", start, end)
 	by := itemsByLabel(items)
 	if _, ok := by["fmt"]; !ok {
@@ -300,7 +300,7 @@ func TestPackageNameItemsTierAndPrefix(t *testing.T) {
 func TestPackageNameItemsEmptyPrefixSuppressed(t *testing.T) {
 	text := "package page\n\ncomponent Home() {\n\t<div>{  }</div>\n}\n"
 	a := autoImportAnalyzer{packages: []ImportablePackage{{Name: "fmt", Path: "fmt"}}}
-	s := &Server{analyzer: a, enc: encUTF8}
+	s := &snapshot{analyzer: a, enc: encUTF8}
 	if items := s.packageNameItems("dir", text, "", 40, 40); len(items) != 0 {
 		t.Errorf("empty prefix offered %d package names, want 0 (noise cap)", len(items))
 	}
@@ -324,7 +324,7 @@ func TestMergePackageNameItemsSuppressesShadow(t *testing.T) {
 			{Name: "usage", Path: "pkg/usage"}, // distinct name: not a shadow
 		},
 	}
-	s := &Server{analyzer: a, enc: encUTF8}
+	s := &snapshot{analyzer: a, enc: encUTF8}
 
 	// Sanity: os/user surfaces as a raw candidate from packageNameItems alone —
 	// the suppression is the CALLER's job (mergePackageNameItems), not
@@ -383,7 +383,7 @@ func BenchmarkPackageNameItems(b *testing.B) {
 		pkgs[i] = ImportablePackage{Name: fmt.Sprintf("fmt%d", i), Path: fmt.Sprintf("pkg/fmt%d", i)}
 	}
 	a := autoImportAnalyzer{packages: pkgs}
-	s := &Server{analyzer: a, enc: encUTF8}
+	s := &snapshot{analyzer: a, enc: encUTF8}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

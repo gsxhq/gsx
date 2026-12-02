@@ -2,6 +2,7 @@ package lspbench
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -157,7 +158,9 @@ func afterGSXEdit(op func(*run) (time.Duration, error)) func(*run) (time.Duratio
 }
 
 // openGoOnly opens a .go file in a Go-only package and times didOpen through
-// the next request's reply: a notification has no reply of its own (C1).
+// the next request's reply: a notification has no reply of its own (C1). The
+// module warm-up the open starts runs in the background and is not timed; the
+// counters, read once the server settles, include it.
 func openGoOnly(r *run) (time.Duration, error) {
 	start := time.Now()
 	if _, err := r.c.open(r.probes.GoOnlyFile); err != nil {
@@ -259,6 +262,92 @@ func coldOpen(file func(Probes) string, op func(*run) (time.Duration, error)) fu
 	}
 }
 
+// coldWarmedUp times what a user waits for a first real answer on a cold
+// server: the open, the background warm-up it starts (U3), then op. During
+// the warm-up a .go query answers null within 200 ms (U4), so op is issued
+// once the server has settled.
+func coldWarmedUp(file func(Probes) string, op func(*run) (time.Duration, error)) func(*run) (time.Duration, error) {
+	return func(r *run) (time.Duration, error) {
+		start := time.Now()
+		if _, err := r.doc(file(r.probes)); err != nil {
+			return 0, err
+		}
+		if _, err := r.c.call("gsx/stats", map[string]any{"settle": true}, 0); err != nil {
+			return 0, err
+		}
+		if _, err := op(r); err != nil {
+			return 0, err
+		}
+		return time.Since(start), nil
+	}
+}
+
+// firstReply times a query issued right after opening its file on a cold
+// server, whatever it answers: what the editor shows first. A .go query
+// answers null within the warm-up budget (U4); a .gsx query waits.
+func firstReply(file func(Probes) string, p func(Probes) Position, method string) func(*run) (time.Duration, error) {
+	return func(r *run) (time.Duration, error) {
+		start := time.Now()
+		params, err := r.at(p(r.probes))
+		if err != nil {
+			return 0, err
+		}
+		if _, err := r.c.call(method, params, 0); err != nil {
+			return 0, err
+		}
+		return time.Since(start), nil
+	}
+}
+
+// progressShown times opening a .gsx on a cold server until the user sees
+// something: the first $/progress begin, or the file's first diagnostics when
+// they arrive before progress is due (U1). It cannot wait with a settling
+// gsx/stats: the barrier stops the server reading the client's reply to
+// window/workDoneProgress/create, so no begin could follow.
+func progressShown(r *run) (time.Duration, error) {
+	rel := r.probes.Edit.File
+	published := r.c.diagnosticsFor(pathURI(filepath.Join(r.c.root, filepath.FromSlash(rel))), 1)
+	start := time.Now()
+	if _, err := r.doc(rel); err != nil {
+		return 0, err
+	}
+	select {
+	case <-r.c.progressBegun:
+	case <-published:
+	case <-time.After(requestTimeout):
+		return 0, fmt.Errorf("neither progress nor diagnostics for %s", rel)
+	}
+	return time.Since(start), nil
+}
+
+// cancelWaiting times $/cancelRequest on a .gsx query that waits for a cold
+// server's warm-up, from the cancel to the RequestCancelled reply (U5). The
+// warm-up itself is not cancellable and keeps running.
+func cancelWaiting(r *run) (time.Duration, error) {
+	params, err := r.at(r.probes.DefGSXToGSX)
+	if err != nil {
+		return 0, err
+	}
+	ch, id, err := r.c.sendID("textDocument/definition", params)
+	if err != nil {
+		return 0, err
+	}
+	start := time.Now()
+	if err := r.c.notify("$/cancelRequest", map[string]any{"id": id}); err != nil {
+		return 0, err
+	}
+	select {
+	case resp := <-ch:
+		d := time.Since(start)
+		if resp.Error == nil || resp.Error.Code != -32800 {
+			return 0, fmt.Errorf("cancelled definition answered %s %+v, want RequestCancelled", resp.Result, resp.Error)
+		}
+		return d, nil
+	case <-time.After(requestTimeout):
+		return 0, errors.New("no reply to the cancelled definition")
+	}
+}
+
 // quietDebounce keeps the debounced background analysis of one sample's edit
 // from running inside the next sample, so warm after-edit samples measure
 // the query alone (as the CI counter gate does). Contention with background
@@ -268,7 +357,11 @@ const quietDebounce = "1h"
 // Scenarios lists every scenario in report order.
 var Scenarios = []Scenario{
 	{Name: "open-go-only", Cold: true, measure: openGoOnly},
-	{Name: "definition-go-gsx/cold", Cold: true, measure: coldOpen(goProbeFile, definitionGoToGSX)},
+	{Name: "definition-go-gsx/cold", Cold: true, measure: coldWarmedUp(goProbeFile, definitionGoToGSX)},
+	{Name: "first-reply-go/cold", Cold: true, measure: firstReply(goProbeFile, func(p Probes) Position { return p.DefGoToGSX }, "textDocument/definition")},
+	{Name: "first-reply-gsx/cold", Cold: true, measure: firstReply(gsxProbeFile, func(p Probes) Position { return p.DefGSXToGSX }, "textDocument/definition")},
+	{Name: "progress-shown/cold", Cold: true, measure: progressShown},
+	{Name: "cancel-waiting/cold", Cold: true, measure: cancelWaiting},
 	{Name: "definition-go-gsx/warm", setup: openGoProbe, measure: definitionGoToGSX},
 	{Name: "definition-gsx-gsx/cold", Cold: true, measure: coldOpen(gsxProbeFile, definitionGSXToGSX)},
 	{Name: "definition-gsx-gsx/warm", setup: openGSXProbe, measure: definitionGSXToGSX},
@@ -351,6 +444,12 @@ func (o Options) start(sc Scenario) (*run, error) {
 	r := &run{c: c, probes: o.Probes, docs: map[string]*document{}}
 	if sc.setup != nil {
 		if err := sc.setup(r); err != nil {
+			_ = c.kill()
+			return nil, err
+		}
+		// The first open warms the module in the background (U3); a warm
+		// scenario starts once that is done.
+		if _, err := c.stats(false); err != nil {
 			_ = c.kill()
 			return nil, err
 		}

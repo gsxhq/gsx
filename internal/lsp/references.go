@@ -17,7 +17,7 @@ import (
 // includeDeclaration is set. Nothing outside that closure can name the object,
 // so the rest of the module is never analyzed. When the cursor's shard does not
 // cover it, the retained per-package index answers same-package requests.
-func (s *Server) handleReferences(f frame) error {
+func (s *snapshot) handleReferences(f frame) error {
 	var p referenceParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, []Location{})
@@ -61,7 +61,7 @@ func (s *Server) handleReferences(f frame) error {
 // key's spans over the reference scope. The cursor's shard instance answers its
 // own package: a package-local "#n" key is numbered by that shard's Keyer, so
 // it is answered from that shard alone and never looked up in another.
-func (s *Server) referenceSpans(dir, path string, source []byte, off int, gsxOnly bool) (definitions, references []sourceintel.Span, found bool) {
+func (s *snapshot) referenceSpans(dir, path string, source []byte, off int, gsxOnly bool) (definitions, references []sourceintel.Span, found bool) {
 	cursor, _ := s.analyzer.PackageSymbolGraph(dir)
 	key, found := symbolAt(cursor, path, source, off)
 	if !found {

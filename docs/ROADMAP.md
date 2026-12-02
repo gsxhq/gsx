@@ -544,9 +544,16 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   file's load header (leading comments, package clause, imports) unchanged
   swaps its syntax in place and re-checks the edited package and its
   dependants; only a change to what cmd/go reads reloads (C3 for `.go`, gated).
-  Open: cold first query (module-wide load), a `.go` edit through a parse
-  error still reloads, cold workspace/symbol, RSS, serial dispatch, progress
-  reporting, cancellation.
+  Requests run concurrently on per-request snapshots (bounded, in arrival
+  order), honor `$/cancelRequest`, and wait on busy analysis instead of
+  answering empty; the module loads in the background on the first open, with
+  work-done progress, a 200 ms answer budget for `.go` during the load, and one
+  `showMessage` per failed load (C7, U1–U6; transcript gates in
+  `internal/lsp/server_concurrency_test.go`). Open: cold first query
+  (module-wide load), a `.go` edit through a parse error still reloads, cold
+  workspace/symbol, RSS, analysis that cannot be interrupted once running
+  (codegen takes no context), and analyzer state that requests share rather
+  than snapshot.
 
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`

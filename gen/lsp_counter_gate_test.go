@@ -3,6 +3,7 @@ package gen
 import (
 	"bytes"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,15 +21,19 @@ import (
 // in-process over the synthetic modules S and 2S and reads gsx/stats counter
 // deltas, never wall-clock time:
 //
-//   - C1: opening a .go file in a Go-only package performs no packages.Load,
-//     no type-check and no module walk.
+//   - U3: the first open in a module, a .go file in a Go-only package, starts
+//     the module load in the background: exactly one packages.Load.
+//   - C1: opening another .go file in a Go-only package performs no
+//     packages.Load, no type-check and no module walk.
 //   - C3: definition after a .gsx edit re-analyzes exactly the edited package,
 //     with no load and no module walk.
 //   - C3 for .go: definition after a body edit to a Go-only package re-checks
 //     that package alone, with no load; an import edit still reloads.
 //
-// Both scenarios must report equal counters at N and 2N packages: they may
-// scale with the edited package, never with the module.
+// Every scenario must report equal counters at N and 2N packages: they may
+// scale with the opened or edited package, never with the module. Requests and
+// the warm-up run concurrently, so each window ends with a settling gsx/stats
+// barrier that waits for the work its messages started.
 //
 // Not parallel: the load, shared-world and walk counters are process-wide
 // (the work counters are per Module), and Go runs every parallel test after
@@ -74,30 +79,38 @@ func TestLSPCounterGates(t *testing.T) {
 			return frame(map[string]any{"id": id, "method": "textDocument/definition", "params": map[string]any{
 				"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": line, "character": col}}})
 		}
-		stats := func(id int) string { return frame(map[string]any{"id": id, "method": "gsx/stats"}) }
+		stats := func(id int) string {
+			return frame(map[string]any{"id": id, "method": "gsx/stats", "params": map[string]any{"settle": true}})
+		}
 
 		goURI, goText := read(probes.GoOnlyFile)
+		otherGoURI, otherGoText := read(otherGoOnlyFile(t, root, probes.GoOnlyFile))
 		gsxURI, gsxText := read(probes.DefGSXToGSX.File)
 		edited := strings.Replace(gsxText, probes.Edit.Find, "edit-gate", 1)
 
-		in := frame(map[string]any{"id": 1, "method": "initialize", "params": map[string]any{}})
+		in := frame(map[string]any{"id": 1, "method": "initialize", "params": map[string]any{"rootUri": "file://" + root}})
 		in += stats(2)
-		in += open(goURI, "go", goText) // C1
+		in += open(goURI, "go", goText) // U3: first open, background warm-up
 		in += stats(3)
+		in += open(otherGoURI, "go", otherGoText) // C1
+		in += stats(4)
 		in += open(gsxURI, "gsx", gsxText)
-		in += definition(4, gsxURI, gsxText, probes.DefGSXToGSX) // warms the package
-		in += stats(5)
+		in += definition(5, gsxURI, gsxText, probes.DefGSXToGSX) // warms the package
+		in += stats(6)
 		in += frame(map[string]any{"method": "textDocument/didChange", "params": map[string]any{
 			"textDocument":   map[string]any{"uri": gsxURI, "version": 2},
 			"contentChanges": []map[string]any{{"text": edited}}}})
-		in += definition(6, gsxURI, edited, probes.DefGSXToGSX) // C3
-		in += stats(7)
+		in += definition(7, gsxURI, edited, probes.DefGSXToGSX) // C3
+		in += stats(8)
 		// C3 for .go: a body edit swaps the file's syntax in place; an import
-		// edit changes what cmd/go reads and must reload.
-		defGoURI, defGoText := read(probes.DefGoToGSX.File)
-		goBody := defGoText + "\n// edit-gate\n"
-		goImport := strings.Replace(defGoText, "import (", "import (\n\t_ \"unicode/utf8\"", 1)
-		if goImport == defGoText {
+		// edit changes what cmd/go reads and must reload. The .go probe file is
+		// the first one opened (U3), so it is already open.
+		if probes.DefGoToGSX.File != probes.GoOnlyFile {
+			t.Fatalf("%s: the .go definition probe %s is not the first-opened file %s", preset, probes.DefGoToGSX.File, probes.GoOnlyFile)
+		}
+		goBody := goText + "\n// edit-gate\n"
+		goImport := strings.Replace(goText, "import (", "import (\n\t_ \"unicode/utf8\"", 1)
+		if goImport == goText {
 			t.Fatalf("%s: %s has no import block to edit", preset, probes.DefGoToGSX.File)
 		}
 		change := func(uri string, version int, text string) string {
@@ -105,15 +118,14 @@ func TestLSPCounterGates(t *testing.T) {
 				"textDocument":   map[string]any{"uri": uri, "version": version},
 				"contentChanges": []map[string]any{{"text": text}}}})
 		}
-		in += open(defGoURI, "go", defGoText)
-		in += definition(8, defGoURI, defGoText, probes.DefGoToGSX) // warms the .go package
-		in += stats(9)
-		in += change(defGoURI, 2, goBody)
-		in += definition(10, defGoURI, goBody, probes.DefGoToGSX)
-		in += stats(11)
-		in += change(defGoURI, 3, goImport)
-		in += definition(12, defGoURI, goImport, probes.DefGoToGSX)
-		in += stats(13)
+		in += definition(9, goURI, goText, probes.DefGoToGSX) // warms the .go package
+		in += stats(10)
+		in += change(goURI, 2, goBody)
+		in += definition(11, goURI, goBody, probes.DefGoToGSX)
+		in += stats(12)
+		in += change(goURI, 3, goImport)
+		in += definition(13, goURI, goImport, probes.DefGoToGSX)
+		in += stats(14)
 		in += frame(map[string]any{"method": "exit"})
 
 		var out, errBuf bytes.Buffer
@@ -142,19 +154,19 @@ func TestLSPCounterGates(t *testing.T) {
 		}
 		hub, _, _ := strings.Cut(strings.TrimPrefix(probes.DefGSXToGSX.Find, "<"), ".")
 		wantDecl := "ui/" + hub + "/button.gsx"
-		for _, id := range []int{4, 6} {
+		for _, id := range []int{5, 7} {
 			if paths := lspLocationPaths(t, root, lspTestResponse(t, stream, id).Result); len(paths) != 1 || paths[0] != wantDecl {
 				t.Fatalf("%s: definition #%d = %v, want %s; stderr: %s", preset, id, paths, wantDecl, errBuf.String())
 			}
 		}
-		for _, id := range []int{8, 10, 12} {
+		for _, id := range []int{9, 11, 13} {
 			if paths := lspLocationPaths(t, root, lspTestResponse(t, stream, id).Result); len(paths) != 1 || !strings.HasSuffix(paths[0], ".gsx") {
 				t.Fatalf("%s: definition #%d from .go = %v, want one .gsx declaration; stderr: %s", preset, id, paths, errBuf.String())
 			}
 		}
 		// The warm-up between the windows must really load and analyze, or
 		// the zero budgets above would hold vacuously.
-		if loaded, analyzed := delta(2, 5)["ProjectLoadCalls"], delta(3, 5)["GSXPackagesAnalyzed"]; loaded == 0 || analyzed == 0 {
+		if loaded, analyzed := delta(2, 6)["ProjectLoadCalls"], delta(4, 6)["GSXPackagesAnalyzed"]; loaded == 0 || analyzed == 0 {
 			t.Fatalf("%s: the warm-up loaded %d times and analyzed %d gsx packages; want both > 0", preset, loaded, analyzed)
 		}
 		// Work counters are monotonic across a Module's replacement (a go.mod,
@@ -177,10 +189,11 @@ func TestLSPCounterGates(t *testing.T) {
 			}
 		}
 		return scenarioCounters{
-			"C1 open Go-only .go":              delta(2, 3),
-			"C3 definition after .gsx edit":    delta(5, 7),
-			"C3 definition after .go edit":     delta(9, 11),
-			"definition after .go import edit": delta(11, 13),
+			"U3 first open warms the module":   delta(2, 3),
+			"C1 open Go-only .go":              delta(3, 4),
+			"C3 definition after .gsx edit":    delta(6, 8),
+			"C3 definition after .go edit":     delta(10, 12),
+			"definition after .go import edit": delta(12, 14),
 		}
 	}
 
@@ -188,18 +201,29 @@ func TestLSPCounterGates(t *testing.T) {
 	double := measure(t, "2S")
 
 	want := scenarioCounters{
-		"C1 open Go-only .go":           {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
-		"C3 definition after .gsx edit": {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
-		"C3 definition after .go edit":  {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		"U3 first open warms the module": nil, // budget: exactly one load, below
+		"C1 open Go-only .go":            {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		"C3 definition after .gsx edit":  {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
+		"C3 definition after .go edit":   {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
 		// Not a budget to meet but behavior to keep: the reload is the
 		// authoritative answer to a changed import. What it re-analyzes is
 		// the probe's import closure, which the generator draws differently
 		// at S and 2S, so only the load is gated (-1: not gated).
 		"definition after .go import edit": {"ProjectLoadCalls": 1, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 0},
 	}
+	// The warm-up analyzes the opened package, so its type-check counters
+	// follow that package's closure, which differs between the two generated
+	// modules; its loads must not. The shared world is process-wide, so 2S
+	// inherits the one S loaded: count project loads alone.
+	for preset, counters := range map[string]scenarioCounters{"S": small, "2S": double} {
+		warm := counters["U3 first open warms the module"]
+		if projectLoads := warm["ProjectLoadCalls"] - warm["SharedWorldLoads"]; projectLoads != 1 || warm["ModuleWalks"] != 2 {
+			t.Errorf("U3 first open warms the module at %s: %d project loads, %d module walks; want 1 load and 2 walks, the .gsx presence check and the load's (%v)", preset, projectLoads, warm["ModuleWalks"], warm)
+		}
+	}
 	for scenario, budget := range want {
 		for _, k := range gated {
-			if budget[k] < 0 {
+			if budget == nil || budget[k] < 0 {
 				continue
 			}
 			if small[scenario][k] != budget[k] {
@@ -210,4 +234,40 @@ func TestLSPCounterGates(t *testing.T) {
 			}
 		}
 	}
+}
+
+// otherGoOnlyFile returns a .go file, other than skip, in a directory of the
+// module at root that holds no .gsx: the first in walk order.
+func otherGoOnlyFile(t *testing.T, root, skip string) string {
+	t.Helper()
+	skipDir := filepath.Dir(filepath.Join(root, filepath.FromSlash(skip)))
+	var found string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "node_modules" || strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		dir := filepath.Dir(path)
+		if dir == skipDir || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, ".x.go") {
+			return nil
+		}
+		if gsx, _ := filepath.Glob(filepath.Join(dir, "*.gsx")); len(gsx) != 0 {
+			return nil
+		}
+		found = path
+		return nil
+	})
+	if err != nil || found == "" {
+		t.Fatalf("no second Go-only file in %s: %v", root, err)
+	}
+	rel, err := filepath.Rel(root, found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.ToSlash(rel)
 }
