@@ -1,14 +1,10 @@
 package codegen
 
 import (
-	"errors"
 	"fmt"
 	goast "go/ast"
 	"go/types"
-	"maps"
 	"path/filepath"
-	"sort"
-	"strconv"
 
 	"github.com/gsxhq/gsx/internal/sourceintel"
 )
@@ -219,93 +215,6 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 	a.info = nil
 	m.mu.Unlock()
 	return a, nil
-}
-
-// reverseDependencyGoDirs lists every Go-only main-module package whose
-// transitive imports reach a gsx package. Edges come from the retained syntax
-// (import specs), resolved through sourcePackageDir; the inventory must be
-// ready (any Package/typesPackage call primes it).
-func (m *Module) reverseDependencyGoDirs() ([]string, error) {
-	m.mu.Lock()
-	ready := m.sourceInventoryReady
-	sourcePackages := make(map[string]projectSourcePackage, len(m.sourcePackages))
-	maps.Copy(sourcePackages, m.sourcePackages)
-	gsx := make(map[string]bool, len(m.sourceGsxDirs))
-	maps.Copy(gsx, m.sourceGsxDirs)
-	m.mu.Unlock()
-	if !ready {
-		return nil, errors.New("codegen: shipping source inventory is not ready")
-	}
-	// sourcePackageDir takes m.mu itself, so every graph walk below runs outside
-	// the critical section above.
-	importsOf := func(p projectSourcePackage) []string {
-		var out []string
-		for _, path := range p.compiledGoFiles {
-			file := p.syntaxByFile[path].file
-			if file == nil {
-				continue
-			}
-			for _, spec := range file.Imports {
-				importPath, err := strconv.Unquote(spec.Path.Value)
-				if err != nil {
-					continue
-				}
-				if dir, ok := m.sourcePackageDir(importPath); ok {
-					out = append(out, dir)
-				}
-			}
-		}
-		return out
-	}
-	// reaches answers "does dir transitively import a gsx package", and also
-	// reports whether the answer leaned on the cycle guard below. cmd/go rejects
-	// import cycles, so a loaded inventory cannot contain one — but this graph is
-	// derived from retained syntax that unpublished overrides may have edited
-	// into a transient cycle, so the guard stays. A provisional false (one that
-	// depends on an edge suppressed because it re-entered the current stack) is
-	// only valid for THAT stack, so it is not memoized; without that rule a root
-	// visited mid-cycle would poison every later root's answer.
-	memo := map[string]bool{}
-	var reaches func(dir string, stack map[string]bool) (bool, bool)
-	reaches = func(dir string, stack map[string]bool) (bool, bool) {
-		if gsx[dir] {
-			return true, false
-		}
-		if reached, ok := memo[dir]; ok {
-			return reached, false
-		}
-		if stack[dir] {
-			return false, true
-		}
-		stack[dir] = true
-		reached, provisional := false, false
-		if p, ok := sourcePackages[dir]; ok {
-			for _, dep := range importsOf(p) {
-				depReached, depProvisional := reaches(dep, stack)
-				if depReached {
-					reached, provisional = true, false
-					break
-				}
-				provisional = provisional || depProvisional
-			}
-		}
-		delete(stack, dir)
-		if !provisional {
-			memo[dir] = reached
-		}
-		return reached, provisional
-	}
-	var out []string
-	for dir := range sourcePackages {
-		if gsx[dir] {
-			continue
-		}
-		if reached, _ := reaches(dir, map[string]bool{}); reached {
-			out = append(out, dir)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
 }
 
 // PackageIndex returns the symbol index of the one package in dir and the

@@ -52,7 +52,7 @@ func (a *countingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph,
 func (a *countingAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *countingAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *countingAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 

@@ -97,10 +97,10 @@ func (s *Server) componentParamAt(uri string, position Position) (*ComponentPara
 	if !ok {
 		return nil, Range{}, errComponentParamNotRenamable
 	}
-	if err := s.loadModuleParams(filepath.Dir(path)); err != nil {
+	offset := byteOffsetForPosition(text, position.Line, position.Character, s.enc)
+	if err := s.loadComponentParams(path, offset); err != nil {
 		return nil, Range{}, fmt.Errorf("component parameter analysis failed: %w", err)
 	}
-	offset := byteOffsetForPosition(text, position.Line, position.Character, s.enc)
 	var found *ComponentParamRenameFact
 	var foundPos token.Position
 	for index := range s.moduleParams {
@@ -125,12 +125,15 @@ func (s *Server) componentParamAt(uri string, position Position) (*ComponentPara
 	return found, rangeForSpan(text, foundPos.Offset, foundPos.Offset+len(found.Name), s.enc), nil
 }
 
-func (s *Server) loadModuleParams(dir string) error {
-	dir = filepath.Clean(dir)
-	if s.moduleParamsValid && s.moduleParamsDir == dir {
+// loadComponentParams loads the parameter families of the component whose
+// parameter the cursor names, cached for that cursor until any mutation
+// (prepareRename followed by rename at the same position reuses it).
+func (s *Server) loadComponentParams(path string, offset int) error {
+	cursor := path + "#" + strconv.Itoa(offset)
+	if s.moduleParamsValid && s.moduleParamsCursor == cursor {
 		return nil
 	}
-	facts, err := s.analyzer.AnalyzeModuleParams(dir, s.docs.allOpenGSX())
+	facts, err := s.analyzer.ComponentParamFamilies(path, offset)
 	if err != nil {
 		return err
 	}
@@ -148,7 +151,7 @@ func (s *Server) loadModuleParams(dir string) error {
 	}
 	s.moduleParams = facts
 	s.moduleParamsValid = true
-	s.moduleParamsDir = dir
+	s.moduleParamsCursor = cursor
 	return nil
 }
 

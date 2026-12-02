@@ -47,12 +47,20 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 	if !utilIsCandidate {
 		t.Fatal("util is not in the source inventory, so excluding it below proves nothing")
 	}
-	dirs, err := m.reverseDependencyGoDirs()
+	// The Go-only packages an outside-the-module key is scoped to are the ones
+	// that reach a gsx package.
+	scope, err := m.ReferenceScope("fmt", false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var dirs []string
+	for _, dir := range scope {
+		if !m.isGsxPackage(dir) {
+			dirs = append(dirs, dir)
+		}
+	}
 	if len(dirs) != 1 || filepath.Base(dirs[0]) != "cmd" {
-		t.Fatalf("reverseDependencyGoDirs = %v, want [cmd] (util is Go-only but reaches no gsx package)", dirs)
+		t.Fatalf("Go-only dirs in the fmt scope = %v, want [cmd] (util is Go-only but reaches no gsx package)", dirs)
 	}
 	index, pkg, err := m.GoPackageIndex(dirs[0])
 	if err != nil {

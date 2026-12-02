@@ -385,6 +385,7 @@ func (m *Module) invalidateConfiguredSourceStateLocked() {
 	m.pkgResults = map[string]*PackageResult{}
 	m.goPkgAnalyses = map[string]*goPackageAnalysis{}
 	m.importDirs = nil
+	m.refGraph = nil
 }
 
 // invalidateLocked drops the reverse-closure of ordinary dirs from pkgTypes and
@@ -411,6 +412,9 @@ func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 		delete(m.pkgResults, d)
 		delete(m.goPkgAnalyses, d)
 		delete(m.importDirs, d)
+	}
+	if len(scope.dirs) != 0 {
+		m.refGraph = nil
 	}
 	return scope.sorted()
 }
@@ -527,26 +531,7 @@ func (m *Module) recordImports(dir string, paths []string) {
 	gsxConsumer := m.sourceGsxDirs[filepath.Clean(dir)]
 	m.mu.Unlock()
 	if !inventoryReady || gsxConsumer {
-		// Configured functions are implicit code-generation dependencies only
-		// for GSX consumers. Go-only packages participate in the shipping graph,
-		// but their type-check does not consult filters, aliases, renderers, or a
-		// class merger; adding those edges would invent dependencies absent from
-		// both their authored source and their compilation.
-		filterPaths := m.opts.FilterPkgs
-		if options, ok := m.dirOptionsFor(dir); ok && options.FilterPkgs != nil {
-			filterPaths = options.FilterPkgs
-		}
-		configuredPaths := append([]string(nil), filterPaths...)
-		for _, alias := range m.opts.Aliases {
-			configuredPaths = append(configuredPaths, alias.PkgPath)
-		}
-		for _, renderer := range finalRendererAliases(m.opts.Renderers) {
-			configuredPaths = append(configuredPaths, renderer.PkgPath)
-		}
-		if merger := m.classMergerFor(dir); merger != nil {
-			configuredPaths = append(configuredPaths, merger.PkgPath)
-		}
-		for _, path := range configuredPaths {
+		for _, path := range m.configuredImportPaths(dir) {
 			if dd, ok := m.sourcePackageDir(path); ok && dd != dir {
 				deps[dd] = true
 			}
@@ -569,6 +554,32 @@ func (m *Module) recordImports(dir string, paths []string) {
 	}
 	sort.Strings(newDeps)
 	m.imports[dir] = newDeps
+}
+
+// configuredImportPaths lists the import paths a GSX consumer in dir depends on
+// through configuration rather than authored import specs: its filter packages,
+// aliases, renderers and class merger. Configured functions are implicit
+// code-generation dependencies only for GSX consumers. Go-only packages
+// participate in the shipping graph, but their type-check does not consult
+// filters, aliases, renderers, or a class merger; adding those edges would
+// invent dependencies absent from both their authored source and their
+// compilation.
+func (m *Module) configuredImportPaths(dir string) []string {
+	filterPaths := m.opts.FilterPkgs
+	if options, ok := m.dirOptionsFor(dir); ok && options.FilterPkgs != nil {
+		filterPaths = options.FilterPkgs
+	}
+	configuredPaths := append([]string(nil), filterPaths...)
+	for _, alias := range m.opts.Aliases {
+		configuredPaths = append(configuredPaths, alias.PkgPath)
+	}
+	for _, renderer := range finalRendererAliases(m.opts.Renderers) {
+		configuredPaths = append(configuredPaths, renderer.PkgPath)
+	}
+	if merger := m.classMergerFor(dir); merger != nil {
+		configuredPaths = append(configuredPaths, merger.PkgPath)
+	}
+	return configuredPaths
 }
 
 // recordTargetImports replaces one package's edges in the exact-target
@@ -1879,6 +1890,9 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 	if ok && entry.hash == hash && entry.classifier == classifier {
 		return gsxast.CloneFile(entry.file), entry.whitespace, nil
 	}
+	m.mu.Lock()
+	m.gsxParses++
+	m.mu.Unlock()
 	f, perrs := gsxparser.ParseFileWithClassifier(fset, path, src, 0, classifier)
 	if len(perrs) > 0 {
 		diags := make([]diag.Diagnostic, 0, len(perrs))

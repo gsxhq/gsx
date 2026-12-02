@@ -80,7 +80,7 @@ func (a *overrideLifetimeAnalyzer) PackageSymbolGraph(string) (*sourceintel.Symb
 func (a *overrideLifetimeAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *overrideLifetimeAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *overrideLifetimeAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 
@@ -126,7 +126,7 @@ func (a *blockingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph,
 func (a *blockingAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *blockingAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *blockingAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 

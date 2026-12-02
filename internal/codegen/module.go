@@ -260,6 +260,9 @@ type Module struct {
 	sourceIndexBuildCount int                        // count of retained semantic index builds (observability; test hook)
 	goPackageAnalyses     int                        // count of Go-only package analyses actually performed (observability; test hook)
 	shardBuilds           int                        // count of package symbol-graph shards built (observability; IndexCounters)
+	refGraph              *referenceGraph            // reverse import graph for ReferenceScope; nil once any package's edges may have changed; guarded by mu
+	refGraphBuilds        int                        // count of refGraph builds (observability; IndexCounters)
+	gsxParses             int                        // count of .gsx parse-cache misses (observability; IndexCounters)
 	importDirs            map[string]importDirsEntry // dir -> its module-local import dirs (shippingImportDirsKnown), evicted with the dir's analysis; guarded by mu
 	shardMu               sync.Mutex                 // serializes PackageShard's lazy build so a shard is built once per analysis
 	companionIndexSkips   int                        // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
@@ -1315,6 +1318,7 @@ func (m *Module) rebuildFset() {
 	m.pkgResults = map[string]*PackageResult{}
 	m.goPkgAnalyses = map[string]*goPackageAnalysis{}
 	m.importDirs = nil
+	m.refGraph = nil
 	// The parse cache's token.Pos values reference token.File entries in the old
 	// fset; a fresh fset orphans them, so it must be flushed in the same critical
 	// section that replaces the fset.

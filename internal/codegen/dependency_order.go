@@ -76,14 +76,6 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 // shipping universe, choosing the GSX or Go-only source exactly as
 // typesPackageWith does. Assumes analysisMu.
 func (m *Module) shippingImportDirs(dir string) []string {
-	deps, _ := m.shippingImportDirsKnown(dir)
-	return deps
-}
-
-// shippingImportDirsKnown is shippingImportDirs that also reports whether the
-// import set is complete: false when dir's .gsx or companion Go sources could
-// not be read, so some imports may be missing. Assumes analysisMu.
-func (m *Module) shippingImportDirsKnown(dir string) ([]string, bool) {
 	m.mu.Lock()
 	ready := m.sourceInventoryReady
 	source, found := m.sourcePackages[dir]
@@ -91,10 +83,9 @@ func (m *Module) shippingImportDirsKnown(dir string) ([]string, bool) {
 	m.mu.Unlock()
 
 	var paths []string
-	known := true
 	switch {
 	case ready && !found:
-		return nil, true
+		return nil
 	case ready && !gsxSource:
 		for _, retained := range source.syntaxByFile {
 			filePaths, ok := parsedImportPaths(retained.file)
@@ -105,7 +96,7 @@ func (m *Module) shippingImportDirsKnown(dir string) ([]string, bool) {
 	default:
 		parsed, err := m.parsePackageWithFset(dir, m.fset)
 		if err != nil {
-			return nil, false
+			return nil
 		}
 		for _, f := range parsed.files {
 			for _, spec := range fileImportSpecs(f, nil) {
@@ -113,10 +104,9 @@ func (m *Module) shippingImportDirsKnown(dir string) ([]string, bool) {
 			}
 		}
 		_, goImportPaths, err := m.companionGoSources(dir, parsed.files)
-		if err != nil {
-			known = false
+		if err == nil {
+			paths = append(paths, goImportPaths...)
 		}
-		paths = append(paths, goImportPaths...)
 	}
 
 	seen := map[string]bool{}
@@ -130,5 +120,5 @@ func (m *Module) shippingImportDirsKnown(dir string) ([]string, bool) {
 		deps = append(deps, dep)
 	}
 	sort.Strings(deps)
-	return deps, known
+	return deps
 }

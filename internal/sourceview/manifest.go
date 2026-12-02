@@ -115,6 +115,10 @@ type FileFact struct {
 	present     bool
 	packageName string
 	importsKey  string
+	// importsComplete is false when the source did not parse far enough to
+	// read its import declarations, so Imports may be missing some. It does
+	// not enter ReloadReasonFor: a mid-edit parse error is not a reload.
+	importsComplete bool
 }
 
 // Present reports whether the source exists in the logical view.
@@ -123,6 +127,11 @@ func (fact FileFact) Present() bool { return fact.present }
 // PackageName reports the parsed package clause, or an empty string when it
 // could not be recovered.
 func (fact FileFact) PackageName() string { return fact.packageName }
+
+// ImportsComplete reports whether Imports is the file's whole import set: true
+// for an absent file and for one whose imports parsed, false when a parse
+// error left them unknown.
+func (fact FileFact) ImportsComplete() bool { return fact.importsComplete }
 
 // Imports returns the sorted, unique authored import paths, excluding import C.
 func (fact FileFact) Imports() []string {
@@ -911,6 +920,7 @@ func Inspect(path string, source []byte, present bool) FileFact {
 	inspectCalls.Add(1)
 	fact := FileFact{present: present}
 	if !present {
+		fact.importsComplete = true
 		return fact
 	}
 	fset := token.NewFileSet()
@@ -927,6 +937,7 @@ func Inspect(path string, source []byte, present bool) FileFact {
 		return fact
 	}
 	fact.importsKey = strings.Join(imports, "\x00")
+	fact.importsComplete = true
 	return fact
 }
 

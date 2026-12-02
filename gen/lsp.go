@@ -781,19 +781,9 @@ func packagesInDependencyOrder(m *codegen.Module, dirs []string) map[string]pack
 	return byDir
 }
 
-// AnalyzeModuleParams returns complete GSX-authored parameter families for
-// semantic rename: every family dir's package declares or references. Unlike
-// references, rename cannot use partial results: an un-analyzable GSX package
-// in a family's scope could contain an omitted invocation, which would make the
-// resulting WorkspaceEdit silently partial, so any analysis error there fails.
-//
-// Codegen publishes declarations, semantic body uses, and exact planner-bound
-// invocation attrs independently per package. This method joins them by the
-// stable semantic key (target package path, component key, ordinal) over each
-// declaring package's reverse closure — the only packages that can invoke it.
-// A ref without a GSX declaration family is intentionally ignored: it belongs
-// to a plain-Go callable or an invalid/non-equivalent GSX family and is not a
-// safe rename target.
+// AnalyzeModuleParams returns the complete GSX-authored parameter families dir's
+// package declares or references (see joinComponentParamFamilies). The language
+// server asks for one family's component instead (ComponentParamFamilies).
 func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp.ComponentParamRenameFact, error) {
 	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
@@ -806,10 +796,6 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 	if cursor == nil {
 		return nil, nil // a Go-only package holds no .gsx parameter site
 	}
-	// The families a cursor in dir can name are the ones dir's package declares
-	// or references. Each is complete over its declaring package's reverse
-	// dependencies: an invocation needs the component, so it lives in a
-	// package that imports the declaring one (or is it).
 	declaring := map[string]bool{}
 	for _, declaration := range cursor.ComponentParamDecls {
 		declaring[declaration.PackagePath] = true
@@ -817,8 +803,76 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 	for _, reference := range cursor.ComponentParamRefs {
 		declaring[reference.PackagePath] = true
 	}
-	scope := []string{abs}
-	for _, packagePath := range slices.Sorted(maps.Keys(declaring)) {
+	return joinComponentParamFamilies(m, abs, slices.Sorted(maps.Keys(declaring)), func(key lsp.ComponentParamKey) bool {
+		return declaring[key.PackagePath]
+	})
+}
+
+// ComponentParamFamilies returns the complete parameter families of the one
+// component whose parameter the cursor at (path, offset) names — at a
+// declaration, an invocation attribute or a body use — or nil when the cursor
+// names none. The join covers only that component's declaring package and the
+// packages that transitively import it.
+func (a lspAnalyzer) ComponentParamFamilies(path string, offset int) ([]lsp.ComponentParamRenameFact, error) {
+	m, abs, err := a.moduleForDir(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	cursor, err := m.Package(abs)
+	if err != nil {
+		return nil, fmt.Errorf("analyze component parameter package %s: %w", abs, err)
+	}
+	if cursor == nil {
+		return nil, nil
+	}
+	target, ok := componentParamKeyAt(cursor, path, offset)
+	if !ok {
+		return nil, nil
+	}
+	return joinComponentParamFamilies(m, abs, []string{target.PackagePath}, func(key lsp.ComponentParamKey) bool {
+		return key.PackagePath == target.PackagePath && key.ComponentKey == target.ComponentKey
+	})
+}
+
+// componentParamKeyAt finds the parameter family whose name the cursor at
+// (path, offset) sits on in one analyzed package's published facts.
+func componentParamKeyAt(result *codegen.PackageResult, path string, offset int) (lsp.ComponentParamKey, bool) {
+	path = filepath.Clean(path)
+	covers := func(position token.Position, name string) bool {
+		return filepath.Clean(position.Filename) == path && offset >= position.Offset && offset < position.Offset+len(name)
+	}
+	for _, declaration := range result.ComponentParamDecls {
+		for _, position := range declaration.Decls {
+			if covers(position, declaration.Name) {
+				return lsp.ComponentParamKey{PackagePath: declaration.PackagePath, ComponentKey: declaration.ComponentKey, Ordinal: declaration.Ordinal}, true
+			}
+		}
+	}
+	for _, reference := range result.ComponentParamRefs {
+		if covers(reference.Ref, reference.Name) {
+			return lsp.ComponentParamKey{PackagePath: reference.PackagePath, ComponentKey: reference.ComponentKey, Ordinal: reference.Ordinal}, true
+		}
+	}
+	return lsp.ComponentParamKey{}, false
+}
+
+// joinComponentParamFamilies returns the families keep selects, each complete.
+// Rename cannot use partial results: an un-analyzable GSX package in a family's
+// scope could contain an omitted invocation, which would make the resulting
+// WorkspaceEdit silently partial, so any analysis error there fails.
+//
+// Codegen publishes declarations, semantic body uses, and exact planner-bound
+// invocation attrs independently per package. This joins them by the stable
+// semantic key (target package path, component key, ordinal) over cursorDir
+// and each declaring package's reverse closure (Module.ReferenceScope): an
+// invocation must reach the component's package, through an authored import
+// or a configured one, so no other package can hold one. keep must select only
+// families declared in declaringPaths. A ref without a GSX declaration family
+// is intentionally ignored: it belongs to a plain-Go callable or an
+// invalid/non-equivalent GSX family and is not a safe rename target.
+func joinComponentParamFamilies(m *codegen.Module, cursorDir string, declaringPaths []string, keep func(lsp.ComponentParamKey) bool) ([]lsp.ComponentParamRenameFact, error) {
+	scope := []string{cursorDir}
+	for _, packagePath := range declaringPaths {
 		dirs, err := m.ReferenceScope(packagePath, true)
 		if err != nil {
 			return nil, err
@@ -857,7 +911,7 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 				declaration.Name == "" || declaration.Origin == nil || len(declaration.Decls) == 0 {
 				return nil, errors.New("codegen published an incomplete component parameter family")
 			}
-			if !declaring[key.PackagePath] {
+			if !keep(key) {
 				continue // complete only over its own declaring package's closure
 			}
 			if _, exists := byKey[key]; exists {

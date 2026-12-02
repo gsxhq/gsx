@@ -39,7 +39,7 @@ func (nilAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) 
 func (nilAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (nilAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (nilAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 func (nilAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) { return nil, nil }
@@ -301,7 +301,7 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	primeModuleCaches := func() {
 		server.moduleParams = []ComponentParamRenameFact{{Name: "param"}}
 		server.moduleParamsValid = true
-		server.moduleParamsDir = first
+		server.moduleParamsCursor = first
 		server.moduleSyms = make(map[string]moduleSymbolCache, len(server.workspaceModules))
 		for _, module := range server.workspaceModules {
 			server.moduleSyms[module] = moduleSymbolCache{symbols: []Symbol{{Name: "symbol", NamePos: token.Position{Filename: filepath.Join(module, "page.gsx")}}}, valid: true}
@@ -309,8 +309,8 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	}
 	assertOnlyNonSymbolCachesInvalidated := func(t *testing.T, wantSymbolModules ...string) {
 		t.Helper()
-		if server.moduleParams != nil || server.moduleParamsValid || server.moduleParamsDir != "" {
-			t.Fatalf("whole-module caches retained: params=%v/%v/%q", server.moduleParams, server.moduleParamsValid, server.moduleParamsDir)
+		if server.moduleParams != nil || server.moduleParamsValid || server.moduleParamsCursor != "" {
+			t.Fatalf("whole-module caches retained: params=%v/%v/%q", server.moduleParams, server.moduleParamsValid, server.moduleParamsCursor)
 		}
 		if len(server.moduleSyms) != len(wantSymbolModules) {
 			t.Fatalf("symbol cache modules = %v, want %v", server.moduleSyms, wantSymbolModules)

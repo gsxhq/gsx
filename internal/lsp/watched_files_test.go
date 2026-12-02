@@ -155,7 +155,7 @@ func (a *watchedFilesAnalyzer) Analyze(dir string, _ map[string][]byte) (*Packag
 	return &Package{}, nil
 }
 
-func (a *watchedFilesAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *watchedFilesAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return append([]ComponentParamRenameFact(nil), a.renameFacts...), nil
 }
 

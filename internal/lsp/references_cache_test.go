@@ -106,7 +106,7 @@ func (a *moduleRefsAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.
 	}
 	return a.PackageSymbolGraph(dir)
 }
-func (a *moduleRefsAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *moduleRefsAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 func (a *moduleRefsAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
