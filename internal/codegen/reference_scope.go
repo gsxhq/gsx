@@ -214,10 +214,9 @@ func (m *Module) cachedReferenceGraph() *referenceGraph {
 	}
 	gsxPaths := map[string][]string{}
 	incomplete := map[string]bool{}
+	// A dir is a gsx package exactly when isGsxPackage says so: it holds any
+	// inventory fact (an absent file's fact has no imports and is complete).
 	for path, fact := range m.sourceInventoryFacts {
-		if !fact.Present() {
-			continue
-		}
 		dir := filepath.Dir(path)
 		gsxPaths[dir] = append(gsxPaths[dir], path)
 		if !fact.ImportsComplete() {

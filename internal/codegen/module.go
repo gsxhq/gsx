@@ -263,7 +263,8 @@ type Module struct {
 	refGraph              *referenceGraph            // reverse import graph for ReferenceScope; nil once any package's edges may have changed; guarded by mu
 	refGraphBuilds        int                        // count of refGraph builds (observability; IndexCounters)
 	gsxParses             int                        // count of .gsx parse-cache misses (observability; IndexCounters)
-	importDirs            map[string]importDirsEntry // dir -> its module-local import dirs (shippingImportDirsKnown), evicted with the dir's analysis; guarded by mu
+	factDirs              map[string]int             // dir -> number of sourceInventoryFacts entries in it, so isGsxPackage is a lookup; written only through setInventoryFactLocked, deleteInventoryFactLocked and replaceInventoryFactsLocked; guarded by mu
+	importDirs            map[string]importDirsEntry // dir -> its module-local import dirs (referenceImportDirs), evicted with the dir's analysis; guarded by mu
 	shardMu               sync.Mutex                 // serializes PackageShard's lazy build so a shard is built once per analysis
 	companionIndexSkips   int                        // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
 	gcImporter            types.Importer             // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
@@ -455,10 +456,7 @@ func (m *Module) SetOverride(absPath string, src []byte) []string {
 			m.sourceManifestEpoch++
 		}
 		if tracksInventoryFact {
-			if m.sourceInventoryFacts == nil {
-				m.sourceInventoryFacts = map[string]gsxSourceInventoryFact{}
-			}
-			m.sourceInventoryFacts[absPath] = newInventoryFact
+			m.setInventoryFactLocked(absPath, newInventoryFact)
 			m.updateSourceReloadReasonLocked(absPath, newInventoryFact, true)
 		}
 		if strings.HasSuffix(absPath, ".go") && changed {
@@ -545,9 +543,9 @@ func (m *Module) ClearOverride(absPath string) ([]string, error) {
 				m.sourceManifestEpoch++
 			}
 			if basePresent {
-				m.sourceInventoryFacts[absPath] = newFact
+				m.setInventoryFactLocked(absPath, newFact)
 			} else {
-				delete(m.sourceInventoryFacts, absPath)
+				m.deleteInventoryFactLocked(absPath)
 			}
 			m.updateSourceReloadReasonLocked(absPath, newFact, basePresent)
 		}
@@ -844,7 +842,7 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		m.sourceManifest = manifest
 		m.helperGoSourceManifest = manifest
 		m.sourceGsxDirs = manifest.GSXDirs()
-		m.sourceInventoryFacts = manifest.Facts()
+		m.replaceInventoryFactsLocked(manifest.Facts())
 		m.sourceReloadReasons = map[string]sourceview.ReloadReason{}
 		m.sourceInventoryReady = true
 		m.sourceInventoryDirty = false
@@ -1299,7 +1297,7 @@ func (m *Module) rebuildFset() {
 	m.sourceManifest = nil
 	m.helperGoSourceManifest = nil
 	m.directHelperGoViews = map[string]helperGoView{}
-	m.sourceInventoryFacts = map[string]gsxSourceInventoryFact{}
+	m.replaceInventoryFactsLocked(map[string]gsxSourceInventoryFact{})
 	m.sourceReloadReasons = map[string]sourceview.ReloadReason{}
 	m.sourceInventoryReady = false
 	m.sourceInventoryDirty = false

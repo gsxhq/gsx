@@ -556,6 +556,43 @@ func (m *Module) recordImports(dir string, paths []string) {
 	m.imports[dir] = newDeps
 }
 
+// setInventoryFactLocked records path's inventory fact. Every write to
+// sourceInventoryFacts goes through it, deleteInventoryFactLocked or
+// replaceInventoryFactsLocked, which keep factDirs exact. Assumes m.mu.
+func (m *Module) setInventoryFactLocked(path string, fact gsxSourceInventoryFact) {
+	if m.sourceInventoryFacts == nil {
+		m.sourceInventoryFacts = map[string]gsxSourceInventoryFact{}
+	}
+	if _, exists := m.sourceInventoryFacts[path]; !exists {
+		if m.factDirs == nil {
+			m.factDirs = map[string]int{}
+		}
+		m.factDirs[filepath.Dir(path)]++
+	}
+	m.sourceInventoryFacts[path] = fact
+}
+
+// deleteInventoryFactLocked drops path's inventory fact. Assumes m.mu.
+func (m *Module) deleteInventoryFactLocked(path string) {
+	if _, exists := m.sourceInventoryFacts[path]; !exists {
+		return
+	}
+	delete(m.sourceInventoryFacts, path)
+	dir := filepath.Dir(path)
+	if m.factDirs[dir]--; m.factDirs[dir] <= 0 {
+		delete(m.factDirs, dir)
+	}
+}
+
+// replaceInventoryFactsLocked installs a whole new fact set. Assumes m.mu.
+func (m *Module) replaceInventoryFactsLocked(facts map[string]gsxSourceInventoryFact) {
+	m.sourceInventoryFacts = facts
+	m.factDirs = make(map[string]int, len(facts))
+	for path := range facts {
+		m.factDirs[filepath.Dir(path)]++
+	}
+}
+
 // configuredImportPaths lists the import paths a GSX consumer in dir depends on
 // through configuration rather than authored import specs: its filter packages,
 // aliases, renderers and class merger. Configured functions are implicit
@@ -795,14 +832,9 @@ func (m *Module) isGsxPackage(dir string) bool {
 	m.mu.Lock()
 	ready := m.sourceInventoryReady
 	if ready {
-		for path := range m.sourceInventoryFacts {
-			if filepath.Dir(path) == dir {
-				m.mu.Unlock()
-				return true
-			}
-		}
+		gsx := m.factDirs[dir] > 0
 		m.mu.Unlock()
-		return false
+		return gsx
 	}
 	for path := range m.overrides {
 		if filepath.Dir(path) == dir && strings.HasSuffix(path, ".gsx") {
