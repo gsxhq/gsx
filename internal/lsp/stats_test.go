@@ -76,12 +76,12 @@ func TestStatsRequest(t *testing.T) {
 	}
 	// The stats request reports before its own dispatch finishes, so it is
 	// not yet in its histogram.
-	for method, want := range map[string]int64{"initialize": 1, "textDocument/didOpen": 1, unhandledMethod: 3} {
+	for method, want := range map[string]int64{"initialize": 1, "textDocument/didOpen": 1, "$/cancelRequest": 1, unhandledMethod: 2} {
 		if report.Latency[method].Count != want || report.QueueWait[method].Count != want {
 			t.Errorf("%s: latency %+v, queue wait %+v; want %d samples each", method, report.Latency[method], report.QueueWait[method], want)
 		}
 	}
-	for _, method := range []string{"$/cancelRequest", "x/unknownNotification", "x/unknownRequest"} {
+	for _, method := range []string{"x/unknownNotification", "x/unknownRequest"} {
 		if _, ok := report.Latency[method]; ok {
 			t.Errorf("unhandled method %s has its own histogram; want it under %s", method, unhandledMethod)
 		}

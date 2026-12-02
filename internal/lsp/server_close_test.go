@@ -56,12 +56,16 @@ func TestDidCloseClearFailureIsLoggedAndReanalyzedFailClosed(t *testing.T) {
 			"uri": closedURI, "text": "package page\ncomponent Closed() { <div/> }\n", "version": 1,
 		}},
 	})
+	in += settleFrame(900)
 	in += framed(t, map[string]any{
 		"jsonrpc": "2.0", "method": "textDocument/didOpen",
 		"params": map[string]any{"textDocument": map[string]any{
 			"uri": remainingURI, "text": "package page\ncomponent Remaining() { <div/> }\n", "version": 1,
 		}},
 	})
+	// Barriers keep each transition's analysis ahead of the next transition,
+	// so the event order below is deterministic.
+	in += settleFrame(901)
 	in += framed(t, map[string]any{
 		"jsonrpc": "2.0", "method": "textDocument/didClose",
 		"params": map[string]any{"textDocument": map[string]any{"uri": closedURI}},
@@ -101,12 +105,16 @@ func TestDidCloseClearsAnalyzerOverrideBeforeReanalyzingRemainingDocuments(t *te
 			"uri": closedURI, "text": "package page\ncomponent Closed() { <div/> }\n", "version": 1,
 		}},
 	})
+	in += settleFrame(900)
 	in += framed(t, map[string]any{
 		"jsonrpc": "2.0", "method": "textDocument/didOpen",
 		"params": map[string]any{"textDocument": map[string]any{
 			"uri": remainingURI, "text": "package page\ncomponent Remaining() { <div/> }\n", "version": 1,
 		}},
 	})
+	// Barriers keep each transition's analysis ahead of the next transition,
+	// so the event order below is deterministic.
+	in += settleFrame(901)
 	in += framed(t, map[string]any{
 		"jsonrpc": "2.0", "method": "textDocument/didClose",
 		"params": map[string]any{"textDocument": map[string]any{"uri": closedURI}},

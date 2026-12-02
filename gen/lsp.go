@@ -87,6 +87,9 @@ type moduleOverride struct {
 	configPath string
 }
 
+// The server warms a module in the background on the first open in it.
+var _ lsp.WarmUpper = lspAnalyzer{}
+
 // newLSPAnalyzer constructs an lspAnalyzer with an empty warm-module cache.
 func newLSPAnalyzer(cfg config, warnw io.Writer) lspAnalyzer {
 	return lspAnalyzer{
@@ -691,45 +694,41 @@ func (a lspAnalyzer) AnalyzeEphemeral(dir, path string, content []byte) (*lsp.Pa
 	return adaptPackageResult(pr), nil
 }
 
-// AnalyzeEphemeralNonBlocking is the non-blocking variant of AnalyzeEphemeral
-// (see codegen.Module.TryAnalyzeEphemeral). It returns acquired=false without
-// analyzing when the warm Module's analysis lock is already held by an
-// in-flight background Package/Generate — the LSP dispatch loop uses it so a
-// completion or nav request never stalls behind that background work. On
-// acquired=true the (*lsp.Package, error) pair is identical to
-// AnalyzeEphemeral's; on acquired=false the package is nil and the handler
-// serves a retained-snapshot fallback (or replies empty/null) instead. A
-// module-resolution error (root/config/warm-Module setup) is returned with
-// acquired=false since no analysis was attempted.
-func (a lspAnalyzer) AnalyzeEphemeralNonBlocking(dir, path string, content []byte) (*lsp.Package, bool, error) {
-	root, modPath, err := moduleRoot(dir)
-	if err != nil {
-		return nil, false, err
-	}
-	merged := resolveConfigBestEffort(dir, a.optCfg, a.warnw)
-	m, _, err := a.module(root, modPath, merged)
-	if err != nil {
-		return nil, false, err
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, false, err
-	}
+// WarmUp is the background load behind criteria U2 and U3 (see
+// lsp.WarmUpper): it prepares what the first request from path's buffer
+// needs. For a .gsx buffer that is its package's retained analysis; for a .go
+// buffer, its package's symbol shard, which is what .go navigation reads
+// first. Both load the module's world. A module that authors no .gsx loads
+// nothing: gsx answers nothing there, and the load would cost gigabytes
+// beside gopls for no answer.
+func (a lspAnalyzer) WarmUp(path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	pr, acquired, err := m.TryAnalyzeEphemeral(abs, filepath.Clean(absPath), content)
-	if !acquired {
-		return nil, false, err
-	}
+	root, _, err := moduleRoot(filepath.Dir(absPath))
 	if err != nil {
-		return nil, true, err
+		return err
 	}
-	if pr == nil {
-		return &lsp.Package{}, true, nil
+	if !strings.HasSuffix(absPath, ".gsx") {
+		dirs, err := discoverDirs([]string{root})
+		if err != nil {
+			return err
+		}
+		if len(dirs) == 0 {
+			return nil
+		}
 	}
-	return adaptPackageResult(pr), true, nil
+	m, dir, err := a.moduleForDir(filepath.Dir(absPath))
+	if err != nil {
+		return err
+	}
+	if strings.HasSuffix(absPath, ".gsx") {
+		_, err = m.Package(dir)
+		return err
+	}
+	_, err = m.PackageShard(dir)
+	return err
 }
 
 // ReferenceShards returns the shards of key's reference scope other than dir's

@@ -58,7 +58,7 @@ func semanticHoverOccurrenceFromSources(pkg *Package, path string, source []byte
 // often a mid-edit unparseable buffer analyzed down to a diagnostics-only shell —
 // it retries the same cascade against one ephemeral analysis of the
 // completion-repaired buffer (hoverFallback).
-func (s *Server) handleHover(f frame) error {
+func (s *snapshot) handleHover(f frame) error {
 	var p textDocumentPositionParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, nil)
@@ -93,7 +93,7 @@ func (s *Server) handleHover(f frame) error {
 // package on a total miss. answered=true means a branch matched and result is the
 // reply (possibly nil); answered=false means the caller may try the fallback.
 // source is the exact bytes pkg was analyzed from, for the SourceIndex guards.
-func (s *Server) hoverAnswerFromPkg(pkg *Package, path string, source []byte, off int, sources *requestSourceSnapshot) (any, bool) {
+func (s *snapshot) hoverAnswerFromPkg(pkg *Package, path string, source []byte, off int, sources *requestSourceSnapshot) (any, bool) {
 	if pkg == nil {
 		return nil, false
 	}
@@ -246,16 +246,14 @@ func (s *Server) hoverAnswerFromPkg(pkg *Package, path string, source []byte, of
 // answered=false (reply null as before); note the shell gate keeps a
 // parse-but-no-typecheck result, since the component-tag hover path answers from
 // the AST alone.
-func (s *Server) hoverFallback(path, text string, off int, sources *requestSourceSnapshot) (any, bool) {
+func (s *snapshot) hoverFallback(path, text string, off int, sources *requestSourceSnapshot) (any, bool) {
 	r, insertOff, queryOff, ok := navRepair(path, text, off)
 	if !ok {
 		return nil, false
 	}
-	// Non-blocking (see definitionFallback): under contention skip the ephemeral
-	// pass and reply null rather than stall the dispatch loop behind a background
-	// analysis.
-	eph, acquired, err := s.analyzer.AnalyzeEphemeralNonBlocking(filepath.Dir(path), path, r.src)
-	if !acquired || err != nil || eph == nil || (eph.Info == nil && eph.Files == nil) {
+	// Waits for the Module's analysis lock, cancellably (see definitionFallback).
+	eph, err := s.analyzer.AnalyzeEphemeral(filepath.Dir(path), path, r.src)
+	if err != nil || eph == nil || (eph.Info == nil && eph.Files == nil) {
 		return nil, false
 	}
 	sources.setRepair(path, insertOff, len(r.patch))

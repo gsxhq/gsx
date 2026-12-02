@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"maps"
 	"path/filepath"
 	"sync"
 )
@@ -11,7 +12,9 @@ type document struct {
 }
 
 // docStore holds open document buffers keyed by URI. It is safe for concurrent
-// use; slice 1 drives it from a single goroutine but the mutex keeps it honest.
+// use. The Run goroutine owns the live store; each request reads a frozen
+// clone (see snapshot). A document is replaced on every update, never mutated,
+// so a clone shares the documents themselves.
 type docStore struct {
 	mu   sync.Mutex
 	docs map[string]*document
@@ -28,6 +31,25 @@ func (d *docStore) byDirSnapshot() map[string]bool {
 }
 
 func newDocStore() *docStore { return &docStore{docs: map[string]*document{}} }
+
+// clone returns a store holding the current documents, unaffected by later
+// transitions of s.
+func (s *docStore) clone() *docStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &docStore{docs: maps.Clone(s.docs)}
+}
+
+// paths returns the local path of every open document.
+func (s *docStore) paths() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	paths := make([]string, 0, len(s.docs))
+	for uri := range s.docs {
+		paths = append(paths, uriToPath(uri))
+	}
+	return paths
+}
 
 // count returns the number of open buffers.
 func (s *docStore) count() int {

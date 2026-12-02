@@ -117,10 +117,12 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
     - `EphemeralLockDeclines`: the TryLock declines that can degrade a reply.
   - `ManifestWalks` + `GSXDirWalks` = `ModuleWalks`.
   - `PackageResultsRetained`, `GoAnalysesRetained`, `TypesPackagesRetained`, `ExternalPackagesRetained`; `Server.RetainedPackages`; `Memory.HeapInuse`.
-  - Histograms count every client message. Queue wait starts when the reader decodes a frame; the reader hands frames over an unbuffered channel, so a backlog still in the pipe is invisible server-side (the harness measures it client-side). `$/cancelRequest` is counted; none is honored yet.
+  - Histograms count every client message. Queue wait starts when the reader decodes a frame; the reader hands frames over an unbuffered channel, so a backlog still in the pipe is invisible server-side (the harness measures it client-side). For a concurrent request, queue wait ends when it gets its goroutine, and latency runs from there to its end; cancelled requests are left out, as gopls does. `Server.CancelRequests` counts `$/cancelRequest` notifications and `Server.CancelsHonored` the requests answered -32800. `RequestsInFlight` and `WarmUpsInFlight` are gauges.
+  - `{"settle": true}` makes the request a barrier: it answers once no request, analysis or warm-up is in flight, and no later message is read until then. Counter gates and transcript tests use it between steps; the harness uses it to read counters after background work.
 - **Generator** (`internal/lspbench/synth.go`, `gsx-lspbench gen`): presets `S` (20+20), `2S`, `M` (231+256, 3.5 files, 8 hubs, depth 8, one 40-file package, 37k noise files), `L` (4x M). Writes `lspbench.json` probe positions. M's packages import fewer packages than eos's, so its import closures are shallower (11 gsx packages for the edit probe against 53 on eos).
 - **Harness** (`internal/lspbench`, `cmd/gsx-lspbench`, `make bench-lsp`): one subprocess per cold sample (RSS is `ru_maxrss`), one per warm scenario after an untimed pre-warm. Cold samples time `didOpen` plus the query. Warm after-edit samples park the debounce, so they measure the query alone; diagnostics are measured with debounce 0. Output: benchstat lines with counter deltas per op, and a p50/p95 table. External modules take a probe file in the same format.
-- **Counter gates** (`gen/lsp_counter_gate_test.go`): C1, and C3 for `.gsx` and `.go` body edits, equal at S and 2S; a `.go` import edit must still reload. C5 is gated by `TestReferencesCounterGates` (#285).
+- **Counter gates** (`gen/lsp_counter_gate_test.go`): U3 (the first open, a Go-only `.go` file, warms the module in the background with exactly one project load and two module walks), C1 (a later `.go` open: zero work), and C3 for `.gsx` and `.go` body edits, equal at S and 2S except the warm-up's type-checks, which follow the opened package; a `.go` import edit must still reload. C5 is gated by `TestReferencesCounterGates` (#285).
+- **Transcript gates** (`internal/lsp/server_concurrency_test.go`, fake analyzer, fake clock): the section 2 gates, plus: a busy analysis makes a request wait instead of answering empty while an unrelated request is answered (C7), and an edit skips a superseded analysis that has not started.
 - **What the S-vs-2S check proves.** The shared world is process-wide, so the 2S run inherits S's warm world: 2S reports fewer shared-world loads than a fresh process would, and a regression that scales with the world rather than the module can match at both sizes. The equality catches work that scales with the gsx module; the absolute budgets are what catch regressions.
 
 ### Failing CI without flakiness
@@ -258,7 +260,7 @@ First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. E
 | C5 | workspace/symbol cold / warm (after #285) | 13.5 / 28.9 s · 25 / 29 ms | 1.74 / 1.89 s · 16 / 17 ms | same | cold 1 · 283 · 389 · 2 | warm met; cold not met; #285 did not change it. Before #285: 11.5 / 14.9 s |
 | C6 | first diagnostics, cold (debounce 0) | 5.09 / 9.94 s | 1.16 / 1.22 s | 1 / 2 s | 1 · 53 · 54 · 1 | not met (it is the cold load) |
 | C6 | edit to publish (debounce 0) | 217 / 244 ms | 1.8 / 2.6 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
-| C7 | hover issued while cold references runs | 2.36 / 2.69 s | 96 / 101 ms | queue wait 10 / 50 ms | — | **not met**: serial dispatch |
+| C7 | hover issued while cold references runs | 2.36 / 2.69 s | 96 / 101 ms | queue wait 10 / 50 ms | — | **not met**: serial dispatch. Re-measured after concurrent dispatch: see "C7 and UX" below |
 | C8 | peak RSS, cold first query / during module-wide queries | 2.4–2.6 GB / 3.3 GB; 4.1 GB in the mixed stream | 150 MB / 200–250 MB | 600 MB steady | 1,292 external packages retained | not met (decision 1: tracked, not gated) |
 
 **`.go` edits in place.** An unsaved `.go` edit is settled at the next analysis: when the bytes go/build reads (leading comments, package clause, imports) are unchanged and the file imports neither `C` nor `embed`, its syntax is swapped into the retained package and only the edited package and its reverse closure are evicted. Any other edit reloads, as before. Measured on the same probe, main (eeef8136) against the change, run back to back with the same binary harness, 20 samples each, load average 12–17:
@@ -272,7 +274,22 @@ An edit that passes through a parse error still reloads twice (into the error, t
 
 **What M does and does not stand in for.** M matches eos's package counts. Its cold cost is about 3x lower because it has 85 external packages against eos's 1,292, and its packages import fewer packages (a closure of 11 against 53 for the edit probe). Scaling and counter regressions show on M; absolute cold latency and RSS need eos. A third-party dependency closure would be a generator parameter, if M should track eos's cold cost.
 
-**Unmeasured, still open.** Cancellation (U5) has no server support to measure. Progress (U1) has none to observe. The C1 split between first open and later opens.
+**C7 and UX after concurrent dispatch** (2026-12-02, `gsx-lspbench run -count 20`, same eos commit and probes, load average 6–11). Requests now start in arrival order on snapshots and run concurrently; the module loads in the background on the first open (U3). The harness reads counters after a settling `gsx/stats`, so cold rows include the warm-up.
+
+| # | Scenario | eos p50 / p95 | M p50 / p95 (3 samples) | Target | Verdict |
+|---|---|---|---|---|---|
+| C7 | hover issued while references runs (mixed): client-observed | 141 / 152 ms (was 2.36 / 2.69 s) | 1.6 / 1.6 ms | — | the hover follows a `.gsx` edit, so this is its own after-edit analysis (hover-after-edit alone: 183 / 241 ms above), plus waiting for the Module lock between two of the references' per-package analyses |
+| C7 | same, server-side queue wait (frame read to dispatch) | all 21 hovers < 10 ms bucket; max 0.07 ms | — | 10 / 50 ms | **met** |
+| C7 / U5 | `$/cancelRequest` on a definition waiting for the cold warm-up, to its -32800 | 64 / 66 ms | — | 100 ms | **met**. Nearly all of it is the preceding `didOpen`, still about 60 ms on the dispatch loop (C1, first-open `codegen.Open`); the cancel itself is answered on arrival |
+| U1 | cold open of a `.gsx` until the client sees `$/progress` begin | 566 / 570 ms | 566 / 567 ms | begin by 500 ms of work | **met**: 500 ms delay plus the `window/workDoneProgress/create` round trip |
+| U4 | first `.go`→`.gsx` definition right after a cold open: first reply | 265 / 269 ms (`null`) | 265 / 265 ms | `null` after 200 ms | **met**: gopls answers the Go side meanwhile |
+| U4 | first `.gsx`→`.gsx` definition right after a cold open | 3.90 / 3.96 s, progress shown from 0.57 s | 1.08 / 1.10 s | wait with progress | met; the wait is the load (C4) |
+| C4 | cold `.go`→`.gsx` definition, time to first result (open, warm-up, query) | 3.55 / 3.59 s | 1.11 / 1.14 s | 1 / 2 s | not met (the load); was 3.84 / 4.38 s with the load inside the request |
+| C1 | open `.go` in a Go-only package (first open; the warm-up it starts is untimed) | 63 / 68 ms | 64 / 160 ms | 2 / 10 ms | latency not met, as before |
+
+What the user sees on the first query, on eos: opening a `.gsx` shows "gsx: loading packages" at about 0.57 s, and a `.gsx` query waits for it, answering after about 3.9 s. From a `.go` file the first gsx answer is `null` within about 0.27 s, while gopls answers the Go side; a `.go`→`.gsx` definition issued after the progress ends answers in under 1 ms. Unrelated requests are answered throughout, and a cancelled waiter is answered at once.
+
+**Unmeasured, still open.** The C1 split between first open and later opens. A running analysis cannot be interrupted: codegen takes no context, so cancellation releases the waiting request and skips a superseded analysis that has not started, but a running one finishes and its result is discarded. Requests share the analyzer's mutable state rather than a snapshot of it: a request that started before a notification may see the analyzer after it (the server-side state it reads is snapshotted). A watched-file event during a load still blocks the dispatch loop, because `RefreshDisk` takes the Module's analysis lock. `exit` drains in-flight work but waits at most 10 s for a warm-up (the load cannot be cancelled); past that, requests waiting on it are answered -32800 and the process exits without it. `workspace/symbol` waits for running loads and skips modules whose load failed.
 
 ## Sources
 

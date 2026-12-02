@@ -89,21 +89,23 @@ type StatsProvider interface {
 }
 
 // serverStats is the dispatch-side half of gsx/stats. It is owned by the Run
-// goroutine: observeDispatch runs inside handle.
+// goroutine: observeDispatch runs inside handle, observeRequest when a
+// request's goroutine has finished.
 type serverStats struct {
 	latency        map[string]*Histogram // method → handler time, requests and notifications
 	queueWait      map[string]*Histogram // method → time from frame read to dispatch
-	cancelRequests int64                 // $/cancelRequest notifications received; none are honored yet (C7)
+	cancelRequests int64                 // $/cancelRequest notifications received
+	cancelsHonored int64                 // requests answered RequestCancelled before their handler replied
 }
 
 // unhandledMethod is the one histogram key every method the server does not
 // implement shares, so a client cannot grow the maps without bound.
 const unhandledMethod = "(unhandled)"
 
-// observeDispatch records one client message. It is deferred at the top of
-// handle with the dispatch start time; handled is false when handle fell
-// through to its default case. Replies to server-initiated requests (no
-// method) are not client work and are skipped.
+// observeDispatch records one message handled on the Run goroutine. It is
+// deferred in handle with the dispatch start time; handled is false when
+// handle fell through to its default case. Replies to server-initiated
+// requests (no method) are not client work and are skipped.
 //
 // Queue wait is measured from when the reader goroutine decoded the frame.
 // The reader hands frames to Run over an unbuffered channel, so it reads at
@@ -117,14 +119,28 @@ func (s *Server) observeDispatch(f frame, handled bool, start time.Time) {
 	if !handled {
 		method = unhandledMethod
 	}
+	if f.Method == "$/cancelRequest" {
+		s.stats.cancelRequests++
+	}
+	s.observe(method, f.received, start, time.Now())
+}
+
+// observeRequest records a concurrent request that was not cancelled (gopls
+// leaves cancelled requests out of its latency too). Latency runs from
+// dispatch to the end of its goroutine; queue wait (C7) from the frame's
+// arrival to dispatch, including any time queued behind
+// maxInFlightRequests. Waiting for a warm-up or analysis is latency, not
+// queue wait: the request is running, on work it needs.
+func (s *Server) observeRequest(r *request, end time.Time) {
+	s.observe(r.f.Method, r.f.received, r.dispatched, end)
+}
+
+func (s *Server) observe(method string, received, start, end time.Time) {
 	if s.stats.latency == nil {
 		s.stats.latency = map[string]*Histogram{}
 		s.stats.queueWait = map[string]*Histogram{}
 	}
-	if f.Method == "$/cancelRequest" {
-		s.stats.cancelRequests++
-	}
-	observe := func(m map[string]*Histogram, d time.Duration) {
+	add := func(m map[string]*Histogram, d time.Duration) {
 		h := m[method]
 		if h == nil {
 			h = &Histogram{}
@@ -132,9 +148,9 @@ func (s *Server) observeDispatch(f frame, handled bool, start time.Time) {
 		}
 		h.add(d)
 	}
-	observe(s.stats.latency, time.Since(start))
-	if !f.received.IsZero() {
-		observe(s.stats.queueWait, start.Sub(f.received))
+	add(s.stats.latency, end.Sub(start))
+	if !received.IsZero() {
+		add(s.stats.queueWait, start.Sub(received))
 	}
 }
 
@@ -152,6 +168,9 @@ type ServerCounters struct {
 	OpenDocuments    int   // gauge: open editor buffers
 	RetainedPackages int   // gauge: analyzed packages the server holds for diagnostics and navigation
 	CancelRequests   int64 // $/cancelRequest notifications received
+	CancelsHonored   int64 // requests answered RequestCancelled (U5)
+	RequestsInFlight int   // gauge: dispatched requests not yet finished, queued ones included
+	WarmUpsInFlight  int   // gauge: module loads running in the background
 }
 
 // StatsReport is the gsx/stats result, also logged at shutdown.
@@ -167,6 +186,13 @@ type statsParams struct {
 	// GC forces a collection before reading memory, so HeapInuse measures
 	// what is retained rather than what is garbage.
 	GC bool `json:"gc"`
+	// Settle makes the request a barrier: it answers once no request,
+	// analysis or warm-up is in flight (pending debounce timers do not
+	// count), and no later message is read until it has. Counters it reports
+	// include all the work earlier messages started and none of what later
+	// ones start, which deterministic transcripts and counter gates need. A
+	// benchmark times through it only to wait for background work on purpose.
+	Settle bool `json:"settle"`
 }
 
 // Stats returns the current report. It must run on the Run goroutine or after
@@ -182,6 +208,9 @@ func (s *Server) Stats(gc bool) StatsReport {
 			OpenDocuments:    s.docs.count(),
 			RetainedPackages: len(s.pkgs),
 			CancelRequests:   s.stats.cancelRequests,
+			CancelsHonored:   s.stats.cancelsHonored,
+			RequestsInFlight: s.running + len(s.queued),
+			WarmUpsInFlight:  s.warmUpsInFlight,
 		},
 		Memory: MemoryStats{
 			HeapAlloc:  ms.HeapAlloc,
@@ -207,14 +236,42 @@ func copyHistograms(in map[string]*Histogram) map[string]Histogram {
 	return out
 }
 
+// handleStats answers gsx/stats on the Run goroutine, which owns everything it
+// reads.
 func (s *Server) handleStats(f frame) error {
+	p, err := parseStatsParams(f)
+	if err != nil {
+		return s.replyError(f.ID, -32602, "invalid gsx/stats params: "+err.Error())
+	}
+	if p.Settle && !s.idle() {
+		s.settleWaiters = append(s.settleWaiters, f)
+		return nil
+	}
+	return s.reply(f.ID, s.Stats(p.GC))
+}
+
+func parseStatsParams(f frame) (statsParams, error) {
 	var p statsParams
 	if len(f.Params) > 0 && string(f.Params) != "null" {
 		if err := json.Unmarshal(f.Params, &p); err != nil {
-			return s.replyError(f.ID, -32602, "invalid gsx/stats params: "+err.Error())
+			return p, err
 		}
 	}
-	return s.reply(f.ID, s.Stats(p.GC))
+	return p, nil
+}
+
+// answerSettled answers the gsx/stats requests that waited for the server to
+// go idle. Run calls it whenever the server is idle.
+func (s *Server) answerSettled() error {
+	waiters := s.settleWaiters
+	s.settleWaiters = nil
+	for _, f := range waiters {
+		p, _ := parseStatsParams(f)
+		if err := s.reply(f.ID, s.Stats(p.GC)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SetDebounce overrides the diagnostics debounce (default 1 s). Call before

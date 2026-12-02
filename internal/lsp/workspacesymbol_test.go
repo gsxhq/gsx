@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gsxhq/gsx/internal/gsxfmt"
@@ -24,6 +25,7 @@ func wsSymFrame(id int, query string) string {
 
 // wsSymAnalyzer serves a fixed symbol list and counts ModuleSymbols calls.
 type wsSymAnalyzer struct {
+	mu              sync.Mutex // requests call the analyzer concurrently
 	calls           int
 	syms            []Symbol
 	symsByModule    map[string][]Symbol
@@ -36,10 +38,6 @@ func (a *wsSymAnalyzer) SetOverride(string, []byte) ([]string, error) { return n
 func (a *wsSymAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errors.New("not implemented")
 }
-func (a *wsSymAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
-	return nil, true, errors.New("not implemented")
-}
-
 func (a *wsSymAnalyzer) Analyze(string, map[string][]byte) (*Package, error) { return &Package{}, nil }
 func (a *wsSymAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
@@ -54,6 +52,8 @@ func (a *wsSymAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRen
 	return nil, nil
 }
 func (a *wsSymAnalyzer) ModuleSymbols(module string, overrides map[string][]byte) ([]Symbol, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls++
 	module = filepath.Clean(module)
 	if a.callsByModule == nil {
@@ -97,7 +97,7 @@ func TestWorkspaceSymbolQueryAndCache(t *testing.T) {
 	// Query "car" (case-insensitive substring) → only Card. Two queries with no
 	// edit between → one ModuleSymbols call (cached).
 	out := drive(t, a, workspaceSymbolInitializeFrame(module)+didOpenFrame(uri, text)+
-		wsSymFrame(2, "car")+wsSymFrame(3, "car")+exitFrame())
+		wsSymFrame(2, "car")+settleFrame(900)+wsSymFrame(3, "car")+exitFrame())
 	if !strings.Contains(out, `"name":"Card"`) {
 		t.Fatalf("query 'car' should match Card:\n%s", out)
 	}
@@ -302,9 +302,9 @@ func TestWorkspaceSymbolCacheInvalidatesOnlyOwningModule(t *testing.T) {
 	frames := workspaceSymbolInitializeFrame(first, second) +
 		didOpenFrame(pathToURI(firstPath), "package first\n") +
 		didOpenFrame(pathToURI(secondPath), "package second\n") +
-		wsSymFrame(2, "") +
+		wsSymFrame(2, "") + settleFrame(902) +
 		didChangeFrame(pathToURI(firstPath), "package first\n// changed\n") +
-		wsSymFrame(3, "") +
+		wsSymFrame(3, "") + settleFrame(903) +
 		workspaceSymbolFoldersChangeFrame(nil, []workspaceFolder{{URI: pathToURI(second), Name: "second"}}) +
 		wsSymFrame(4, "") + exitFrame()
 	var output strings.Builder
@@ -315,8 +315,8 @@ func TestWorkspaceSymbolCacheInvalidatesOnlyOwningModule(t *testing.T) {
 	if a.callsByModule[first] != 2 || a.callsByModule[second] != 1 {
 		t.Fatalf("ModuleSymbols calls = %v, want first=2 second=1", a.callsByModule)
 	}
-	if len(server.moduleSyms) != 1 {
-		t.Fatalf("module symbol cache entries = %d, want only the retained first module", len(server.moduleSyms))
+	if len(server.indexes.syms) != 1 {
+		t.Fatalf("module symbol cache entries = %d, want only the retained first module", len(server.indexes.syms))
 	}
 }
 

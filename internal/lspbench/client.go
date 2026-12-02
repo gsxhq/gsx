@@ -33,6 +33,9 @@ type client struct {
 	readErr    error
 	done       chan struct{}
 	registered chan struct{} // one value per acknowledged client/registerCapability
+
+	progressOnce  sync.Once
+	progressBegun chan struct{} // closed at the first $/progress begin
 }
 
 type response struct {
@@ -73,6 +76,8 @@ func startClient(gsxBin, root string, args []string, stderr io.Writer) (*client,
 		diagSubs:   map[string][]diagWaiter{},
 		done:       make(chan struct{}),
 		registered: make(chan struct{}, 8),
+
+		progressBegun: make(chan struct{}),
 	}
 	go c.readLoop(bufio.NewReaderSize(stdout, 1<<20))
 	rootURI := pathURI(root)
@@ -130,6 +135,12 @@ func (c *client) notify(method string, params any) error {
 
 // send issues a request and returns the channel its response arrives on.
 func (c *client) send(method string, params any) (<-chan response, error) {
+	ch, _, err := c.sendID(method, params)
+	return ch, err
+}
+
+// sendID is send that also returns the request's id, for $/cancelRequest.
+func (c *client) sendID(method string, params any) (<-chan response, int, error) {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
@@ -140,9 +151,9 @@ func (c *client) send(method string, params any) (<-chan response, error) {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return nil, err
+		return nil, 0, err
 	}
-	return ch, nil
+	return ch, id, nil
 }
 
 // requestTimeout bounds every request so a hung server fails the run
@@ -226,6 +237,16 @@ func (c *client) readLoop(r *bufio.Reader) {
 				default: // only startup waits; never block the reader
 				}
 			}
+		case msg.Method == "$/progress":
+			var p struct {
+				Value struct {
+					Kind string `json:"kind"`
+				} `json:"value"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			if p.Value.Kind == "begin" {
+				c.progressOnce.Do(func() { close(c.progressBegun) })
+			}
 		case msg.Method == "textDocument/publishDiagnostics":
 			var p struct {
 				URI     string `json:"uri"`
@@ -281,10 +302,12 @@ func readMessage(r *bufio.Reader) (wireMessage, error) {
 	return msg, err
 }
 
-// stats sends gsx/stats.
+// stats sends gsx/stats once the server is idle (settle): the counters then
+// include the background work earlier messages started, such as the module
+// warm-up and debounced analyses already launched.
 func (c *client) stats(gc bool) (lsp.StatsReport, error) {
 	var report lsp.StatsReport
-	raw, err := c.call("gsx/stats", map[string]any{"gc": gc}, 0)
+	raw, err := c.call("gsx/stats", map[string]any{"gc": gc, "settle": true}, 0)
 	if err != nil {
 		return report, err
 	}

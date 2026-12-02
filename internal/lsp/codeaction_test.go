@@ -330,7 +330,7 @@ func TestInitializeAdvertisesQuickfix(t *testing.T) {
 // path emits invalid Go (two imports aliased to the same short name).
 func TestAddsForOrganizeNeverAliases(t *testing.T) {
 	a := addAnalyzer{resolve: map[string][]string{"fmt": {"fmt"}}}
-	srv := &Server{analyzer: a}
+	srv := &snapshot{analyzer: a}
 	adds := srv.addsForOrganize("/tmp", []MissingImport{{Name: "fmt", Symbol: "Sprint"}})
 	if len(adds) != 1 {
 		t.Fatalf("want 1 add, got %d", len(adds))

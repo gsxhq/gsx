@@ -26,9 +26,6 @@ func (nilAnalyzer) Analyze(string, map[string][]byte) (*Package, error) { return
 func (nilAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errors.New("not implemented")
 }
-func (nilAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
-	return nil, true, errors.New("not implemented")
-}
 func (nilAnalyzer) ClearOverride(string) ([]string, error) { return nil, nil }
 func (nilAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
@@ -299,24 +296,24 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	pkg := &Package{}
 	server.pkgs[first] = pkg
 	primeModuleCaches := func() {
-		server.moduleParams = []ComponentParamRenameFact{{Name: "param"}}
-		server.moduleParamsValid = true
-		server.moduleParamsCursor = first
-		server.moduleSyms = make(map[string]moduleSymbolCache, len(server.workspaceModules))
+		server.indexes.params = []ComponentParamRenameFact{{Name: "param"}}
+		server.indexes.paramsValid = true
+		server.indexes.paramsCursor = first
+		server.indexes.syms = make(map[string]moduleSymbolCache, len(server.workspaceModules))
 		for _, module := range server.workspaceModules {
-			server.moduleSyms[module] = moduleSymbolCache{symbols: []Symbol{{Name: "symbol", NamePos: token.Position{Filename: filepath.Join(module, "page.gsx")}}}, valid: true}
+			server.indexes.syms[module] = moduleSymbolCache{symbols: []Symbol{{Name: "symbol", NamePos: token.Position{Filename: filepath.Join(module, "page.gsx")}}}, valid: true, epoch: server.indexes.symEpoch}
 		}
 	}
 	assertOnlyNonSymbolCachesInvalidated := func(t *testing.T, wantSymbolModules ...string) {
 		t.Helper()
-		if server.moduleParams != nil || server.moduleParamsValid || server.moduleParamsCursor != "" {
-			t.Fatalf("whole-module caches retained: params=%v/%v/%q", server.moduleParams, server.moduleParamsValid, server.moduleParamsCursor)
+		if server.indexes.params != nil || server.indexes.paramsValid || server.indexes.paramsCursor != "" {
+			t.Fatalf("whole-module caches retained: params=%v/%v/%q", server.indexes.params, server.indexes.paramsValid, server.indexes.paramsCursor)
 		}
-		if len(server.moduleSyms) != len(wantSymbolModules) {
-			t.Fatalf("symbol cache modules = %v, want %v", server.moduleSyms, wantSymbolModules)
+		if len(server.indexes.syms) != len(wantSymbolModules) {
+			t.Fatalf("symbol cache modules = %v, want %v", server.indexes.syms, wantSymbolModules)
 		}
 		for _, module := range wantSymbolModules {
-			if !server.moduleSyms[module].valid {
+			if !server.indexes.syms[module].valid {
 				t.Fatalf("symbol cache for retained module %s was invalidated", module)
 			}
 		}
@@ -362,7 +359,7 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 	if !slices.Equal(server.workspaceFolders, beforeFolders) || !slices.Equal(server.workspaceModules, beforeModules) {
 		t.Fatalf("rejected update partially applied: folders=%v modules=%v", server.workspaceFolders, server.workspaceModules)
 	}
-	if !server.workspaceViewValid || !server.moduleParamsValid || len(server.moduleSyms) != 1 || !server.moduleSyms[second].valid {
+	if !server.workspaceViewValid || !server.indexes.paramsValid || len(server.indexes.syms) != 1 || !server.indexes.syms[second].valid {
 		t.Fatal("rejected workspace update invalidated whole-module caches")
 	}
 	if server.pkgs[first] != pkg {

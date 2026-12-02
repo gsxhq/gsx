@@ -11,7 +11,7 @@ import (
 // are gopls's to complete (null). Source-state problems (mid-edit breakage,
 // package-clause mismatch) yield an empty list, never an error: completion is
 // advisory and must fail soft.
-func (s *Server) handleCompletion(f frame) error {
+func (s *snapshot) handleCompletion(f frame) error {
 	var p completionParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, nil)
@@ -60,7 +60,7 @@ func (s *Server) handleCompletion(f frame) error {
 // analyzer erroring, a diagnostics-only package with no type info, or an
 // unbridgeable cursor — yields an empty list, never an error: completion is
 // advisory and must fail soft.
-func (s *Server) goContextCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
+func (s *snapshot) goContextCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
 	// PHANTOM SKELETON REPAIR — the SECOND completion patch site, distinct from
 	// Task 6's gsx-parse chooser in repairAtCursor (completion_repair.go). A
 	// trailing-dot member cursor like `{ user.▮ }` PARSES cleanly as gsx (the
@@ -99,13 +99,13 @@ func (s *Server) goContextCompletion(cc completionContext, path, text string, of
 		patched = append(patched, src[off:]...)
 		src = patched
 	}
-	// Non-blocking: this runs inline on the dispatch goroutine, so it must never
-	// stall behind an in-flight background analysis. On not-acquired (contention)
-	// a Go identifier cursor has no retained fallback worth serving — a stale
-	// scope-chain would list objects the current buffer may no longer have — so
-	// fail soft to an empty list, exactly as a shell/error result already does.
-	eph, acquired, err := s.analyzer.AnalyzeEphemeralNonBlocking(filepath.Dir(path), path, src)
-	if !acquired || err != nil || eph == nil || eph.Info == nil {
+	// Waits for the Module's analysis lock on the request's goroutine; a client
+	// cancel answers the request meanwhile. A Go identifier cursor has no
+	// retained fallback worth serving — a stale scope-chain would list objects
+	// the current buffer may no longer have — so a shell/error result fails
+	// soft to an empty list.
+	eph, err := s.analyzer.AnalyzeEphemeral(filepath.Dir(path), path, src)
+	if err != nil || eph == nil || eph.Info == nil {
 		return emptyCompletion()
 	}
 	// The classifier's fragment start in buffer-byte coordinates; the cursor's

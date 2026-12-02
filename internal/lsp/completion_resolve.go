@@ -29,7 +29,7 @@ import (
 // answering it is pure file I/O — read the file (cached; dependency files are
 // immutable within a session), parse it with comments, and extract the doc
 // comment at that line. No Package/Analyzer lookup, no re-analysis.
-func (s *Server) handleCompletionResolve(f frame) error {
+func (s *snapshot) handleCompletionResolve(f frame) error {
 	// raw.Data (json.RawMessage, depth 0) shadows the embedded
 	// CompletionItem.Data (*completionResolveData, depth 1, same "data" json
 	// tag) per encoding/json's shallowest-field-wins rule, so "data" always
@@ -88,7 +88,7 @@ func (s *Server) handleCompletionResolve(f frame) error {
 // Anything else — an absolute path elsewhere on disk, a relative path, a
 // path that Cleans to escape one of the roots via "..", or a non-.go suffix —
 // is rejected outright, with NO file read attempted.
-func (s *Server) resolvablePath(path string) bool {
+func (s *snapshot) resolvablePath(path string) bool {
 	if path == "" || !strings.HasSuffix(path, ".go") || !filepath.IsAbs(path) {
 		return false
 	}
@@ -128,7 +128,7 @@ func underRoot(p, root string) bool {
 // runtime.GOROOT() — deprecated since Go 1.24 precisely because it reflects
 // the BUILDING toolchain's root, not necessarily the one that type-checked
 // the analyzed module if the binary was copied elsewhere.
-func (s *Server) resolveRoots() []string {
+func (s *snapshot) resolveRoots() []string {
 	roots := make([]string, 0, 2+len(s.workspaceModules))
 	roots = append(roots, goModCacheDir(), build.Default.GOROOT)
 	roots = append(roots, s.workspaceModules...)

@@ -181,6 +181,9 @@ func TestLSPWatchedClosedFileAddsReferenceBeforeNextRename(t *testing.T) {
 		})
 	}
 	in += renameFrame(2)
+	// Requests run concurrently against the shared analyzer: settle rename 2
+	// before the disk changes under it.
+	in += lspSettleFrame(t, 900)
 	in += frameMsg(t, map[string]any{
 		"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
 		"params": map[string]any{"changes": []map[string]any{{"uri": pageURI, "type": 2}}},

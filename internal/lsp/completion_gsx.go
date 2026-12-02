@@ -53,7 +53,7 @@ func filterItems(filters []FilterCandidate, text string, start, end int, enc enc
 // typed text: completionTokenSpan scans the ORIGINAL, unpatched buffer text
 // (not r.src), so an empty stage naturally yields a zero-width [off,off) span
 // with nothing typed to filter on or leak into the edit.
-func (s *Server) pipeStageCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
+func (s *snapshot) pipeStageCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
 	pkg := s.pipeFilterPackage(filepath.Dir(path), path, r.src)
 	if pkg == nil || len(pkg.Filters) == 0 {
 		return emptyCompletion()
@@ -91,13 +91,11 @@ func (s *Server) pipeStageCompletion(cc completionContext, path, text string, of
 // list is safe (typed narrowing simply fails open against a stale package's
 // facts). Both empty (or absent) yields nil, and pipeStageCompletion turns that
 // into an empty list — fail soft, never an error.
-func (s *Server) pipeFilterPackage(dir, path string, src []byte) *Package {
-	// Non-blocking (see goContextCompletion): under contention acquired=false
-	// (eph nil) falls through to the retained snapshot below — filter NAMES are
-	// position-independent, so a stale list is a safe, instant answer rather than
-	// a whole-server stall.
-	eph, acquired, err := s.analyzer.AnalyzeEphemeralNonBlocking(dir, path, src)
-	if acquired && err == nil && eph != nil && (eph.Info != nil || len(eph.Filters) > 0) {
+func (s *snapshot) pipeFilterPackage(dir, path string, src []byte) *Package {
+	// A failed or shell ephemeral result falls through to the retained
+	// snapshot below: filter NAMES are position-independent.
+	eph, err := s.analyzer.AnalyzeEphemeral(dir, path, src)
+	if err == nil && eph != nil && (eph.Info != nil || len(eph.Filters) > 0) {
 		return eph
 	}
 	if pkg := s.pkgs[dir]; pkg != nil {
@@ -132,7 +130,7 @@ func (s *Server) pipeFilterPackage(dir, path string, src []byte) *Package {
 // legitimately produce zero items and must NOT be second-guessed with an
 // auto-import list (the same precedence rule undefinedQualifier enforces for a
 // Go-expression cursor).
-func (s *Server) tagCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
+func (s *snapshot) tagCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
 	start, end := completionTokenSpan(text, off, false)
 	capitalizedPrefix := startsWithUpper(text[start:end])
 	dir := filepath.Dir(path)
@@ -164,13 +162,11 @@ func (s *Server) tagCompletion(cc completionContext, path, text string, off int,
 // paths/names) are position-independent, so a stale retained package is a
 // safe fallback. Both absent/empty yields nil, and tagCompletion turns that
 // into an empty list — fail soft, never an error.
-func (s *Server) componentDeclPackage(dir, path string, src []byte) *Package {
-	// Non-blocking (see goContextCompletion): under contention acquired=false
-	// (eph nil) falls through to the retained snapshot below — component
-	// identities are position-independent, so a stale package answers instantly
-	// rather than stalling the dispatch loop.
-	eph, acquired, err := s.analyzer.AnalyzeEphemeralNonBlocking(dir, path, src)
-	if acquired && err == nil && eph != nil && (eph.Info != nil || len(eph.ComponentDecls) > 0) {
+func (s *snapshot) componentDeclPackage(dir, path string, src []byte) *Package {
+	// A failed or shell ephemeral result falls through to the retained
+	// snapshot below: component identities are position-independent.
+	eph, err := s.analyzer.AnalyzeEphemeral(dir, path, src)
+	if err == nil && eph != nil && (eph.Info != nil || len(eph.ComponentDecls) > 0) {
 		return eph
 	}
 	if pkg := s.pkgs[dir]; pkg != nil {
@@ -680,7 +676,7 @@ func packageHasTagCallableValue(pkg *Package, pkgPath string) bool {
 // yield "no fact", never a stale-but-useful one. A shell ephemeral result
 // therefore answers empty, not stale; recorded as a follow-up in the task-13
 // report rather than worked around here.
-func (s *Server) attrNameCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
+func (s *snapshot) attrNameCompletion(cc completionContext, path, text string, off int, r repairResult) CompletionList {
 	if cc.element == nil {
 		return emptyCompletion()
 	}
@@ -690,12 +686,10 @@ func (s *Server) attrNameCompletion(cc completionContext, path, text string, off
 	// on codegen's own parse, never on the classification parse cc.element belongs
 	// to — and (b) reading the dir's url-presets. A shell result (analyzer error,
 	// or no matching element) simply routes to the HTML path, which needs neither.
-	// Non-blocking (see goContextCompletion): a not-acquired (contention) or error
-	// result leaves eph nil, routing to the HTML attribute path below, which needs
-	// no analysis — and dirURLPresets falls back to the retained snapshot. So a
-	// contended request still answers HTML attrs instantly instead of stalling.
-	eph, acquired, err := s.analyzer.AnalyzeEphemeralNonBlocking(dir, path, r.src)
-	if !acquired || err != nil {
+	// An error leaves eph nil, routing to the HTML attribute path below, which
+	// needs no analysis — and dirURLPresets falls back to the retained snapshot.
+	eph, err := s.analyzer.AnalyzeEphemeral(dir, path, r.src)
+	if err != nil {
 		eph = nil
 	}
 	var ephEl *gsxast.Element
@@ -739,7 +733,7 @@ func (s *Server) attrNameCompletion(cc completionContext, path, text string, off
 // the ephemeral came back a shell — preset names are a position-independent,
 // package-wide config fact, so a stale retained list is a safe fallback. Both
 // absent yields nil (htmx off).
-func (s *Server) dirURLPresets(dir string, eph *Package) []string {
+func (s *snapshot) dirURLPresets(dir string, eph *Package) []string {
 	if eph != nil && (eph.Info != nil || len(eph.URLPresets) > 0) {
 		return eph.URLPresets
 	}
@@ -760,7 +754,7 @@ func (s *Server) dirURLPresets(dir string, eph *Package) []string {
 // both surface as an empty Value with the cursor at the value start;
 // completionTokenSpan then returns a zero-width span, so nothing is typed to
 // filter on and every enumerated value is offered.
-func (s *Server) attrValueCompletion(cc completionContext, text string, off int) CompletionList {
+func (s *snapshot) attrValueCompletion(cc completionContext, text string, off int) CompletionList {
 	if cc.element == nil || cc.attr == nil {
 		return emptyCompletion()
 	}

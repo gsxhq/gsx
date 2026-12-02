@@ -251,21 +251,16 @@ func (s *Server) applyPreparedWorkspace(prepared preparedWorkspace) {
 		maps.Equal(s.workspaceModuleOwners, prepared.owners) && maps.Equal(s.workspaceModulePaths, prepared.modulePaths) {
 		return
 	}
-	retained := make(map[string]moduleSymbolCache, len(prepared.modules))
-	for _, module := range prepared.modules {
-		if s.workspaceModulePaths[module] == prepared.modulePaths[module] {
-			if cached, ok := s.moduleSyms[module]; ok {
-				retained[module] = cached
-			}
-		}
-	}
+	previousPaths := s.workspaceModulePaths
+	s.indexes.replaceModules(func(module string) bool {
+		path, kept := prepared.modulePaths[module]
+		return kept && slices.Contains(prepared.modules, module) && previousPaths[module] == path
+	})
 	s.workspaceFolders = prepared.folders
 	s.workspaceRoots = prepared.roots
 	s.workspaceModules = prepared.modules
 	s.workspaceModuleOwners = prepared.owners
 	s.workspaceModulePaths = prepared.modulePaths
-	s.moduleSyms = retained
-	s.invalidateNonSymbolModuleIndexes()
 }
 
 func (prepared preparedWorkspace) ownsMetadataPath(path string) bool {

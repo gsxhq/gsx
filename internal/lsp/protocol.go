@@ -56,6 +56,13 @@ type clientCapabilities struct {
 	General      generalCapabilities      `json:"general"`
 	Workspace    workspaceCapabilities    `json:"workspace"`
 	TextDocument textDocumentCapabilities `json:"textDocument"`
+	Window       windowCapabilities       `json:"window"`
+}
+
+// windowCapabilities carries window.workDoneProgress: whether the client
+// accepts server-initiated work-done progress (criterion U1).
+type windowCapabilities struct {
+	WorkDoneProgress bool `json:"workDoneProgress"`
 }
 
 type textDocumentCapabilities struct {

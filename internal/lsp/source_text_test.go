@@ -24,7 +24,7 @@ func TestSourceTextPrefersOpenDocument(t *testing.T) {
 	open := "package page\nvar \U0001f600 Target = 1\n"
 	start := len("package page\nvar \U0001f600 ")
 
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(pathToURI(path), open, 1)
 
 	got, ok := s.sourceText(path)
@@ -51,7 +51,7 @@ func TestSourceTextDiskFallbackAndFailClosed(t *testing.T) {
 	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 
 	for _, input := range []string{path, pathToURI(path)} {
 		got, ok := s.sourceText(input)
@@ -95,7 +95,7 @@ func TestSourceTextNormalizesOpenDocumentPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	dirtyURI := pathToURI(dir) + "/nested/../page.gsx"
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(dirtyURI, "open", 1)
 
 	got, ok := s.sourceText(path)
@@ -119,7 +119,7 @@ func TestSourceTextClassifiesOnlyExactPairedGeneratedGoAsUnavailable(t *testing.
 	paired := write("page.x.go")
 	unpaired := write("hand.x.go")
 	ordinary := write("ordinary.go")
-	s := &Server{docs: newDocStore()}
+	s := &snapshot{docs: newDocStore()}
 	if got, ok := s.sourceText(paired); ok {
 		t.Fatalf("sourceText paired generated file = %q, want unavailable", got)
 	}
@@ -175,7 +175,7 @@ func TestRequestSourceSnapshotFreezesExactPairedGeneratedOwnership(t *testing.T)
 		if err := os.WriteFile(xgoPath, []byte(source), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		snapshot := (&Server{docs: newDocStore()}).sourceSnapshot()
+		snapshot := (&snapshot{docs: newDocStore()}).sourceSnapshot()
 		assertUnavailable(t, snapshot, xgoPath)
 		if err := os.Remove(gsxPath); err != nil {
 			t.Fatal(err)
@@ -191,7 +191,7 @@ func TestRequestSourceSnapshotFreezesExactPairedGeneratedOwnership(t *testing.T)
 		if err := os.WriteFile(xgoPath, []byte(source), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		snapshot := (&Server{docs: newDocStore()}).sourceSnapshot()
+		snapshot := (&snapshot{docs: newDocStore()}).sourceSnapshot()
 		assertAvailable(t, snapshot, xgoPath)
 		if err := os.WriteFile(gsxPath, []byte("package page\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -207,7 +207,7 @@ func TestRequestSourceSnapshotFreezesExactPairedGeneratedOwnership(t *testing.T)
 		if err := os.WriteFile(xgoPath, []byte(source), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		server := &Server{docs: newDocStore()}
+		server := &snapshot{docs: newDocStore()}
 		server.docs.open(pathToURI(gsxPath), "package page\ncomponent Open() {}\n", 1)
 		snapshot := server.sourceSnapshot()
 		assertUnavailable(t, snapshot, xgoPath)
@@ -225,7 +225,7 @@ func TestTokenPositionAdapterUsesAuthoritativeGoSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := strings.Index(open, "Target")
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(pathToURI(path), open, 1)
 
 	got, ok := s.locationForGoPosition(authoredTokenPosition(path, open, start), len("Target"))
@@ -251,7 +251,7 @@ func TestAuthoredPositionUsesExactOffsetAndGoPositionUsesLineColumn(t *testing.T
 	goPath := filepath.Join(dir, "dependency.go")
 	source := "package page\nvar _ = \"\U0001f600\"; var Target = 1\n"
 	start := strings.Index(source, "Target")
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(pathToURI(gsxPath), source, 1)
 	s.docs.open(pathToURI(goPath), source, 1)
 
@@ -276,7 +276,7 @@ func TestAuthoredPositionAcceptsAuthoritativeOffsetWithoutLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "page.gsx")
 	source := "package page\ncomponent Target() {}\n"
 	start := strings.Index(source, "Target")
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(pathToURI(path), source, 1)
 
 	position := token.Position{Filename: path, Offset: start}
@@ -294,7 +294,7 @@ func TestRequestSourceSnapshotIsImmutableAndMemoizesDisk(t *testing.T) {
 	if err := os.WriteFile(diskPath, []byte("disk one"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(pathToURI(openPath), "open one", 1)
 	snapshot := s.sourceSnapshot()
 
@@ -342,7 +342,7 @@ func TestRequestSourceSnapshotPositionConversionsDoNotCopyFullSource(t *testing.
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(dir, test.name+".gsx")
 			if test.open {
-				server := &Server{docs: newDocStore(), enc: encUTF16}
+				server := &snapshot{docs: newDocStore(), enc: encUTF16}
 				server.docs.open(pathToURI(path), source, 1)
 				snapshot := server.sourceSnapshot()
 				assertSnapshotPositionAllocations(t, snapshot, path, span)
@@ -351,7 +351,7 @@ func TestRequestSourceSnapshotPositionConversionsDoNotCopyFullSource(t *testing.
 			if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			snapshot := (&Server{docs: newDocStore(), enc: encUTF16}).sourceSnapshot()
+			snapshot := (&snapshot{docs: newDocStore(), enc: encUTF16}).sourceSnapshot()
 			assertSnapshotPositionAllocations(t, snapshot, path, span)
 		})
 	}
@@ -402,7 +402,7 @@ func TestVersionedSpanValidatesTheCapturedRequestSource(t *testing.T) {
 		Span:          sourceintel.Span{Path: path, Start: start, End: start + len("Card")},
 		SourceVersion: sourceintel.SourceVersion{Size: len(analyzed), SHA256: sha256.Sum256(analyzed)},
 	}
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	s.docs.open(pathToURI(path), string(open), 1)
 	if got, ok := s.sourceSnapshot().locationForVersionedSpan(span); ok {
 		t.Fatalf("stale versioned location = %+v, want fail closed", got)
@@ -421,9 +421,6 @@ func (a *authoritativeLocationAnalyzer) SetOverride(string, []byte) ([]string, e
 func (a *authoritativeLocationAnalyzer) ClearOverride(string) ([]string, error) { return nil, nil }
 func (a *authoritativeLocationAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errors.New("not implemented")
-}
-func (a *authoritativeLocationAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Package, bool, error) {
-	return nil, true, errors.New("not implemented")
 }
 func (a *authoritativeLocationAnalyzer) Analyze(string, map[string][]byte) (*Package, error) {
 	if a.pkg != nil {
@@ -549,7 +546,7 @@ component Thing() { <span/> }
 	if len(declarations) != 1 {
 		t.Fatalf("component declaration index[%+v] = %+v; object=%T %s position=%+v all=%+v", key, declarations, object, object, pkg.Fset.Position(object.Pos()), pkg.ComponentDecls)
 	}
-	s := &Server{docs: newDocStore(), enc: encUTF16}
+	s := &snapshot{docs: newDocStore(), enc: encUTF16}
 	stale := strings.Replace(dependency, "component Thing", "/*😀*/ component Thing", 1)
 	s.docs.open(pathToURI(declarations[0].Span.Path), stale, 2)
 	if result, ok := objectDefinitionResult(s.sourceSnapshot(), pkg, object); ok {

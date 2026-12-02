@@ -11,6 +11,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,9 +30,12 @@ type frame struct {
 }
 
 // conn reads and writes Content-Length-framed JSON-RPC messages over a stream.
+// Reads happen on one goroutine; writes come from the Run goroutine and from
+// request goroutines, and wmu keeps each message whole.
 type conn struct {
-	r *bufio.Reader
-	w io.Writer
+	r   *bufio.Reader
+	w   io.Writer
+	wmu sync.Mutex
 }
 
 func newConn(r io.Reader, w io.Writer) *conn {
@@ -80,6 +84,8 @@ func (c *conn) writeMessage(v any) error {
 	if err != nil {
 		return err
 	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	if _, err := fmt.Fprintf(c.w, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
 		return err
 	}

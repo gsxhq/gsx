@@ -134,6 +134,9 @@ component Panel() { <aside>{BetaTarget}</aside> }
 			}))
 		}
 		frames = append(frames,
+			// Requests run concurrently against the shared analyzer, which has
+			// no per-request snapshot: settle them before the close changes it.
+			lspSettleFrame(t, 900),
 			frameMsg(t, map[string]any{
 				"jsonrpc": "2.0", "method": "textDocument/didClose",
 				"params": map[string]any{"textDocument": map[string]any{"uri": alphaURI}},

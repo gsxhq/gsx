@@ -93,7 +93,7 @@ func newPendingMetadataFixture(t *testing.T) *pendingMetadataFixture {
 func (fixture *pendingMetadataFixture) symbols(t *testing.T, id int) []SymbolInformation {
 	t.Helper()
 	params, _ := json.Marshal(workspaceSymbolParams{})
-	if err := fixture.server.handleWorkspaceSymbol(frame{ID: json.RawMessage(strconv.Itoa(id)), Params: params}); err != nil {
+	if err := fixture.server.newSnapshot(nil).handleWorkspaceSymbol(frame{ID: json.RawMessage(strconv.Itoa(id)), Params: params}); err != nil {
 		t.Fatal(err)
 	}
 	var result []SymbolInformation
@@ -111,6 +111,7 @@ func (fixture *pendingMetadataFixture) watch(t *testing.T, paths ...string) {
 	if err := fixture.server.handleDidChangeWatchedFiles(frame{Params: params}); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, fixture.server)
 }
 
 type watchedFilesAnalyzer struct {
@@ -484,7 +485,7 @@ func TestDidChangeWatchedFilesRebuildsWorkspaceOwnershipAndRecovers(t *testing.T
 	requestSymbols := func(id int) []SymbolInformation {
 		t.Helper()
 		params, _ := json.Marshal(workspaceSymbolParams{})
-		if err := server.handleWorkspaceSymbol(frame{ID: json.RawMessage(strconv.Itoa(id)), Params: params}); err != nil {
+		if err := server.newSnapshot(nil).handleWorkspaceSymbol(frame{ID: json.RawMessage(strconv.Itoa(id)), Params: params}); err != nil {
 			t.Fatal(err)
 		}
 		var result []SymbolInformation
@@ -550,8 +551,8 @@ func TestDidChangeWatchedFilesRebuildsWorkspaceOwnershipAndRecovers(t *testing.T
 	if want := []string{first, third}; !slices.Equal(server.workspaceModules, want) {
 		t.Fatalf("recovered workspace modules = %v, want %v", server.workspaceModules, want)
 	}
-	if _, retained := server.moduleSyms[second]; retained {
-		t.Fatalf("removed module cache retained: %+v", server.moduleSyms)
+	if _, retained := server.indexes.syms[second]; retained {
+		t.Fatalf("removed module cache retained: %+v", server.indexes.syms)
 	}
 	if server.workspaceModuleOwners[first] != workspace || server.workspaceModuleOwners[third] != workspace || server.workspaceModulePaths[third] != "example.test/third" {
 		t.Fatalf("recovered ownership metadata = owners %v paths %v", server.workspaceModuleOwners, server.workspaceModulePaths)
@@ -585,7 +586,7 @@ func TestDidChangeWatchedFilesRefreshesModuleDirectiveContainersAndRecovers(t *t
 	}
 	request := func(id int) []SymbolInformation {
 		params, _ := json.Marshal(workspaceSymbolParams{Query: "Shared"})
-		if err := server.handleWorkspaceSymbol(frame{ID: json.RawMessage(strconv.Itoa(id)), Params: params}); err != nil {
+		if err := server.newSnapshot(nil).handleWorkspaceSymbol(frame{ID: json.RawMessage(strconv.Itoa(id)), Params: params}); err != nil {
 			t.Fatal(err)
 		}
 		var result []SymbolInformation
@@ -807,6 +808,7 @@ func TestDidChangeWatchedFilesMetadataReplayFailureInvalidatesExactAffectedPacka
 		if err := fixture.server.handle(frame{ID: json.RawMessage(strconv.Itoa(id)), Method: method, Params: raw}); err != nil {
 			t.Fatal(err)
 		}
+		settle(t, fixture.server)
 		return responseByID(t, fixture.output.String(), id)["result"]
 	}
 	position := textDocumentPositionParams{TextDocument: textDocumentIdentifier{URI: pathToURI(fixture.firstPath)}}
@@ -957,8 +959,10 @@ func TestInvalidDiskViewBlocksEditorAnalysisAndReadIntelligence(t *testing.T) {
 	var output bytes.Buffer
 	server := NewServer(nil, &output, analyzer)
 	var scheduled int
-	server.schedule = func(time.Duration, func()) func() {
-		scheduled++
+	server.schedule = func(d time.Duration, _ func()) func() {
+		if isDebounceDelay(d) {
+			scheduled++
+		}
 		return func() {}
 	}
 
@@ -966,6 +970,7 @@ func TestInvalidDiskViewBlocksEditorAnalysisAndReadIntelligence(t *testing.T) {
 	if err := server.handleDidOpen(frame{Params: openParams}); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, server)
 	if len(analyzer.analyses) != 1 {
 		t.Fatalf("initial analyses = %v, want one", analyzer.analyses)
 	}
@@ -998,6 +1003,7 @@ func TestInvalidDiskViewBlocksEditorAnalysisAndReadIntelligence(t *testing.T) {
 		if err := server.handle(frame{ID: json.RawMessage(strconv.Itoa(id)), Method: method, Params: raw}); err != nil {
 			t.Fatal(err)
 		}
+		settle(t, server)
 	}
 	positionParams := textDocumentPositionParams{TextDocument: textDocumentIdentifier{URI: pathToURI(otherPath)}}
 	request(10, "textDocument/definition", positionParams)

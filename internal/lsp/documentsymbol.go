@@ -9,7 +9,7 @@ import (
 // the requested .gsx file as a flat DocumentSymbol list (gsx decls do not
 // nest). It reads from the already-analyzed package (s.pkgs); an unknown or
 // unanalyzed file replies with an empty list.
-func (s *Server) handleDocumentSymbol(f frame) error {
+func (s *snapshot) handleDocumentSymbol(f frame) error {
 	var p documentSymbolParams
 	if err := json.Unmarshal(f.Params, &p); err != nil {
 		return s.reply(f.ID, []DocumentSymbol{})

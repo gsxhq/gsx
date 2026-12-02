@@ -20,6 +20,15 @@ func frameMsg(t *testing.T, v any) string {
 	return "Content-Length: " + strconv.Itoa(len(b)) + "\r\n\r\n" + string(b)
 }
 
+// lspSettleFrame is a gsx/stats barrier: the server reads nothing after it
+// until every earlier request, analysis and warm-up has finished. Requests run
+// concurrently, so a pre-buffered transcript that needs one step's work done
+// before the next message is applied puts a barrier between them.
+func lspSettleFrame(t *testing.T, id int) string {
+	t.Helper()
+	return frameMsg(t, map[string]any{"jsonrpc": "2.0", "id": id, "method": "gsx/stats", "params": map[string]any{"settle": true}})
+}
+
 // TestLSPEndToEndDiagnostics drives the real analyzer through lsp.Server over an
 // in-memory stream and asserts a publishDiagnostics for a .gsx with a type error.
 func TestLSPEndToEndDiagnostics(t *testing.T) {

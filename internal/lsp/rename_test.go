@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -26,6 +27,7 @@ func renameReadyFrame() string {
 }
 
 type renameAnalyzer struct {
+	mu sync.Mutex // requests call the analyzer concurrently
 	nilAnalyzer
 	facts []ComponentParamRenameFact
 	err   error
@@ -33,6 +35,8 @@ type renameAnalyzer struct {
 }
 
 func (a *renameAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls++
 	return a.facts, a.err
 }

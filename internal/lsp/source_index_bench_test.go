@@ -100,7 +100,7 @@ func BenchmarkCachedWorkspaceSymbols(b *testing.B) {
 	server.workspaceModuleOwners[module] = module
 	server.workspaceModulePaths[module] = "example.com/workspace"
 	request := frame{ID: json.RawMessage("1"), Params: json.RawMessage(`{"query":"Target"}`)}
-	if err := server.handleWorkspaceSymbol(request); err != nil {
+	if err := server.newSnapshot(nil).handleWorkspaceSymbol(request); err != nil {
 		b.Fatal(err)
 	}
 	if analyzer.calls != 1 {
@@ -109,7 +109,7 @@ func BenchmarkCachedWorkspaceSymbols(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if err := server.handleWorkspaceSymbol(request); err != nil {
+		if err := server.newSnapshot(nil).handleWorkspaceSymbol(request); err != nil {
 			b.Fatal(err)
 		}
 	}
