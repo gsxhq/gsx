@@ -401,9 +401,11 @@ func (m *Module) invalidateLocked(dirs []string) []string {
 // Assumes m.mu.
 func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 	if scope.whole {
+		m.recordInvalidation(m.retainedDirsLocked())
 		m.invalidateConfiguredSourceStateLocked()
 		return scope.sorted()
 	}
+	m.recordInvalidation(m.retainedInScopeLocked(scope.dirs))
 	for d := range scope.dirs {
 		delete(m.pkgTypes, d)
 		delete(m.targetDeclTypes, d)
@@ -1097,6 +1099,7 @@ func sortedGsxFilePaths(gsxFiles map[string]*gsxast.File) []string {
 // Task 4's cycle behaviour: a cycle detected during type-check is propagated
 // (without caching) via mi.cycleErr.
 func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose) (*analyzed, error) {
+	m.work.gsxAnalyses.Add(1)
 	mi.seen[dir] = true
 	defer delete(mi.seen, dir)
 

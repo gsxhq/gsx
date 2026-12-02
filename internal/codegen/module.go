@@ -263,6 +263,7 @@ type Module struct {
 	refGraph              *referenceGraph            // reverse import graph for ReferenceScope; nil once any package's edges may have changed; guarded by mu
 	refGraphBuilds        int                        // count of refGraph builds (observability; IndexCounters)
 	gsxParses             int                        // count of .gsx parse-cache misses (observability; IndexCounters)
+	work                  moduleWorkCounters         // atomics; IndexCounters
 	factDirs              map[string]int             // dir -> number of sourceInventoryFacts entries in it, so isGsxPackage is a lookup; written only through setInventoryFactLocked, deleteInventoryFactLocked and replaceInventoryFactsLocked; guarded by mu
 	importDirs            map[string]importDirsEntry // dir -> its module-local import dirs (referenceImportDirs), evicted with the dir's analysis; guarded by mu
 	shardMu               sync.Mutex                 // serializes PackageShard's lazy build so a shard is built once per analysis
@@ -1281,6 +1282,7 @@ func (m *Module) maybeRebuildFset() {
 func (m *Module) rebuildFset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordInvalidation(m.retainedDirsLocked())
 	m.fset = token.NewFileSet()
 	m.ext = nil
 	// sharedFset is re-set by the next externalImporter run that takes the fast
@@ -1539,6 +1541,7 @@ func (m *Module) AnalyzeEphemeral(dir, absPath string, src []byte) (*PackageResu
 // not-acquired path touches no analysisMu-guarded state at all.
 func (m *Module) TryAnalyzeEphemeral(dir, absPath string, src []byte) (*PackageResult, bool, error) {
 	if !m.analysisMu.TryLock() {
+		m.work.ephemeralDeclines.Add(1)
 		return nil, false, nil
 	}
 	defer m.analysisMu.Unlock()

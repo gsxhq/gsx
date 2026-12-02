@@ -6,6 +6,12 @@ syntax or APIs; a patch bump does not. See
 
 ## Unreleased
 
+- **Language-server performance is measurable.** `gsx lsp` answers a hidden
+  `gsx/stats` request with its analysis counters, heap, and per-method
+  latency histograms, and logs them at shutdown. `make bench-lsp` runs the
+  server as a subprocess through cold and warm scenarios on generated modules
+  or your own (`MODULE=/path`), with benchstat output.
+
 - **The language server stays light on `.go` files.** Opening a Go file in a
   package with no `.gsx` no longer analyzes anything (it loaded and
   type-checked the whole module). Go-to-definition from a `.go` file checks

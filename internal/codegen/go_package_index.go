@@ -131,6 +131,9 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter, withInfo 
 	// shippingGoPackageWith refuses to publish a package with type errors.
 	sourceErrLatched := mi.sourceErr != nil
 	_ = types.NewChecker(&config, m.fset, a.pkg, a.info).Files(asts)
+	m.mu.Lock()
+	m.goPackageAnalyses++
+	m.mu.Unlock()
 	if !sourceErrLatched {
 		a.sourceErr = mi.sourceErr
 	}
@@ -148,7 +151,6 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter, withInfo 
 	// Replaces an info-less entry checked earlier by the importer path; both were
 	// built from the same retained sources, so the richer one wins.
 	m.goPkgAnalyses[dir] = a
-	m.goPackageAnalyses++
 	m.mu.Unlock()
 	return a, nil
 }

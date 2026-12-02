@@ -203,6 +203,8 @@ type Server struct {
 	gen      map[string]int      // dir → generation of the latest requested analysis
 	resultsC chan analysisResult // completed worker analyses; drained by Run
 	doneC    chan struct{}       // closed when Run returns; releases blocked workers
+
+	stats serverStats // gsx/stats dispatch histograms (stats.go)
 }
 
 // debounceTimer and debounceEvent carry the document-mutation epoch that armed
@@ -333,6 +335,8 @@ func (s *Server) readLoop(out chan<- readResult, done <-chan struct{}) {
 }
 
 func (s *Server) handle(f frame) error {
+	handled := true // false for methods the server does not implement
+	defer func(start time.Time) { s.observeDispatch(f, handled, start) }(time.Now())
 	if f.Method == "" && len(f.ID) != 0 {
 		if complete := s.pendingClientRequests[string(f.ID)]; complete != nil {
 			delete(s.pendingClientRequests, string(f.ID))
@@ -383,7 +387,10 @@ func (s *Server) handle(f frame) error {
 		return s.handleDocumentSymbol(f)
 	case "workspace/symbol":
 		return s.handleWorkspaceSymbol(f)
+	case statsMethod:
+		return s.handleStats(f)
 	default:
+		handled = false
 		if len(f.ID) > 0 {
 			return s.replyError(f.ID, -32601, "method not found: "+f.Method)
 		}

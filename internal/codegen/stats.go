@@ -1,0 +1,161 @@
+package codegen
+
+import "sync/atomic"
+
+// AnalysisCounters are the process-wide codegen counters for the language
+// server's gsx/stats request (docs/superpowers/specs/
+// 2026-12-02-lsp-performance-criteria.md, section 3): work that belongs to no
+// one Module, because the shared world is shared across them. Per-Module work
+// is in IndexCounters. Tests that read these must not run in parallel with
+// other Module-backed tests in the same process.
+type AnalysisCounters struct {
+	ProjectLoadCalls             int64 // packages.Load calls (see ProjectLoadCalls)
+	SharedWorldLoads             int64
+	SharedWorldHits              int64
+	SharedWorldCoverageFallbacks int64
+}
+
+// Counters returns the current process-wide analysis counters.
+func Counters() AnalysisCounters {
+	return AnalysisCounters{
+		ProjectLoadCalls:             int64(ProjectLoadCalls()),
+		SharedWorldLoads:             SharedWorldLoads(),
+		SharedWorldHits:              SharedWorldHits(),
+		SharedWorldCoverageFallbacks: SharedWorldCoverageFallbacks(),
+	}
+}
+
+// moduleWorkCounters are the IndexCounters incremented at choke points that
+// may or may not hold m.mu, so they are atomics rather than mu-guarded ints.
+type moduleWorkCounters struct {
+	gsxAnalyses         atomic.Int64 // analyze() runs, any purpose
+	declarationChecks   atomic.Int64 // component-target and renderer declaration checks
+	invalidations       atomic.Int64 // evictions of at least one retained package
+	packagesInvalidated atomic.Int64 // retained packages evicted, summed
+	maxInvalidated      atomic.Int64 // largest single eviction
+	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
+}
+
+// recordInvalidation accounts one eviction of n retained packages.
+func (m *Module) recordInvalidation(n int) {
+	if n == 0 {
+		return
+	}
+	w := &m.work
+	w.invalidations.Add(1)
+	w.packagesInvalidated.Add(int64(n))
+	for {
+		cur := w.maxInvalidated.Load()
+		if int64(n) <= cur || w.maxInvalidated.CompareAndSwap(cur, int64(n)) {
+			return
+		}
+	}
+}
+
+// RetainedCounts is what one Module holds in memory right now.
+type RetainedCounts struct {
+	PackageResults   int // full gsx analyses (Package)
+	GoAnalyses       int // Go-only package analyses
+	TypesPackages    int // shipping-universe *types.Package entries, gsx and Go-only
+	ExternalPackages int // packages in the external importer (stdlib, third-party, shared world)
+}
+
+// Retained reports the Module's retained package counts. It takes only m.mu,
+// so it is safe to call while an analysis runs.
+func (m *Module) Retained() RetainedCounts {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return RetainedCounts{
+		PackageResults:   len(m.pkgResults),
+		GoAnalyses:       len(m.goPkgAnalyses),
+		TypesPackages:    len(m.pkgTypes),
+		ExternalPackages: len(m.extPkgs),
+	}
+}
+
+// retainedLocked reports whether dir holds any retained analysis (shipping
+// types, declaration-universe types, results, Go analyses). Assumes m.mu.
+func (m *Module) retainedLocked(dir string) bool {
+	if m.retainedShippingLocked(dir) {
+		return true
+	}
+	if _, ok := m.targetDeclTypes[dir]; ok {
+		return true
+	}
+	if _, ok := m.targetDeclProvenance[dir]; ok {
+		return true
+	}
+	_, ok := m.configuredDeclTypes[dir]
+	return ok
+}
+
+// retainedInScopeLocked counts the dirs of scope that hold a retained
+// analysis. It reads only the scope and the caches, allocating nothing, so
+// counting stays off the invalidation hot path. Assumes m.mu.
+func (m *Module) retainedInScopeLocked(scope map[string]bool) int {
+	n := 0
+	for dir := range scope {
+		if m.retainedLocked(dir) {
+			n++
+		}
+	}
+	return n
+}
+
+// retainedDirsLocked counts the distinct dirs holding any retained analysis
+// across the whole Module, without allocating: each cache counts the dirs no
+// earlier cache holds. Assumes m.mu.
+func (m *Module) retainedDirsLocked() int {
+	n := len(m.pkgTypes)
+	for dir := range m.pkgResults {
+		if _, ok := m.pkgTypes[dir]; !ok {
+			n++
+		}
+	}
+	for dir := range m.goPkgAnalyses {
+		if _, ok := m.pkgTypes[dir]; ok {
+			continue
+		}
+		if _, ok := m.pkgResults[dir]; !ok {
+			n++
+		}
+	}
+	for dir := range m.targetDeclTypes {
+		if !m.retainedShippingLocked(dir) {
+			n++
+		}
+	}
+	for dir := range m.targetDeclProvenance {
+		if _, ok := m.targetDeclTypes[dir]; ok {
+			continue
+		}
+		if !m.retainedShippingLocked(dir) {
+			n++
+		}
+	}
+	for dir := range m.configuredDeclTypes {
+		if _, ok := m.targetDeclTypes[dir]; ok {
+			continue
+		}
+		if _, ok := m.targetDeclProvenance[dir]; ok {
+			continue
+		}
+		if !m.retainedShippingLocked(dir) {
+			n++
+		}
+	}
+	return n
+}
+
+// retainedShippingLocked reports whether dir is in the shipping caches
+// (types, results, Go analyses). Assumes m.mu.
+func (m *Module) retainedShippingLocked(dir string) bool {
+	if _, ok := m.pkgTypes[dir]; ok {
+		return true
+	}
+	if _, ok := m.pkgResults[dir]; ok {
+		return true
+	}
+	_, ok := m.goPkgAnalyses[dir]
+	return ok
+}
