@@ -536,10 +536,13 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   packages instead of the module (#282). References and component-parameter
   rename read per-package symbol-graph shards scoped to the declaring package's
   reverse dependencies; an edit evicts only its affected shards (C5 counter
-  gates: `TestReferencesCounterGates`). Open: cold first query (module-wide
+  gates: `TestReferencesCounterGates`). Measurement shipped: the hidden
+  `gsx/stats` request (counters, heap, gopls-bucket latency histograms), the
+  seeded synthetic module generator and subprocess harness (`make bench-lsp`,
+  `cmd/gsx-lspbench`), and CI counter gates for C1 and C3
+  (`gen/lsp_counter_gate_test.go`). Open: cold first query (module-wide
   load), `.go` edits still reload the whole world (content-keyed invalidation),
-  cold workspace/symbol, RSS, serial dispatch, progress reporting, cancellation,
-  `gsx/stats`.
+  cold workspace/symbol, RSS, serial dispatch, progress reporting, cancellation.
 
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`

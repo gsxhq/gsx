@@ -361,11 +361,17 @@ func chooseProbes(pkgs []gsxPkg, goPkgs []goPkg) Probes {
 			importedBy[pkgs[idx].name]++
 		}
 	}
-	// The edit target: the most-imported ordinary package, ties to the lowest
-	// index, so an edit invalidates real reverse dependencies.
+	// The edit target: the most-imported ordinary package at mid depth or
+	// deeper, ties to the lowest index, so it has both a real import closure
+	// to type-check and reverse dependencies to invalidate.
+	mid := 0
+	for _, pkg := range pkgs {
+		mid = max(mid, pkg.layer)
+	}
+	mid = (mid + 1) / 2
 	edit := -1
 	for i, pkg := range pkgs {
-		if pkg.hub || pkg.name == "large" {
+		if pkg.hub || pkg.name == "large" || pkg.layer < mid {
 			continue
 		}
 		if edit < 0 || importedBy[pkg.name] > importedBy[pkgs[edit].name] {
