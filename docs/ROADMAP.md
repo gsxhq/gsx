@@ -529,6 +529,13 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
 `case "lsp"`). The analysis bridge runs the codegen pipeline (parse → type-check
 → harvest) **without writing `.x.go` to disk**.
 
+- [ ] **Performance and UX criteria** - latency, memory, isolation and progress
+  targets, the benchmark harness, and the migration path toward them:
+  `docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md`.
+  Go-only `.go` files no longer trigger analysis, and `.go` definition reads two
+  packages instead of the module (#282). Open: cold first query (module-wide
+  load), RSS, serial dispatch, progress reporting, cancellation.
+
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.
