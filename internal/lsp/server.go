@@ -249,7 +249,6 @@ type analysisResult struct {
 	pkg         *Package
 	err         error
 	future      *pkgFuture
-	work        *work
 }
 
 // NewServer builds a Server reading requests from r and writing responses and
@@ -391,7 +390,7 @@ func (s *Server) finishAnalysis(res analysisResult) error {
 	if s.pending[res.dir] == res.future {
 		delete(s.pending, res.dir)
 	}
-	if err := s.endWork(res.work, ""); err != nil {
+	if err := s.endWork(res.future.work, ""); err != nil {
 		return err
 	}
 	if res.gen != s.gen[res.dir] || errors.Is(res.err, errSuperseded) {
@@ -399,8 +398,16 @@ func (s *Server) finishAnalysis(res analysisResult) error {
 	}
 	if failure, ok := errors.AsType[loadFailure](res.err); ok {
 		// The module's load failed while this analysis waited for it: show
-		// the failure, not empty diagnostics (U6).
-		return s.publishLoadFailure(res.dir, failure.w)
+		// the failure, not empty diagnostics (U6) — but only while that
+		// failure is the module's current state. The result races
+		// finishWarmUp: before it, finishWarmUp publishes the failure itself;
+		// and a warm-up a metadata change made stale is retried, so its
+		// failure may arrive after the retry's fresh analysis and must not
+		// overwrite it.
+		if w := failure.w; w.failed != nil && s.warm[w.root] == w {
+			return s.publishLoadFailure(res.dir, w)
+		}
+		return nil
 	}
 	return s.publishAnalysis(res.dir, res.fallbackURI, res.snap, res.pkg, res.err)
 }
@@ -1180,11 +1187,13 @@ func (s *Server) launchAnalysis(dir, fallbackURI string, generation int) error {
 	}
 	s.pending[dir] = future
 	s.analysesInFlight++
-	work := s.beginWork("analyzing", dir, nil)
+	if warm == nil {
+		future.work = s.beginWork("analyzing", dir, nil)
+	}
 	go func() {
 		future.pkg, future.err = s.analyze(future, warm, override)
 		close(future.done)
-		res := analysisResult{dir: dir, gen: generation, fallbackURI: fallbackURI, snap: snap, pkg: future.pkg, err: future.err, future: future, work: work}
+		res := analysisResult{dir: dir, gen: generation, fallbackURI: fallbackURI, snap: snap, pkg: future.pkg, err: future.err, future: future}
 		select {
 		case s.resultsC <- res:
 		case <-s.doneC: // Run has exited; drop the result
@@ -1205,6 +1214,11 @@ func (s *Server) analyze(future *pkgFuture, warm *warmUp, override map[string][]
 		if warm.err != nil {
 			return nil, loadFailure{warm}
 		}
+		// The warm-up's own progress covered the wait; one item at a time.
+		s.post(func() error {
+			future.work = s.beginWork("analyzing", future.dir, nil)
+			return nil
+		})
 	}
 	select {
 	case s.analysisSlots <- struct{}{}:

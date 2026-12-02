@@ -376,6 +376,17 @@ func TestWarmUpRunsOffTheDispatchLoopWithProgress(t *testing.T) {
 	h.barrier(14)
 	log := h.shutdown()
 
+	// One item at a time: the open's analysis waited for the load, so its own
+	// progress could not start alongside the load's.
+	creates := 0
+	for _, m := range log {
+		if m.method() == "window/workDoneProgress/create" {
+			creates++
+		}
+	}
+	if creates != 1 {
+		t.Fatalf("progress items created = %d, want only the load's: %v", creates, h.methods())
+	}
 	kinds := progressKinds(log)
 	if !slices.Equal(kinds[token], []string{"begin", "end"}) {
 		t.Fatalf("progress for %s = %v, want begin then end; all: %v", token, kinds[token], kinds)

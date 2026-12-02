@@ -147,6 +147,10 @@ type pkgFuture struct {
 	waiters    atomic.Int32
 	pkg        *Package
 	err        error
+	// work is the analysis' progress item. Run goroutine only: it starts
+	// when the analysis does, after any warm-up it waited for, so a cold load
+	// shows one item at a time.
+	work *work
 }
 
 // snapshot is the view of server state one request runs against: what the
