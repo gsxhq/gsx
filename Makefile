@@ -1,5 +1,5 @@
 # gsx developer tasks. Use tabs for recipe indentation.
-.PHONY: test check lint cover cover-html examples ci ci-gomod ci-playground ci-examples ci-playbundle ci-format reload-probe go-bump
+.PHONY: test check lint cover cover-html examples ci ci-gomod ci-playground ci-examples ci-playbundle ci-format reload-probe bench-lsp go-bump
 
 # COUNT is the go-test cache control. -count=1 disables the test cache so every
 # run re-executes — the authoritative behaviour `ci` uses to mirror GitHub CI.
@@ -59,6 +59,26 @@ lint:
 # re-scaffold the throwaway app. See dev/reload-probe/README.md.
 reload-probe:
 	bash dev/reload-probe/run.sh $(FRESH)
+
+# Language-server benchmark (NOT in `ci`, and outside `go test ./...`): runs
+# `gsx lsp` as a subprocess over JSON-RPC through the scenarios of
+# docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md section 3,
+# cold and warm, against generated presets (S, 2S, M, L; cached under
+# $TMPDIR/gsx-lspbench) or an external module with MODULE=/path/to/module
+# (probe positions from PROBES, default MODULE/lspbench.json). Writes
+# benchstat lines to BENCH_OUT and a p50/p95 table next to it, e.g.
+#   make bench-lsp BENCH_PRESET=M BENCH_COUNT=20
+#   make bench-lsp MODULE=~/work/eos PROBES=eos.json SCENARIOS=definition,references
+#   benchstat old.txt .lspbench/bench.txt
+BENCH_PRESET ?= S,M
+BENCH_COUNT ?= 20
+BENCH_OUT ?= .lspbench/bench.txt
+bench-lsp:
+	mkdir -p $(dir $(BENCH_OUT))
+	go run ./cmd/gsx-lspbench run \
+		$(if $(MODULE),-module $(MODULE) $(if $(PROBES),-probes $(PROBES)),-preset $(BENCH_PRESET)) \
+		-count $(BENCH_COUNT) $(if $(SCENARIOS),-scenarios $(SCENARIOS)) \
+		-o $(BENCH_OUT) -summary $(basename $(BENCH_OUT)).md -server-log $(basename $(BENCH_OUT)).log
 
 # Root module: build, vet, test. The long pole by a wide margin — `gen` (~264s)
 # and internal/codegen (~260s) run concurrently and ARE the suite; every other

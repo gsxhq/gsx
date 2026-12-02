@@ -11,6 +11,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // frame is one decoded JSON-RPC message received from the client. A request has
@@ -21,6 +22,10 @@ type frame struct {
 	Params json.RawMessage `json:"params,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
 	Error  json.RawMessage `json:"error,omitempty"`
+
+	// received is when the reader decoded the frame; gsx/stats measures queue
+	// wait from it. Zero for frames built in tests.
+	received time.Time
 }
 
 // conn reads and writes Content-Length-framed JSON-RPC messages over a stream.
@@ -65,6 +70,7 @@ func (c *conn) read() (frame, error) {
 	if err := json.Unmarshal(body, &f); err != nil {
 		return frame{}, fmt.Errorf("lsp: bad message body: %w", err)
 	}
+	f.received = time.Now()
 	return f, nil
 }
 

@@ -1539,6 +1539,7 @@ func (m *Module) AnalyzeEphemeral(dir, absPath string, src []byte) (*PackageResu
 // not-acquired path touches no analysisMu-guarded state at all.
 func (m *Module) TryAnalyzeEphemeral(dir, absPath string, src []byte) (*PackageResult, bool, error) {
 	if !m.analysisMu.TryLock() {
+		ephemeralLockDeclines.Add(1)
 		return nil, false, nil
 	}
 	defer m.analysisMu.Unlock()

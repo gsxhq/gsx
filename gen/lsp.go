@@ -1180,7 +1180,10 @@ func resolveConfigBestEffort(dir string, optCfg config, warnw io.Writer) config 
 // It returns a process exit code.
 func runLSP(stdin io.Reader, stdout, stderr io.Writer, cfg config, _ []string) int {
 	srv := lsp.NewServer(stdin, stdout, newLSPAnalyzer(cfg, stderr))
-	if err := srv.Run(); err != nil {
+	configureLSPServer(srv, stderr)
+	err := srv.Run()
+	logLSPStats(srv, stderr)
+	if err != nil {
 		fmt.Fprintf(stderr, "gsx: lsp: %v\n", err)
 		return 1
 	}

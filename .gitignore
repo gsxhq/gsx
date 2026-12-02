@@ -8,3 +8,4 @@ cover.out
 .superpowers/
 /.worktrees/
 .codex/
+/.lspbench/

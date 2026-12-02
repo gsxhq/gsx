@@ -29,6 +29,13 @@ func (d *docStore) byDirSnapshot() map[string]bool {
 
 func newDocStore() *docStore { return &docStore{docs: map[string]*document{}} }
 
+// count returns the number of open buffers.
+func (s *docStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.docs)
+}
+
 func (s *docStore) open(uri, text string, version int) {
 	uri, ok := canonicalDocumentURI(uri)
 	if !ok {

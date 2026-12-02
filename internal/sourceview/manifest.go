@@ -315,6 +315,14 @@ func listEntries(entries []fs.DirEntry) (files, subdirs, irregular []string) {
 	return files, subdirs, irregular
 }
 
+// manifestWalks counts Build's module-wide directory walks (see ModuleWalks).
+var manifestWalks atomic.Int64
+
+// ManifestWalks returns the process-wide count of whole-module directory walks
+// Build performed. The language server's gsx/stats request reports it: a warm
+// position query must not move it.
+func ManifestWalks() int64 { return manifestWalks.Load() }
+
 // Build constructs the complete owned GSX manifest once. It snapshots owned Go
 // files module-wide so a later first GSX override can obtain its frozen sibling
 // declarations for generated-name allocation and cache identity. It never
@@ -349,6 +357,7 @@ func Build(options BuildOptions) (*Manifest, error) {
 	listedSubdirs := make(map[string][]string)
 	listedIrregular := make(map[string][]string)
 	skippedDirs := make(map[string]skipKind)
+	manifestWalks.Add(1)
 	err = filepath.WalkDir(physicalRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if vanishedDuringWalk(physicalRoot, path, walkErr) {

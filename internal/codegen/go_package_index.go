@@ -130,6 +130,7 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter, withInfo 
 	// failed import makes the checker report "could not import …" here, and
 	// shippingGoPackageWith refuses to publish a package with type errors.
 	sourceErrLatched := mi.sourceErr != nil
+	goPackagesChecked.Add(1)
 	_ = types.NewChecker(&config, m.fset, a.pkg, a.info).Files(asts)
 	if !sourceErrLatched {
 		a.sourceErr = mi.sourceErr

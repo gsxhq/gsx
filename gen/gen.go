@@ -89,6 +89,7 @@ func discoverDirs(paths []string) ([]string, error) {
 // walkForGsx walks root, recording into found any directory that directly
 // contains a .gsx file, while skipping excluded directories.
 func walkForGsx(root string, found map[string]bool) error {
+	gsxDirWalks.Add(1)
 	filter := sourceview.NewDirFilter()
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
