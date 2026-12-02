@@ -1,6 +1,6 @@
 # gsx language server: performance criteria
 
-Status: decisions settled 2026-12-02 (section 6); targets C2–C6 pending re-baseline. Baseline numbers are single runs on eos (v0.5.0 and #282, merged as 79f19020); no p50/p95 distribution exists yet.
+Status: decisions settled 2026-12-02 (section 6). Section 4 holds the original single-run baseline; section 8 holds the first 20-sample re-baseline (decision 11). Ratifying targets C2–C6 against it is the maintainer's call.
 
 ## 1. Criteria
 
@@ -105,6 +105,20 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
 - Degraded-to-empty replies (the TryLock declines).
 - Retained `Package` count; `HeapInuse`.
 
+### Implementation
+
+- **`gsx/stats`** (`internal/lsp/stats.go`): `{Counters, Server, Memory, Latency, QueueWait}`; params `{"gc": true}` forces a collection before reading the heap. Logged to stderr at shutdown. Counters are process-wide and monotonic, so callers read deltas. Names ending `Retained` are gauges.
+  - `ProjectLoadCalls`, `SharedWorldLoads`/`Hits`/`CoverageFallbacks`: `packages.Load` and the shared world.
+  - `GSXPackagesAnalyzed` (every `analyze`: parse, skeleton, type-check), `GoPackagesChecked` (Go-only packages from source), `DeclarationPackagesChecked` (component-target and renderer declaration checks).
+  - `Invalidations`, `PackagesInvalidated`, `PackagesInvalidatedMax`: retained packages evicted, including the fset rebuild.
+  - `ManifestWalks` + `GSXDirWalks` = `ModuleWalks`.
+  - `EphemeralLockDeclines`: the TryLock declines that can degrade a reply.
+  - `PackageResultsRetained`, `GoAnalysesRetained`, `TypesPackagesRetained`, `ExternalPackagesRetained`; `Server.RetainedPackages`; `Memory.HeapInuse`.
+  - Histograms count every client message. Queue wait starts when the reader decodes a frame; the reader hands frames over an unbuffered channel, so a backlog still in the pipe is invisible server-side (the harness measures it client-side). `$/cancelRequest` is counted; none is honored yet.
+- **Generator** (`internal/lspbench/synth.go`, `gsx-lspbench gen`): presets `S` (20+20), `2S`, `M` (231+256, 3.5 files, 8 hubs, depth 8, one 40-file package, 37k noise files), `L` (4x M). Writes `lspbench.json` probe positions. M's packages import fewer packages than eos's, so its import closures are shallower (11 gsx packages for the edit probe against 53 on eos).
+- **Harness** (`internal/lspbench`, `cmd/gsx-lspbench`, `make bench-lsp`): one subprocess per cold sample (RSS is `ru_maxrss`), one per warm scenario after an untimed pre-warm. Cold samples time `didOpen` plus the query. Warm after-edit samples park the debounce, so they measure the query alone; diagnostics are measured with debounce 0. Output: benchstat lines with counter deltas per op, and a p50/p95 table. External modules take a probe file in the same format.
+- **Counter gates** (`gen/lsp_counter_gate_test.go`): C1 and C3 for `.gsx` edits, equal at S and 2S.
+
 ### Failing CI without flakiness
 
 - **Hard gate: counters only.** "Open a Go-only `.go` file: 0 loads." "Definition after an edit: at most 1 package re-analyzed, 0 module walks." These are exact and machine-independent, and the repo already does this with `TestWatchSession_EditLoadBudget`.
@@ -203,6 +217,48 @@ Every criterion ships with a test that fails when it regresses. Every navigation
 - **Navigation matrix.** Definition, references, hover and rename, from a `.go` cursor and from a `.gsx` cursor. Symbol kinds: component, component parameter, type, method, field, embedded field, anonymous-struct field (a `#n` key), and a build-tag variant family. Packages: same package, a gsx package, and a Go-only package. Each cell asserts the exact location set; a cursor in `.go` returns `.gsx` locations only.
 - **UX transcripts** (U1, U4, U5, U6), as listed in section 2.
 - **Cost.** Extend existing Module-backed fixtures. The subprocess benchmark stays behind `make bench-lsp`.
+
+## 8. Re-baseline 2026-12-02
+
+First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. Every scenario has 20 samples; the p50 and p95 are nearest-rank values.
+
+**Setup.**
+- Binary: this branch on ca130b4f.
+- eos: `wells-seismic` worktree at 02f0063f, using its own gsx.toml.
+- Synthetic: preset M, generator version 2.
+- Machine: Apple Silicon laptop, shared with other sessions. The load average was 10–40 during the runs, so p95 values are inflated; read the p50 values and the counters.
+- Counters are the median delta per operation and were identical across samples unless noted.
+
+**eos probes.**
+- `.go`→`.gsx`: `internal/platform/web/emojis/routes.go` (a Go-only package) on `reaction.Options`.
+- `.gsx`→`.gsx`, edit, hover and completion: `modules/onelearning/web/records/actions.gsx`.
+- references and rename: `ds/button/button.gsx` `Button` and its parameter `variant` (1,867 call sites).
+- workspace symbol query: `Action`.
+
+| # | Scenario | eos p50 / p95 | M p50 / p95 | Target | eos counters (loads · gsx analyzed · Go checked · walks) | Verdict |
+|---|---|---|---|---|---|---|
+| C1 | open `.go` in a Go-only package (`didOpen` + one round trip) | 86 / 89 ms | 82 / 84 ms | 2 / 10 ms, 0 loads | 0 · 0 · 0 · 0 | counters met and gated. Latency not met: the server-side histogram puts about 82 ms inside `didOpen`, likely the first-open `codegen.Open` of the warm Module; a second open is unmeasured |
+| C2 | definition `.go`→`.gsx`, warm | 2.0 / 2.3 ms | 0.9 / 1.2 ms | 50 / 100 ms | 0 · 0 · 0 · 0 | met |
+| C2 | definition `.gsx`→`.gsx`, warm | 0.2 / 0.2 ms | 0.2 / 0.4 ms | 50 / 100 ms | 0 | met |
+| C2 | hover, warm | 0.2 / 0.2 ms | 0.1 / 0.1 ms | 50 / 100 ms | 0 | met |
+| C2 | completion, warm | 118 / 150 ms | 1.1 / 1.2 ms | 50 / 100 ms | 0 · 1 · 0 · 0 | not met on eos: each completion re-analyzes the package |
+| C3 | definition after `.gsx` edit | 171 / 195 ms | 1.6 / 1.7 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met and gated |
+| C3 | hover after `.gsx` edit | 183 / 241 ms | 1.5 / 1.7 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
+| C3 | completion after `.gsx` edit | 126 / 172 ms | 1.3 / 1.4 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
+| C3 | definition after `.go` edit | 4.30 / 7.65 s | 726 ms / 1.10 s | 100 / 200 ms | 1 · 9 · 29 · 0; 37 invalidated | **not met**: every authored `.go` edit reloads the project (`packages.Load`) and re-checks the declaring package's closure. Section 4's "~71 ms" was a `.gsx` edit |
+| C4 | cold definition `.go`→`.gsx` | 3.84 / 4.38 s | 1.23 / 1.28 s | 1 / 2 s | 1 · 9 · 29 · 1 | not met |
+| C4 | cold definition `.gsx`→`.gsx` | 4.50 / 5.25 s | 1.24 / 1.79 s | 1 / 2 s | 1 · 53 · 54 · 1 | not met |
+| C5 | references cold / warm | 13.8 / 22.2 s · 10 / 18 ms | 1.73 / 1.91 s · 5.9 / 8.5 ms | warm 200 / 500 ms; cold 2 / 5 s | cold 1 · 231 · 720 · 2 | warm met; cold not met (the whole module) |
+| C5 | rename cold / warm | 11.0 / 18.8 s · 38 / 64 ms | 1.77 / 2.09 s · 12 / 13 ms | same | cold 1 · 231 · 389 · 2 | warm met; cold not met |
+| C5 | workspace/symbol cold / warm | 11.5 / 14.9 s · 23 / 27 ms | 1.77 / 1.91 s · 19 / 22 ms | same | cold 1 · 283 · 389 · 2 | warm met; cold not met |
+| C6 | first diagnostics, cold (debounce 0) | 5.09 / 9.94 s | 1.16 / 1.22 s | 1 / 2 s | 1 · 53 · 54 · 1 | not met (it is the cold load) |
+| C6 | edit to publish (debounce 0) | 217 / 244 ms | 1.8 / 2.6 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
+| C7 | hover issued while cold references runs | 2.36 / 2.69 s | 96 / 101 ms | queue wait 10 / 50 ms | — | **not met**: serial dispatch |
+| C8 | peak RSS, cold first query / during module-wide queries | 2.4–2.6 GB / 3.3 GB; 4.1 GB in the mixed stream | 150 MB / 200–250 MB | 600 MB steady | 1,292 external packages retained | not met (decision 1: tracked, not gated) |
+
+**What M does and does not stand in for.** M matches eos's package counts. Its cold cost is about 3x lower because it has 85 external packages against eos's 1,292, and its packages import fewer packages (a closure of 11 against 53 for the edit probe). Scaling and counter regressions show on M; absolute cold latency and RSS need eos. A third-party dependency closure would be a generator parameter, if M should track eos's cold cost.
+
+**Unmeasured, still open.** Cancellation (U5) has no server support to measure. Progress (U1) has none to observe. The C1 split between first open and later opens.
 
 ## Sources
 

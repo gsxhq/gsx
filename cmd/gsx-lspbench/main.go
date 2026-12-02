@@ -166,7 +166,7 @@ func run(args []string) error {
 		defer f.Close()
 		summary = f
 	}
-	var stderr io.Writer = io.Discard
+	stderr := io.Discard
 	if *serverLog != "" {
 		f, err := os.OpenFile(*serverLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
@@ -189,7 +189,7 @@ func run(args []string) error {
 		}
 		targets = append(targets, target{filepath.Base(modRoot), modRoot, p})
 	} else {
-		for _, preset := range strings.Split(*presets, ",") {
+		for preset := range strings.SplitSeq(*presets, ",") {
 			dir, err := presetModule(preset, root, bin, *work)
 			if err != nil {
 				return err

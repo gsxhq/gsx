@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
@@ -113,9 +114,7 @@ func (r *run) positional(method string, p Position, extra map[string]any) (time.
 	if err != nil {
 		return 0, err
 	}
-	for k, v := range extra {
-		params[k] = v
-	}
+	maps.Copy(params, extra)
 	return r.request(method, params)
 }
 
