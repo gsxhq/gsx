@@ -120,7 +120,7 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
   - Histograms count every client message. Queue wait starts when the reader decodes a frame; the reader hands frames over an unbuffered channel, so a backlog still in the pipe is invisible server-side (the harness measures it client-side). `$/cancelRequest` is counted; none is honored yet.
 - **Generator** (`internal/lspbench/synth.go`, `gsx-lspbench gen`): presets `S` (20+20), `2S`, `M` (231+256, 3.5 files, 8 hubs, depth 8, one 40-file package, 37k noise files), `L` (4x M). Writes `lspbench.json` probe positions. M's packages import fewer packages than eos's, so its import closures are shallower (11 gsx packages for the edit probe against 53 on eos).
 - **Harness** (`internal/lspbench`, `cmd/gsx-lspbench`, `make bench-lsp`): one subprocess per cold sample (RSS is `ru_maxrss`), one per warm scenario after an untimed pre-warm. Cold samples time `didOpen` plus the query. Warm after-edit samples park the debounce, so they measure the query alone; diagnostics are measured with debounce 0. Output: benchstat lines with counter deltas per op, and a p50/p95 table. External modules take a probe file in the same format.
-- **Counter gates** (`gen/lsp_counter_gate_test.go`): C1 and C3 for `.gsx` edits, equal at S and 2S. C5 is gated by `TestReferencesCounterGates` (#285).
+- **Counter gates** (`gen/lsp_counter_gate_test.go`): C1, and C3 for `.gsx` and `.go` body edits, equal at S and 2S; a `.go` import edit must still reload. C5 is gated by `TestReferencesCounterGates` (#285).
 - **What the S-vs-2S check proves.** The shared world is process-wide, so the 2S run inherits S's warm world: 2S reports fewer shared-world loads than a fresh process would, and a regression that scales with the world rather than the module can match at both sizes. The equality catches work that scales with the gsx module; the absolute budgets are what catch regressions.
 
 ### Failing CI without flakiness
@@ -250,7 +250,7 @@ First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. E
 | C3 | definition after `.gsx` edit | 171 / 195 ms | 1.6 / 1.7 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met and gated |
 | C3 | hover after `.gsx` edit | 183 / 241 ms | 1.5 / 1.7 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
 | C3 | completion after `.gsx` edit | 126 / 172 ms | 1.3 / 1.4 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
-| C3 | definition after `.go` edit | 4.30 / 7.65 s | 726 ms / 1.10 s | 100 / 200 ms | 1 · 9 · 29 · 0; 37 invalidated | **not met**: every authored `.go` edit reloads the project (`packages.Load`) and re-checks the declaring package's closure. Section 4's "~71 ms" was a `.gsx` edit |
+| C3 | definition after `.go` edit | 4.30 / 7.65 s; **20 / 24 ms** after the in-place swap | 726 ms / 1.10 s; **11 / 13 ms** after | 100 / 200 ms | before 1 · 9 · 29 · 0, 37 invalidated; after 0 · 0 · 1 · 0, 1 invalidated | **met and gated** (see "`.go` edits in place" below). Before, every authored `.go` edit reloaded the project (`packages.Load`) and re-checked the declaring package's closure. Section 4's "~71 ms" was a `.gsx` edit |
 | C4 | cold definition `.go`→`.gsx` | 3.84 / 4.38 s | 1.23 / 1.28 s | 1 / 2 s | 1 · 9 · 29 · 1 | not met |
 | C4 | cold definition `.gsx`→`.gsx` | 4.50 / 5.25 s | 1.24 / 1.79 s | 1 / 2 s | 1 · 53 · 54 · 1 | not met |
 | C5 | references cold / warm (after #285) | 11.2 / 13.6 s · 11 / 12 ms | 1.77 / 2.60 s · 6.4 / 7.4 ms | warm 200 / 500 ms; cold 2 / 5 s | cold 1 · 230 · 492 · 1; 284 shards | warm met; cold not met. Before #285: 13.8 / 22.2 s, 1 · 231 · 720 · 2 |
@@ -260,6 +260,15 @@ First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. E
 | C6 | edit to publish (debounce 0) | 217 / 244 ms | 1.8 / 2.6 ms | 250 / 500 ms | 0 · 1 · 0 · 0 | met |
 | C7 | hover issued while cold references runs | 2.36 / 2.69 s | 96 / 101 ms | queue wait 10 / 50 ms | — | **not met**: serial dispatch |
 | C8 | peak RSS, cold first query / during module-wide queries | 2.4–2.6 GB / 3.3 GB; 4.1 GB in the mixed stream | 150 MB / 200–250 MB | 600 MB steady | 1,292 external packages retained | not met (decision 1: tracked, not gated) |
+
+**`.go` edits in place.** An unsaved `.go` edit is settled at the next analysis: when the bytes go/build reads (leading comments, package clause, imports) are unchanged and the file imports neither `C` nor `embed`, its syntax is swapped into the retained package and only the edited package and its reverse closure are evicted. Any other edit reloads, as before. Measured on the same probe, main (eeef8136) against the change, run back to back with the same binary harness, 20 samples each, load average 12–17:
+
+| Scenario | eos p50 / p95 | M p50 / p95 | counters (loads · gsx analyzed · Go checked · decl checked; invalidated) |
+|---|---|---|---|
+| definition after `.go` edit, main | 3.57 / 3.84 s | 997 ms / 2.71 s | eos 1 · 9 · 29 · 28; 37. M 1 · 15 · 1 · 23; 15 |
+| definition after `.go` edit, in place | 20 / 24 ms | 11 / 13 ms | 0 · 0 · 1 · 0; 1 (both) |
+
+An edit that passes through a parse error still reloads twice (into the error, then out of it): the retained package carries the load-time `ParseError`, and the swap refuses a package with load errors.
 
 **What M does and does not stand in for.** M matches eos's package counts. Its cold cost is about 3x lower because it has 85 external packages against eos's 1,292, and its packages import fewer packages (a closure of 11 against 53 for the edit probe). Scaling and counter regressions show on M; absolute cold latency and RSS need eos. A third-party dependency closure would be a generator parameter, if M should track eos's cold cost.
 
