@@ -531,7 +531,7 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
 
 - [ ] **Performance and UX criteria** - latency, memory, isolation and progress
   targets, the benchmark harness, and the migration path toward them:
-  `docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md` (draft).
+  `docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md`.
   Go-only `.go` files no longer trigger analysis, and `.go` definition reads two
   packages instead of the module (#282). Open: cold first query (module-wide
   load), RSS, serial dispatch, progress reporting, cancellation.

@@ -1,4 +1,4 @@
-# gsx language server: performance criteria (draft)
+# gsx language server: performance criteria
 
 Status: decisions settled 2026-12-02 (section 6); targets C2–C6 pending re-baseline. Baseline numbers are single runs on eos (v0.5.0 and #282, merged as 79f19020); no p50/p95 distribution exists yet.
 
