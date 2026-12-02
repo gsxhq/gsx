@@ -9,12 +9,13 @@ import "sync/atomic"
 // delta around a scenario. Tests that read them must not run in parallel with
 // other Module-backed tests in the same process.
 var (
-	gsxPackagesAnalyzed   atomic.Int64 // analyze() runs: one gsx package parsed, skeleton built, type-checked
-	goPackagesChecked     atomic.Int64 // Go-only packages type-checked from retained source
-	invalidationEvents    atomic.Int64 // invalidations that evicted at least one retained package
-	packagesInvalidated   atomic.Int64 // retained packages evicted, summed over events
-	maxInvalidated        atomic.Int64 // largest single eviction
-	ephemeralLockDeclines atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
+	gsxPackagesAnalyzed        atomic.Int64 // analyze() runs: one gsx package parsed, skeleton built, type-checked
+	goPackagesChecked          atomic.Int64 // Go-only packages type-checked from retained source
+	declarationPackagesChecked atomic.Int64 // declaration-universe checks: component targets and renderer declarations
+	invalidationEvents         atomic.Int64 // invalidations that evicted at least one retained package
+	packagesInvalidated        atomic.Int64 // retained packages evicted, summed over events
+	maxInvalidated             atomic.Int64 // largest single eviction
+	ephemeralLockDeclines      atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
 )
 
 // AnalysisCounters is a snapshot of the process-wide codegen counters.
@@ -25,6 +26,7 @@ type AnalysisCounters struct {
 	SharedWorldCoverageFallbacks int64
 	GSXPackagesAnalyzed          int64 // gsx packages analyzed: skeleton built and type-checked from source
 	GoPackagesChecked            int64 // Go-only packages type-checked from source
+	DeclarationPackagesChecked   int64 // packages type-checked for component-target or renderer declarations
 	Invalidations                int64 // mutations that evicted retained packages
 	PackagesInvalidated          int64 // retained packages evicted, summed
 	MaxPackagesInvalidated       int64 // largest eviction caused by one mutation
@@ -40,6 +42,7 @@ func Counters() AnalysisCounters {
 		SharedWorldCoverageFallbacks: SharedWorldCoverageFallbacks(),
 		GSXPackagesAnalyzed:          gsxPackagesAnalyzed.Load(),
 		GoPackagesChecked:            goPackagesChecked.Load(),
+		DeclarationPackagesChecked:   declarationPackagesChecked.Load(),
 		Invalidations:                invalidationEvents.Load(),
 		PackagesInvalidated:          packagesInvalidated.Load(),
 		MaxPackagesInvalidated:       maxInvalidated.Load(),
@@ -83,8 +86,9 @@ func (m *Module) Retained() RetainedCounts {
 	}
 }
 
-// retainedDirsLocked counts the distinct dirs holding any retained analysis.
-// Assumes m.mu.
+// retainedDirsLocked counts the distinct dirs holding any retained analysis
+// (shipping types, declaration-universe types, results, Go analyses), within
+// only when it is non-nil. Assumes m.mu.
 func (m *Module) retainedDirsLocked(only map[string]bool) int {
 	seen := map[string]bool{}
 	note := func(dir string) {
@@ -99,6 +103,15 @@ func (m *Module) retainedDirsLocked(only map[string]bool) int {
 		note(dir)
 	}
 	for dir := range m.goPkgAnalyses {
+		note(dir)
+	}
+	for dir := range m.targetDeclTypes {
+		note(dir)
+	}
+	for dir := range m.targetDeclProvenance {
+		note(dir)
+	}
+	for dir := range m.configuredDeclTypes {
 		note(dir)
 	}
 	return len(seen)

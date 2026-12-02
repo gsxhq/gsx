@@ -31,7 +31,7 @@ type client struct {
 	mu         sync.Mutex
 	nextID     int
 	pending    map[int]chan response
-	diagSubs   map[string][]chan struct{} // uri → waiters for the next publishDiagnostics
+	diagSubs   map[string][]diagWaiter // uri → waiters for a publishDiagnostics
 	readErr    error
 	done       chan struct{}
 	registered chan struct{} // one value per acknowledged client/registerCapability
@@ -73,7 +73,7 @@ func startClient(gsxBin, root string, env []string, stderr io.Writer) (*client, 
 	c := &client{
 		cmd: cmd, stdin: stdin, root: root,
 		pending:    map[int]chan response{},
-		diagSubs:   map[string][]chan struct{}{},
+		diagSubs:   map[string][]diagWaiter{},
 		done:       make(chan struct{}),
 		registered: make(chan struct{}, 8),
 	}
@@ -140,6 +140,9 @@ func (c *client) send(method string, params any) (<-chan response, error) {
 	c.pending[id] = ch
 	c.mu.Unlock()
 	if err := c.write(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, err
 	}
 	return ch, nil
@@ -181,12 +184,19 @@ func (c *client) timed(method string, params any) (time.Duration, json.RawMessag
 	return time.Since(start), result, err
 }
 
-// nextDiagnostics returns a channel closed by the next publishDiagnostics
-// for uri. Subscribe before sending the change that causes it.
-func (c *client) nextDiagnostics(uri string) <-chan struct{} {
+type diagWaiter struct {
+	minVersion int
+	ch         chan struct{}
+}
+
+// diagnosticsFor returns a channel closed by the first publishDiagnostics for
+// uri whose document version is at least minVersion, so a publish answering
+// an earlier edit (or the open) cannot satisfy it. Subscribe before sending
+// the change that causes it.
+func (c *client) diagnosticsFor(uri string, minVersion int) <-chan struct{} {
 	ch := make(chan struct{})
 	c.mu.Lock()
-	c.diagSubs[uri] = append(c.diagSubs[uri], ch)
+	c.diagSubs[uri] = append(c.diagSubs[uri], diagWaiter{minVersion, ch})
 	c.mu.Unlock()
 	return ch
 }
@@ -214,20 +224,32 @@ func (c *client) readLoop(r *bufio.Reader) {
 			// workDoneProgress/create): acknowledge it.
 			_ = c.write(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": nil})
 			if msg.Method == "client/registerCapability" {
-				c.registered <- struct{}{}
+				select {
+				case c.registered <- struct{}{}:
+				default: // only startup waits; never block the reader
+				}
 			}
 		case msg.Method == "textDocument/publishDiagnostics":
 			var p struct {
-				URI string `json:"uri"`
+				URI     string `json:"uri"`
+				Version *int   `json:"version"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
-			c.mu.Lock()
-			subs := c.diagSubs[p.URI]
-			delete(c.diagSubs, p.URI)
-			c.mu.Unlock()
-			for _, ch := range subs {
-				close(ch)
+			version := 0
+			if p.Version != nil {
+				version = *p.Version
 			}
+			c.mu.Lock()
+			var keep []diagWaiter
+			for _, w := range c.diagSubs[p.URI] {
+				if version >= w.minVersion {
+					close(w.ch)
+				} else {
+					keep = append(keep, w)
+				}
+			}
+			c.diagSubs[p.URI] = keep
+			c.mu.Unlock()
 		}
 	}
 }

@@ -16,6 +16,7 @@ var counterUnits = []struct{ counter, unit string }{
 	{"ProjectLoadCalls", "loads/op"},
 	{"GSXPackagesAnalyzed", "gsx-analyzed/op"},
 	{"GoPackagesChecked", "go-checked/op"},
+	{"DeclarationPackagesChecked", "decl-checked/op"},
 	{"PackagesInvalidated", "invalidated/op"},
 	{"ModuleWalks", "walks/op"},
 }
@@ -75,8 +76,8 @@ func Quantile(sorted []time.Duration, q float64) time.Duration {
 // WriteSummary writes a markdown table of p50/p95 latency, RSS and the
 // median counter deltas per scenario.
 func WriteSummary(w io.Writer, target string, results map[string][]Sample) {
-	fmt.Fprintf(w, "| Scenario (%s) | n | p50 | p95 | RSS MB (max) | loads | gsx analyzed | go checked | invalidated | walks |\n", target)
-	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|")
+	fmt.Fprintf(w, "| Scenario (%s) | n | p50 | p95 | RSS MB (max) | loads | gsx analyzed | go checked | decl checked | invalidated | walks |\n", target)
+	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|")
 	for _, sc := range Scenarios {
 		samples, ok := results[sc.Name]
 		if !ok || len(samples) == 0 {

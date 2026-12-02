@@ -60,6 +60,10 @@ var PresetNames = []string{"S", "2S", "M", "L"}
 // ModulePath is the synthetic module's import path.
 const ModulePath = "example.com/synth"
 
+// GeneratorVersion changes whenever Generate's output for equal Params
+// changes, so cached preset modules are never reused across it.
+const GeneratorVersion = 2
+
 // ProbesFile is the name of the probe manifest written at the module root.
 const ProbesFile = "lspbench.json"
 

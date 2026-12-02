@@ -173,7 +173,7 @@ func openGoOnly(r *run) (time.Duration, error) {
 // diagnoseFirst opens a .gsx file and times its first publish (C6, first).
 func diagnoseFirst(r *run) (time.Duration, error) {
 	rel := r.probes.Edit.File
-	published := r.c.nextDiagnostics(pathURI(filepath.Join(r.c.root, filepath.FromSlash(rel))))
+	published := r.c.diagnosticsFor(pathURI(filepath.Join(r.c.root, filepath.FromSlash(rel))), 1)
 	start := time.Now()
 	if _, err := r.doc(rel); err != nil {
 		return 0, err
@@ -192,7 +192,7 @@ func diagnoseChange(r *run) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	published := r.c.nextDiagnostics(d.uri)
+	published := r.c.diagnosticsFor(d.uri, d.version+1)
 	start := time.Now()
 	if _, err := r.editGSX(); err != nil {
 		return 0, err
@@ -260,6 +260,12 @@ func coldOpen(file func(Probes) string, op func(*run) (time.Duration, error)) fu
 	}
 }
 
+// quietDebounce keeps the debounced background analysis of one sample's edit
+// from running inside the next sample, so warm after-edit samples measure
+// the query alone (as the CI counter gate does). Contention with background
+// work is what the mixed scenario and C7 are about, measured separately.
+const quietDebounce = "1h"
+
 // Scenarios lists every scenario in report order.
 var Scenarios = []Scenario{
 	{Name: "open-go-only", Cold: true, measure: openGoOnly},
@@ -269,15 +275,15 @@ var Scenarios = []Scenario{
 	{Name: "definition-gsx-gsx/warm", setup: openGSXProbe, measure: definitionGSXToGSX},
 	{Name: "hover/warm", setup: openGSXProbe, measure: hover},
 	{Name: "completion/warm", setup: openGSXProbe, measure: completion},
-	{Name: "definition-after-edit/gsx", setup: openGSXProbe, measure: afterGSXEdit(definitionGSXToGSX)},
-	{Name: "definition-after-edit/go", setup: openGoProbe, measure: func(r *run) (time.Duration, error) {
+	{Name: "definition-after-edit/gsx", Debounce: quietDebounce, setup: openGSXProbe, measure: afterGSXEdit(definitionGSXToGSX)},
+	{Name: "definition-after-edit/go", Debounce: quietDebounce, setup: openGoProbe, measure: func(r *run) (time.Duration, error) {
 		if _, err := r.editGo(); err != nil {
 			return 0, err
 		}
 		return definitionGoToGSX(r)
 	}},
-	{Name: "hover-after-edit", setup: openGSXProbe, measure: afterGSXEdit(hover)},
-	{Name: "completion-after-edit", setup: openGSXProbe, measure: afterGSXEdit(completion)},
+	{Name: "hover-after-edit", Debounce: quietDebounce, setup: openGSXProbe, measure: afterGSXEdit(hover)},
+	{Name: "completion-after-edit", Debounce: quietDebounce, setup: openGSXProbe, measure: afterGSXEdit(completion)},
 	{Name: "diagnose-first/cold", Cold: true, Debounce: "0s", measure: diagnoseFirst},
 	{Name: "diagnose-change", Debounce: "0s", setup: openGSXProbe, measure: diagnoseChange},
 	{Name: "references/cold", Cold: true, measure: coldOpen(refProbeFile, references)},
@@ -286,7 +292,7 @@ var Scenarios = []Scenario{
 	{Name: "rename/warm", setup: openRefProbe, measure: rename},
 	{Name: "workspace-symbol/cold", Cold: true, measure: coldOpen(gsxProbeFile, workspaceSymbol)},
 	{Name: "workspace-symbol/warm", setup: openGSXProbe, measure: workspaceSymbol},
-	{Name: "mixed", setup: openGSXProbe, measure: mixed},
+	{Name: "mixed", Debounce: quietDebounce, setup: openGSXProbe, measure: mixed},
 }
 
 // Options configure a harness run.

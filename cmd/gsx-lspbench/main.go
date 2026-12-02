@@ -247,11 +247,18 @@ func presetModule(preset, gsxRoot, gsxBin, work string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("unknown preset %q", preset)
 	}
+	// The .x.go files come from gsxBin, so its bytes are part of the key.
+	binary, err := os.ReadFile(gsxBin)
+	if err != nil {
+		return "", err
+	}
+	binarySum := sha256.Sum256(binary)
 	key, _ := json.Marshal(struct {
-		P    lspbench.Params
-		Root string
-		V    int
-	}{params, gsxRoot, 1})
+		P         lspbench.Params
+		Root      string
+		Generator int
+		Binary    []byte
+	}{params, gsxRoot, lspbench.GeneratorVersion, binarySum[:]})
 	sum := sha256.Sum256(key)
 	dir := filepath.Join(work, "modules", preset+"-"+hex.EncodeToString(sum[:6]))
 	if _, err := os.Stat(filepath.Join(dir, ".complete")); err == nil {

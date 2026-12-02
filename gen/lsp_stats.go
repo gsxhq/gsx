@@ -32,6 +32,7 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 		"SharedWorldCoverageFallbacks": c.SharedWorldCoverageFallbacks,
 		"GSXPackagesAnalyzed":          c.GSXPackagesAnalyzed,
 		"GoPackagesChecked":            c.GoPackagesChecked,
+		"DeclarationPackagesChecked":   c.DeclarationPackagesChecked,
 		"Invalidations":                c.Invalidations,
 		"PackagesInvalidated":          c.PackagesInvalidated,
 		"PackagesInvalidatedMax":       c.MaxPackagesInvalidated,

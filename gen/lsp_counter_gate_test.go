@@ -38,7 +38,7 @@ func TestLSPCounterGates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gated := []string{"ProjectLoadCalls", "SharedWorldLoads", "GSXPackagesAnalyzed", "GoPackagesChecked", "ModuleWalks"}
+	gated := []string{"ProjectLoadCalls", "SharedWorldLoads", "GSXPackagesAnalyzed", "GoPackagesChecked", "DeclarationPackagesChecked", "ModuleWalks"}
 	type scenarioCounters map[string]map[string]int64
 	measure := func(t *testing.T, preset string) scenarioCounters {
 		root := t.TempDir()
@@ -136,8 +136,8 @@ func TestLSPCounterGates(t *testing.T) {
 	double := measure(t, "2S")
 
 	want := scenarioCounters{
-		"C1 open Go-only .go":           {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "ModuleWalks": 0},
-		"C3 definition after .gsx edit": {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "ModuleWalks": 0},
+		"C1 open Go-only .go":           {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		"C3 definition after .gsx edit": {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
 	}
 	for scenario, budget := range want {
 		for _, k := range gated {
