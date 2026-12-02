@@ -301,7 +301,7 @@ func TestWorkspaceFolderLifecycleIsTransactionalAndKeepsPackageAnalyses(t *testi
 		server.indexes.paramsCursor = first
 		server.indexes.syms = make(map[string]moduleSymbolCache, len(server.workspaceModules))
 		for _, module := range server.workspaceModules {
-			server.indexes.syms[module] = moduleSymbolCache{symbols: []Symbol{{Name: "symbol", NamePos: token.Position{Filename: filepath.Join(module, "page.gsx")}}}, valid: true}
+			server.indexes.syms[module] = moduleSymbolCache{symbols: []Symbol{{Name: "symbol", NamePos: token.Position{Filename: filepath.Join(module, "page.gsx")}}}, valid: true, epoch: server.indexes.symEpoch}
 		}
 	}
 	assertOnlyNonSymbolCachesInvalidated := func(t *testing.T, wantSymbolModules ...string) {

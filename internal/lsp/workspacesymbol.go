@@ -11,6 +11,9 @@ import (
 type moduleSymbolCache struct {
 	symbols []Symbol
 	valid   bool
+	// epoch and gen are the moduleIndexes generations the symbols were built
+	// at; only a request whose snapshot saw the same ones may read them.
+	epoch, gen uint64
 }
 
 type workspaceSymbolResult struct {
@@ -44,7 +47,7 @@ func (s *snapshot) handleWorkspaceSymbol(f frame) error {
 		if s.failedModules[module] {
 			continue // its load failed: answer without it, never retry it here (U6)
 		}
-		cached, _ := s.indexes.cachedSymbols(module)
+		cached, _ := s.indexes.cachedSymbols(s.indexGen, module)
 		if !cached.valid {
 			syms, err := s.analyzer.ModuleSymbols(module, sources.openGSXOverridesForModule(module, s.workspaceModules))
 			if err != nil {

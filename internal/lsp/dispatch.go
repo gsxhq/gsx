@@ -243,10 +243,13 @@ func (s *snapshot) handle(f frame) error {
 
 // moduleIndexes holds the lazily built module-wide indexes that requests
 // share: rename's component parameter families and workspace symbols. The
-// Run goroutine invalidates them on mutations; a request stores what it built
-// only if nothing it depends on was invalidated since its snapshot was taken
-// (indexStamp), so a result computed against superseded state is never
-// cached.
+// Run goroutine invalidates them on mutations. Every entry is stamped with the
+// generations it was built at (indexStamp): a request stores only if nothing
+// it depends on was invalidated since its snapshot was taken, and reads only
+// an entry built at the generations its snapshot saw. So no request caches a
+// result of superseded state, and none answers from state newer than its
+// snapshot (one that started before an edit never reads what a request after
+// the edit built).
 type moduleIndexes struct {
 	mu sync.Mutex
 
@@ -311,19 +314,28 @@ func (x *moduleIndexes) replaceModules(keep func(module string) bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.dropParamsLocked()
-	for module := range x.syms {
+	x.symEpoch++
+	for module, cached := range x.syms {
 		if !keep(module) {
+			delete(x.syms, module)
+			continue
+		}
+		// Unchanged by the new module set: valid in the new view too.
+		if cached.epoch == x.symEpoch-1 {
+			cached.epoch = x.symEpoch
+			x.syms[module] = cached
+		} else {
 			delete(x.syms, module)
 		}
 	}
-	x.symEpoch++
 }
 
-// cachedParams returns the cached families when they answer cursor.
-func (x *moduleIndexes) cachedParams(cursor string) ([]ComponentParamRenameFact, bool) {
+// cachedParams returns the cached families when they answer cursor and were
+// built at the generation the reader's snapshot saw.
+func (x *moduleIndexes) cachedParams(seen indexStamp, cursor string) ([]ComponentParamRenameFact, bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.paramsValid && x.paramsCursor == cursor {
+	if x.paramsValid && x.paramsCursor == cursor && x.paramsGen == seen.params {
 		return x.params, true
 	}
 	return nil, false
@@ -341,11 +353,16 @@ func (x *moduleIndexes) storeParams(seen indexStamp, cursor string, facts []Comp
 	x.paramsCursor = cursor
 }
 
-func (x *moduleIndexes) cachedSymbols(module string) (moduleSymbolCache, bool) {
+// cachedSymbols returns module's symbols when they were built at the
+// generations the reader's snapshot saw.
+func (x *moduleIndexes) cachedSymbols(seen indexStamp, module string) (moduleSymbolCache, bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	cached, ok := x.syms[module]
-	return cached, ok
+	if !ok || cached.epoch != seen.symEpoch || cached.gen != seen.symGen[module] {
+		return moduleSymbolCache{}, false
+	}
+	return cached, true
 }
 
 // storeSymbols caches module's symbols built against a snapshot stamped seen.
@@ -355,6 +372,7 @@ func (x *moduleIndexes) storeSymbols(seen indexStamp, module string, cached modu
 	if x.symEpoch != seen.symEpoch || x.symGen[module] != seen.symGen[module] {
 		return
 	}
+	cached.epoch, cached.gen = seen.symEpoch, seen.symGen[module]
 	x.syms[module] = cached
 }
 

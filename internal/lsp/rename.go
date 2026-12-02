@@ -130,7 +130,7 @@ func (s *snapshot) componentParamAt(uri string, position Position) (*ComponentPa
 // mutation (prepareRename followed by rename at the same position reuses it).
 func (s *snapshot) loadComponentParams(path string, offset int) error {
 	cursor := path + "#" + strconv.Itoa(offset)
-	if facts, ok := s.indexes.cachedParams(cursor); ok {
+	if facts, ok := s.indexes.cachedParams(s.indexGen, cursor); ok {
 		s.params = facts
 		return nil
 	}
