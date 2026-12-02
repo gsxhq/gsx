@@ -335,7 +335,8 @@ func (s *Server) readLoop(out chan<- readResult, done <-chan struct{}) {
 }
 
 func (s *Server) handle(f frame) error {
-	defer s.observeDispatch(f, time.Now())
+	handled := true // false for methods the server does not implement
+	defer func(start time.Time) { s.observeDispatch(f, handled, start) }(time.Now())
 	if f.Method == "" && len(f.ID) != 0 {
 		if complete := s.pendingClientRequests[string(f.ID)]; complete != nil {
 			delete(s.pendingClientRequests, string(f.ID))
@@ -389,6 +390,7 @@ func (s *Server) handle(f frame) error {
 	case statsMethod:
 		return s.handleStats(f)
 	default:
+		handled = false
 		if len(f.ID) > 0 {
 			return s.replyError(f.ID, -32601, "method not found: "+f.Method)
 		}

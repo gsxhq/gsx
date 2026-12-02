@@ -1281,7 +1281,7 @@ func (m *Module) maybeRebuildFset() {
 func (m *Module) rebuildFset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	recordInvalidation(m.retainedDirsLocked(nil))
+	recordInvalidation(m.retainedDirsLocked())
 	m.fset = token.NewFileSet()
 	m.ext = nil
 	// sharedFset is re-set by the next externalImporter run that takes the fast

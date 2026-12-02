@@ -9,11 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf16"
 
@@ -54,10 +52,9 @@ type wireMessage struct {
 
 // startClient launches gsx lsp in root and performs initialize/initialized.
 // env entries are appended to the harness environment.
-func startClient(gsxBin, root string, env []string, stderr io.Writer) (*client, error) {
-	cmd := exec.Command(gsxBin, "lsp")
+func startClient(gsxBin, root string, args []string, stderr io.Writer) (*client, error) {
+	cmd := exec.Command(gsxBin, args...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), env...)
 	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -333,21 +330,6 @@ func (c *client) kill() error {
 		_ = c.cmd.Process.Kill()
 	}
 	return c.cmd.Wait()
-}
-
-// maxRSSMB reads ru_maxrss: bytes on darwin, kilobytes on Linux.
-func maxRSSMB(state *os.ProcessState) float64 {
-	if state == nil {
-		return 0
-	}
-	usage, ok := state.SysUsage().(*syscall.Rusage)
-	if !ok {
-		return 0
-	}
-	if runtime.GOOS == "darwin" {
-		return float64(usage.Maxrss) / (1 << 20)
-	}
-	return float64(usage.Maxrss) / 1024
 }
 
 // document is one open buffer the harness edits.

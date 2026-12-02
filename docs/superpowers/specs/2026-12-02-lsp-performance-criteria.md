@@ -223,17 +223,17 @@ Every criterion ships with a test that fails when it regresses. Every navigation
 First distribution run (decision 11), taken with `gsx-lspbench run -count 20`. Every scenario has 20 samples; the p50 and p95 are nearest-rank values.
 
 **Setup.**
-- Binary: this branch on ca130b4f.
-- eos: `wells-seismic` worktree at 02f0063f, using its own gsx.toml.
+- Binary: commit aa14fcc3. It was built from that tree 19 s before the commit, so its build info reads `fca51af2+dirty`. The later commits change lint style and docs only.
+- eos (private module: 231 gsx packages, 256 Go importers), at a pinned commit, using its own gsx.toml.
 - Synthetic: preset M, generator version 2.
 - Machine: Apple Silicon laptop, shared with other sessions. The load average was 10–40 during the runs, so p95 values are inflated; read the p50 values and the counters.
 - Counters are the median delta per operation and were identical across samples unless noted.
 
-**eos probes.**
-- `.go`→`.gsx`: `internal/platform/web/emojis/routes.go` (a Go-only package) on `reaction.Options`.
-- `.gsx`→`.gsx`, edit, hover and completion: `modules/onelearning/web/records/actions.gsx`.
-- references and rename: `ds/button/button.gsx` `Button` and its parameter `variant` (1,867 call sites).
-- workspace symbol query: `Action`.
+**eos probes**, described by shape:
+- `.go`→`.gsx`: a Go-only package's route handler calling a component from a gsx package.
+- `.gsx`→`.gsx`, edit, hover and completion: a feature page in a gsx package whose import closure holds 53 gsx packages; definition targets the shared button component.
+- references and rename: a hub component (1,867 call sites across the module) and its first parameter.
+- workspace symbol: a common word that matches symbols in many packages.
 
 | # | Scenario | eos p50 / p95 | M p50 / p95 | Target | eos counters (loads · gsx analyzed · Go checked · walks) | Verdict |
 |---|---|---|---|---|---|---|

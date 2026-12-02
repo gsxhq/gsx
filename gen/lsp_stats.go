@@ -2,10 +2,9 @@ package gen
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
-	"os"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -58,27 +57,29 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 	return out
 }
 
-// lspDebounceEnv overrides the diagnostics debounce for benchmarking
-// (a Go duration, e.g. "0s"). Not a user setting: the spec keeps 1 s.
-const lspDebounceEnv = "GSX_LSP_DEBOUNCE"
-
-// configureLSPServer applies the benchmark-only environment knobs.
-func configureLSPServer(srv *lsp.Server, stderr io.Writer) {
-	v, ok := os.LookupEnv(lspDebounceEnv)
-	if !ok {
-		return
+// parseLSPFlags parses gsx lsp's arguments. --stdio and --clientProcessId
+// are the LSP specification's conventional server arguments (VS Code's client
+// passes --stdio); stdio is the only transport, and the client's process id
+// is not watched. -debounce is hidden from usage: it overrides the
+// diagnostics debounce for gsx-lspbench (diagnostics are measured at 0, warm
+// queries with background analysis held off). It returns a negative debounce
+// when the flag is absent.
+func parseLSPFlags(args []string, stderr io.Writer) (time.Duration, bool) {
+	fs := flag.NewFlagSet("gsx lsp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprintln(stderr, "usage: gsx lsp [--stdio]") }
+	fs.Bool("stdio", true, "")
+	fs.Int("clientProcessId", 0, "")
+	debounce := fs.Duration("debounce", -1, "")
+	if err := fs.Parse(args); err != nil {
+		return 0, false
 	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		// Accept a bare integer as milliseconds.
-		ms, convErr := strconv.Atoi(v)
-		if convErr != nil || ms < 0 {
-			fmt.Fprintf(stderr, "gsx: lsp: ignoring %s=%q: %v\n", lspDebounceEnv, v, err)
-			return
-		}
-		d = time.Duration(ms) * time.Millisecond
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "gsx lsp: unexpected argument %q\n", fs.Arg(0))
+		fs.Usage()
+		return 0, false
 	}
-	srv.SetDebounce(d)
+	return *debounce, true
 }
 
 // logLSPStats writes the final gsx/stats report to stderr at shutdown.

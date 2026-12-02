@@ -39,13 +39,16 @@ func (statsAnalyzer) Stats() map[string]int64 { return map[string]int64{"Project
 
 // TestStatsRequest pins gsx/stats: analyzer counters pass through, every
 // dispatched client message lands in its method's latency and queue-wait
-// histograms, and $/cancelRequest is counted.
+// histograms, methods the server does not implement share one bucket, and
+// $/cancelRequest is counted.
 func TestStatsRequest(t *testing.T) {
 	uri := "file:///tmp/statsmod/a.go"
 	in := framed(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
 	in += framed(t, map[string]any{"jsonrpc": "2.0", "method": "textDocument/didOpen",
 		"params": map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "go", "version": 1, "text": "package a\n"}}})
 	in += framed(t, map[string]any{"jsonrpc": "2.0", "method": "$/cancelRequest", "params": map[string]any{"id": 1}})
+	in += framed(t, map[string]any{"jsonrpc": "2.0", "method": "x/unknownNotification"})
+	in += framed(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "x/unknownRequest"})
 	in += framed(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "gsx/stats", "params": map[string]any{"gc": true}})
 	in += framed(t, map[string]any{"jsonrpc": "2.0", "method": "exit"})
 
@@ -73,9 +76,14 @@ func TestStatsRequest(t *testing.T) {
 	}
 	// The stats request reports before its own dispatch finishes, so it is
 	// not yet in its histogram.
-	for _, method := range []string{"initialize", "textDocument/didOpen", "$/cancelRequest"} {
-		if report.Latency[method].Count != 1 || report.QueueWait[method].Count != 1 {
-			t.Errorf("%s: latency %+v, queue wait %+v; want one sample each", method, report.Latency[method], report.QueueWait[method])
+	for method, want := range map[string]int64{"initialize": 1, "textDocument/didOpen": 1, unhandledMethod: 3} {
+		if report.Latency[method].Count != want || report.QueueWait[method].Count != want {
+			t.Errorf("%s: latency %+v, queue wait %+v; want %d samples each", method, report.Latency[method], report.QueueWait[method], want)
+		}
+	}
+	for _, method := range []string{"$/cancelRequest", "x/unknownNotification", "x/unknownRequest"} {
+		if _, ok := report.Latency[method]; ok {
+			t.Errorf("unhandled method %s has its own histogram; want it under %s", method, unhandledMethod)
 		}
 	}
 	if final := srv.Stats(false); final.Latency["gsx/stats"].Count != 1 || final.Latency["exit"].Count != 1 {

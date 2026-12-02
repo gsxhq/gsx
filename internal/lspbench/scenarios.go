@@ -26,7 +26,7 @@ type Scenario struct {
 	// Cold scenarios start a fresh server for every sample. Warm ones share
 	// one server: an untimed pre-warm, then Count timed samples.
 	Cold bool
-	// Debounce, when set, is passed as GSX_LSP_DEBOUNCE (diagnostics are
+	// Debounce, when set, is passed as gsx lsp's hidden -debounce flag (diagnostics are
 	// measured with debounce 0, as gopls' bench does).
 	Debounce string
 	// setup runs once per server before any sample (cold: before the one
@@ -340,11 +340,11 @@ func Run(opts Options) (map[string][]Sample, error) {
 }
 
 func (o Options) start(sc Scenario) (*run, error) {
-	var env []string
+	args := []string{"lsp"}
 	if sc.Debounce != "" {
-		env = append(env, "GSX_LSP_DEBOUNCE="+sc.Debounce)
+		args = append(args, "-debounce="+sc.Debounce)
 	}
-	c, err := startClient(o.GSXBin, o.Root, env, o.Stderr)
+	c, err := startClient(o.GSXBin, o.Root, args, o.Stderr)
 	if err != nil {
 		return nil, err
 	}

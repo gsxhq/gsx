@@ -96,17 +96,26 @@ type serverStats struct {
 	cancelRequests int64                 // $/cancelRequest notifications received; none are honored yet (C7)
 }
 
-// observeDispatch records one handled client message. It is deferred at the
-// top of handle with the dispatch start time. Replies to server-initiated
-// requests (no method) are not client work and are skipped.
+// unhandledMethod is the one histogram key every method the server does not
+// implement shares, so a client cannot grow the maps without bound.
+const unhandledMethod = "(unhandled)"
+
+// observeDispatch records one client message. It is deferred at the top of
+// handle with the dispatch start time; handled is false when handle fell
+// through to its default case. Replies to server-initiated requests (no
+// method) are not client work and are skipped.
 //
 // Queue wait is measured from when the reader goroutine decoded the frame.
 // The reader hands frames to Run over an unbuffered channel, so it reads at
 // most one frame ahead of dispatch; a backlog still sitting in the pipe is
 // invisible here, and the client-side harness measures it instead.
-func (s *Server) observeDispatch(f frame, start time.Time) {
+func (s *Server) observeDispatch(f frame, handled bool, start time.Time) {
 	if f.Method == "" {
 		return
+	}
+	method := f.Method
+	if !handled {
+		method = unhandledMethod
 	}
 	if s.stats.latency == nil {
 		s.stats.latency = map[string]*Histogram{}
@@ -116,10 +125,10 @@ func (s *Server) observeDispatch(f frame, start time.Time) {
 		s.stats.cancelRequests++
 	}
 	observe := func(m map[string]*Histogram, d time.Duration) {
-		h := m[f.Method]
+		h := m[method]
 		if h == nil {
 			h = &Histogram{}
-			m[f.Method] = h
+			m[method] = h
 		}
 		h.add(d)
 	}

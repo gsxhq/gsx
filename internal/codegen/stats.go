@@ -86,33 +86,89 @@ func (m *Module) Retained() RetainedCounts {
 	}
 }
 
-// retainedDirsLocked counts the distinct dirs holding any retained analysis
-// (shipping types, declaration-universe types, results, Go analyses), within
-// only when it is non-nil. Assumes m.mu.
-func (m *Module) retainedDirsLocked(only map[string]bool) int {
-	seen := map[string]bool{}
-	note := func(dir string) {
-		if only == nil || only[dir] {
-			seen[dir] = true
+// retainedLocked reports whether dir holds any retained analysis (shipping
+// types, declaration-universe types, results, Go analyses). Assumes m.mu.
+func (m *Module) retainedLocked(dir string) bool {
+	if m.retainedShippingLocked(dir) {
+		return true
+	}
+	if _, ok := m.targetDeclTypes[dir]; ok {
+		return true
+	}
+	if _, ok := m.targetDeclProvenance[dir]; ok {
+		return true
+	}
+	_, ok := m.configuredDeclTypes[dir]
+	return ok
+}
+
+// retainedInScopeLocked counts the dirs of scope that hold a retained
+// analysis. It reads only the scope and the caches, allocating nothing, so
+// counting stays off the invalidation hot path. Assumes m.mu.
+func (m *Module) retainedInScopeLocked(scope map[string]bool) int {
+	n := 0
+	for dir := range scope {
+		if m.retainedLocked(dir) {
+			n++
 		}
 	}
-	for dir := range m.pkgTypes {
-		note(dir)
-	}
+	return n
+}
+
+// retainedDirsLocked counts the distinct dirs holding any retained analysis
+// across the whole Module, without allocating: each cache counts the dirs no
+// earlier cache holds. Assumes m.mu.
+func (m *Module) retainedDirsLocked() int {
+	n := len(m.pkgTypes)
 	for dir := range m.pkgResults {
-		note(dir)
+		if _, ok := m.pkgTypes[dir]; !ok {
+			n++
+		}
 	}
 	for dir := range m.goPkgAnalyses {
-		note(dir)
+		if _, ok := m.pkgTypes[dir]; ok {
+			continue
+		}
+		if _, ok := m.pkgResults[dir]; !ok {
+			n++
+		}
 	}
 	for dir := range m.targetDeclTypes {
-		note(dir)
+		if !m.retainedShippingLocked(dir) {
+			n++
+		}
 	}
 	for dir := range m.targetDeclProvenance {
-		note(dir)
+		if _, ok := m.targetDeclTypes[dir]; ok {
+			continue
+		}
+		if !m.retainedShippingLocked(dir) {
+			n++
+		}
 	}
 	for dir := range m.configuredDeclTypes {
-		note(dir)
+		if _, ok := m.targetDeclTypes[dir]; ok {
+			continue
+		}
+		if _, ok := m.targetDeclProvenance[dir]; ok {
+			continue
+		}
+		if !m.retainedShippingLocked(dir) {
+			n++
+		}
 	}
-	return len(seen)
+	return n
+}
+
+// retainedShippingLocked reports whether dir is in the shipping caches
+// (types, results, Go analyses). Assumes m.mu.
+func (m *Module) retainedShippingLocked(dir string) bool {
+	if _, ok := m.pkgTypes[dir]; ok {
+		return true
+	}
+	if _, ok := m.pkgResults[dir]; ok {
+		return true
+	}
+	_, ok := m.goPkgAnalyses[dir]
+	return ok
 }

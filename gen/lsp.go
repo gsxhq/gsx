@@ -1177,10 +1177,17 @@ func resolveConfigBestEffort(dir string, optCfg config, warnw io.Writer) config 
 // runLSP runs the gsx language server over stdin/stdout (JSON-RPC), logging
 // operational failures to stderr. cfg carries the binary's compiled-in opts
 // (empty for the stock binary), layered OVER the project's gsx.toml (opts win) per Analyze.
-// It returns a process exit code.
-func runLSP(stdin io.Reader, stdout, stderr io.Writer, cfg config, _ []string) int {
+// args are the LSP spec's conventional server arguments plus the hidden
+// benchmark flag (parseLSPFlags). It returns a process exit code.
+func runLSP(stdin io.Reader, stdout, stderr io.Writer, cfg config, args []string) int {
+	debounce, ok := parseLSPFlags(args, stderr)
+	if !ok {
+		return 2
+	}
 	srv := lsp.NewServer(stdin, stdout, newLSPAnalyzer(cfg, stderr))
-	configureLSPServer(srv, stderr)
+	if debounce >= 0 {
+		srv.SetDebounce(debounce)
+	}
 	err := srv.Run()
 	logLSPStats(srv, stderr)
 	if err != nil {

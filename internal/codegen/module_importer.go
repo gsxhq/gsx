@@ -401,11 +401,11 @@ func (m *Module) invalidateLocked(dirs []string) []string {
 // Assumes m.mu.
 func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 	if scope.whole {
-		recordInvalidation(m.retainedDirsLocked(nil))
+		recordInvalidation(m.retainedDirsLocked())
 		m.invalidateConfiguredSourceStateLocked()
 		return scope.sorted()
 	}
-	recordInvalidation(m.retainedDirsLocked(scope.dirs))
+	recordInvalidation(m.retainedInScopeLocked(scope.dirs))
 	for d := range scope.dirs {
 		delete(m.pkgTypes, d)
 		delete(m.targetDeclTypes, d)
