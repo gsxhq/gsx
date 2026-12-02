@@ -35,9 +35,9 @@ func writeCrossPkgModule(t *testing.T) (string, string) {
 
 // TestCrossPkgReferencesRouted verified that cross-package reference entries are
 // populated when the declaring and referencing packages are both analyzed
-// together. This property is now exercised by TestAnalyzeModuleCrossPkg in
-// gen/references_crosspkg_test.go, which covers the same scenario via the LSP
-// AnalyzeModule path. The test is removed here to avoid redundancy.
+// together. This property is now exercised by TestReferencesNavigationMatrix in
+// gen/lsp_references_matrix_test.go, which covers the same scenario through
+// find-references. The test is removed here to avoid redundancy.
 
 // TestSingleDirReferencesNoRegression verifies that per-package analysis (via
 // Module.Package on the components dir alone) does NOT produce any cross-package

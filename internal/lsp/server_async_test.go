@@ -71,7 +71,7 @@ func (a *overrideLifetimeAnalyzer) AnalyzeEphemeralNonBlocking(string, string, [
 	return nil, true, errors.New("not implemented")
 }
 
-func (a *overrideLifetimeAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *overrideLifetimeAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *overrideLifetimeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -80,7 +80,7 @@ func (a *overrideLifetimeAnalyzer) PackageSymbolGraph(string) (*sourceintel.Symb
 func (a *overrideLifetimeAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *overrideLifetimeAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *overrideLifetimeAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 
@@ -117,7 +117,7 @@ func (a *blockingAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (
 	return nil, true, errors.New("not implemented")
 }
 
-func (a *blockingAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *blockingAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *blockingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -126,7 +126,7 @@ func (a *blockingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph,
 func (a *blockingAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *blockingAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *blockingAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 

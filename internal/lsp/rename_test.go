@@ -32,7 +32,7 @@ type renameAnalyzer struct {
 	calls int
 }
 
-func (a *renameAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *renameAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	a.calls++
 	return a.facts, a.err
 }

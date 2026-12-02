@@ -609,15 +609,14 @@ func (m *Module) refreshDiskSources(dirs ...string) (RefreshVerdict, error) {
 			m.mu.Unlock()
 			continue
 		}
-		if m.sourceInventoryFacts == nil {
-			m.sourceInventoryFacts = map[string]gsxSourceInventoryFact{}
-		}
 		for path := range m.sourceInventoryFacts {
 			if dirSet[filepath.Dir(path)] {
-				delete(m.sourceInventoryFacts, path)
+				m.deleteInventoryFactLocked(path)
 			}
 		}
-		maps.Copy(m.sourceInventoryFacts, newFacts)
+		for path, fact := range newFacts {
+			m.setInventoryFactLocked(path, fact)
+		}
 		oldHelperGoManifest := m.helperGoSourceManifest
 		m.savedSourceManifest = refreshed
 		// Helper-name collision analysis is build-oblivious: inactive files,

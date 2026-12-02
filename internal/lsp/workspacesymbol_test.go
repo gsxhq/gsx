@@ -41,7 +41,7 @@ func (a *wsSymAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*Pa
 }
 
 func (a *wsSymAnalyzer) Analyze(string, map[string][]byte) (*Package, error) { return &Package{}, nil }
-func (a *wsSymAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *wsSymAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *wsSymAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -50,7 +50,7 @@ func (a *wsSymAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, er
 func (a *wsSymAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *wsSymAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *wsSymAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 func (a *wsSymAnalyzer) ModuleSymbols(module string, overrides map[string][]byte) ([]Symbol, error) {

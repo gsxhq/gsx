@@ -711,3 +711,26 @@ func TestBuildWithOverridesIsNotWitnessable(t *testing.T) {
 		t.Fatal("Build with overrides is witnessable")
 	}
 }
+
+// TestInspectImportsComplete pins when a fact's import list can be trusted as
+// the file's whole import set: reference scoping treats an incomplete one as
+// "may import anything", so a parse error must never read as "imports nothing".
+func TestInspectImportsComplete(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		source  string
+		present bool
+		want    bool
+	}{
+		{"no imports", "package p\n\ncomponent A() {\n\t<i>a</i>\n}\n", true, true},
+		{"imports", "package p\n\nimport \"strings\"\n\ncomponent A() {\n\t<i>{ strings.ToUpper(\"a\") }</i>\n}\n", true, true},
+		{"absent", "", false, true},
+		{"parse error", "package p\n\nimport \"strings\"\n\ncomponent A( {\n", true, false},
+		{"no package clause", "component A() {}\n", true, false},
+	} {
+		fact := Inspect("/m/p/a.gsx", []byte(tc.source), tc.present)
+		if fact.ImportsComplete() != tc.want {
+			t.Errorf("%s: ImportsComplete = %v, want %v (imports %v)", tc.name, fact.ImportsComplete(), tc.want, fact.Imports())
+		}
+	}
+}

@@ -155,15 +155,16 @@ func (a *watchedFilesAnalyzer) Analyze(dir string, _ map[string][]byte) (*Packag
 	return &Package{}, nil
 }
 
-func (a *watchedFilesAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *watchedFilesAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return append([]ComponentParamRenameFact(nil), a.renameFacts...), nil
 }
 
-func (a *watchedFilesAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
+func (a *watchedFilesAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	a.moduleCalls++
 	return nil, nil
 }
 func (a *watchedFilesAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	a.moduleCalls++
 	return nil, nil
 }
 func (a *watchedFilesAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {

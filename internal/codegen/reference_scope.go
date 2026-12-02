@@ -1,0 +1,337 @@
+package codegen
+
+import (
+	"go/types"
+	"path/filepath"
+	"slices"
+	"sort"
+
+	gsxast "github.com/gsxhq/gsx/ast"
+
+	"github.com/gsxhq/gsx/internal/sourceintel"
+)
+
+// IndexCounters are the Module's cumulative index-work counters: what the
+// language server's performance gates (docs/superpowers/specs/
+// 2026-12-02-lsp-performance-criteria.md, section 3) assert on instead of wall
+// time. Every field is monotonic; a cache hit counts nothing.
+type IndexCounters struct {
+	// PackageAnalyses counts retained gsx package analyses (a Package miss).
+	PackageAnalyses int
+	// GoPackageAnalyses counts Go-only package type-checks.
+	GoPackageAnalyses int
+	// ShardBuilds counts package symbol-graph shards keyed (PackageShard misses).
+	ShardBuilds int
+	// ImportGraphBuilds counts reverse import graph builds (ReferenceScope after
+	// an invalidation dropped the graph).
+	ImportGraphBuilds int
+	// GSXParses counts .gsx files parsed (parse-cache misses): a scope walk
+	// that parsed packages outside the scope would show here.
+	GSXParses int
+}
+
+// IndexCounters returns the Module's index-work counters.
+func (m *Module) IndexCounters() IndexCounters {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return IndexCounters{
+		PackageAnalyses:   m.sourceIndexBuildCount,
+		GoPackageAnalyses: m.goPackageAnalyses,
+		ShardBuilds:       m.shardBuilds,
+		ImportGraphBuilds: m.refGraphBuilds,
+		GSXParses:         m.gsxParses,
+	}
+}
+
+// PackageShard returns the symbol graph of the one package in dir — a gsx
+// package's retained analysis, or a Go-only package's index — keyed by that
+// package's own Keyer. The shard is cached on the analysis it is built from,
+// so it is evicted exactly when that analysis is (an edit's affected set, a
+// world reload), and an unaffected package's shard survives every edit.
+//
+// A nil shard with a nil error means dir holds nothing keyable: a gsx package
+// whose analysis has only diagnostics.
+//
+// Package-local keys ("#n") are numbered per Keyer, and the Keyer is fixed per
+// shard, so a key resolved in one shard instance must be looked up in that same
+// instance; foreign keys are Keyer-independent and may be looked up anywhere.
+func (m *Module) PackageShard(dir string) (*sourceintel.SymbolGraph, error) {
+	dir = filepath.Clean(dir)
+	if m.isGsxPackage(dir) {
+		result, err := m.Package(dir)
+		if err != nil || result == nil || result.SourceIndex == nil || result.Types == nil {
+			return nil, err
+		}
+		return m.cachedShard(&result.shard, result.SourceIndex, result.Types)
+	}
+	analysis, err := m.goPackageIndexAnalysis(dir)
+	if err != nil {
+		return nil, err
+	}
+	return m.cachedShard(&analysis.shard, analysis.index, analysis.pkg)
+}
+
+// cachedShard returns *slot, keying index into it on first use. slot is a
+// field of the analysis index and pkg come from, which is what ties the
+// shard's lifetime to that analysis.
+func (m *Module) cachedShard(slot **sourceintel.SymbolGraph, index *sourceintel.Index, pkg *types.Package) (*sourceintel.SymbolGraph, error) {
+	m.shardMu.Lock()
+	defer m.shardMu.Unlock()
+	if *slot != nil {
+		return *slot, nil
+	}
+	*slot = sourceintel.NewPackageShard(index, sourceintel.NewKeyer(pkg))
+	m.mu.Lock()
+	m.shardBuilds++
+	m.mu.Unlock()
+	return *slot, nil
+}
+
+// ReferenceScope returns the sorted dirs whose shards can hold an occurrence of
+// an object declared in importPath: importPath's own main-module package and
+// every main-module package that transitively imports it. An object can only
+// be named by a package whose type-check reached its declaring package, and
+// module-local packages are reachable only through module-local import edges
+// (external back-edges are rejected), so nothing outside this closure can
+// reference it. The edges are the ones analysis itself follows: authored
+// import specs plus, for a GSX consumer, the packages its configuration
+// implies (filters, aliases, renderers, class merger — configuredImportPaths).
+//
+// When importPath is not a main-module package (the standard library, a
+// dependency), every gsx package and every package that transitively imports
+// one is returned instead: an object of another module can be named from
+// anywhere, and only those packages are indexed.
+//
+// A package whose imports cannot be read completely (a .gsx that does not
+// parse) might import anything, so it is in every scope, and so are its
+// importers: a caller that must be complete — rename — then sees it, and its
+// errors, rather than skipping a package that may name the object.
+//
+// gsxOnly keeps only packages that author .gsx: the caller answering a .go
+// cursor wants .gsx locations alone, and only gsx packages index .gsx files.
+func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, error) {
+	m.analysisMu.Lock()
+	defer m.analysisMu.Unlock()
+	return m.referenceScopeLocked(importPath, gsxOnly)
+}
+
+// referenceScopeLocked is ReferenceScope. Assumes analysisMu.
+func (m *Module) referenceScopeLocked(importPath string, gsxOnly bool) ([]string, error) {
+	m.maybeRebuildFset()
+	m.applyDirty()
+	if _, err := m.externalImporter(); err != nil {
+		return nil, err
+	}
+	graph := m.cachedReferenceGraph()
+	seeds := graph.gsxDirs
+	if declDir, local := m.sourcePackageDir(importPath); local {
+		seeds = []string{declDir}
+	}
+	scope := graph.closure(seeds)
+	if gsxOnly {
+		kept := scope[:0]
+		for _, dir := range scope {
+			if graph.gsx[dir] {
+				kept = append(kept, dir)
+			}
+		}
+		scope = kept
+	}
+	return scope, nil
+}
+
+// ReferenceShards returns the shards of every ReferenceScope dir except
+// exclude (the caller's cursor package, whose shard it already holds). The
+// scope is analyzed dependencies-first (DependencyOrder) so each package is
+// type-checked once. A dir that cannot be analyzed contributes nothing:
+// references tolerate a partial answer.
+func (m *Module) ReferenceShards(exclude, importPath string, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+	dirs, err := m.ReferenceScope(importPath, gsxOnly)
+	if err != nil {
+		return nil, err
+	}
+	exclude = filepath.Clean(exclude)
+	shards := make([]*sourceintel.SymbolGraph, 0, len(dirs))
+	for _, dir := range m.DependencyOrder(dirs) {
+		if dir == exclude {
+			continue
+		}
+		if shard, err := m.PackageShard(dir); err == nil && shard != nil {
+			shards = append(shards, shard)
+		}
+	}
+	return shards, nil
+}
+
+// referenceGraph is the module's reverse import graph, built once from facts
+// the Module already retains — each .gsx file's inventory imports, each Go
+// file's retained syntax, and the configuration — without parsing or reading
+// anything. It is dropped whenever a package's edges may have changed (see
+// cachedImportDirs) and rebuilt on the next scope request.
+type referenceGraph struct {
+	importers map[string][]string // dir → the dirs that import it directly
+	unknown   []string            // dirs whose imports could not be read completely
+	gsx       map[string]bool     // dirs that author .gsx
+	gsxDirs   []string            // sorted keys of gsx
+}
+
+// closure returns the sorted reverse-reflexive-transitive closure of seeds,
+// plus every unknown dir and its importers.
+func (g *referenceGraph) closure(seeds []string) []string {
+	seen := map[string]bool{}
+	var queue []string
+	for _, dir := range append(append([]string(nil), seeds...), g.unknown...) {
+		if !seen[dir] {
+			seen[dir] = true
+			queue = append(queue, dir)
+		}
+	}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		for _, importer := range g.importers[dir] {
+			if !seen[importer] {
+				seen[importer] = true
+				queue = append(queue, importer)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for dir := range seen {
+		out = append(out, dir)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// cachedReferenceGraph returns the reverse import graph, building it when an
+// invalidation dropped it. Assumes analysisMu and a ready inventory.
+func (m *Module) cachedReferenceGraph() *referenceGraph {
+	m.mu.Lock()
+	if graph := m.refGraph; graph != nil {
+		m.mu.Unlock()
+		return graph
+	}
+	gsxPaths := map[string][]string{}
+	incomplete := map[string]bool{}
+	// A dir is a gsx package exactly when isGsxPackage says so: it holds any
+	// inventory fact (an absent file's fact has no imports and is complete).
+	for path, fact := range m.sourceInventoryFacts {
+		dir := filepath.Dir(path)
+		gsxPaths[dir] = append(gsxPaths[dir], path)
+		if !fact.ImportsComplete() {
+			incomplete[dir] = true
+		}
+	}
+	candidates := make([]string, 0, len(m.sourcePackages)+len(gsxPaths))
+	for dir := range m.sourcePackages {
+		candidates = append(candidates, dir)
+	}
+	m.mu.Unlock()
+	for dir := range gsxPaths {
+		candidates = append(candidates, dir)
+	}
+	sort.Strings(candidates)
+	candidates = slices.Compact(candidates)
+
+	graph := &referenceGraph{importers: map[string][]string{}, gsx: map[string]bool{}}
+	for _, dir := range candidates {
+		if len(gsxPaths[dir]) != 0 {
+			graph.gsx[dir] = true
+			graph.gsxDirs = append(graph.gsxDirs, dir)
+		}
+		deps, known := m.cachedImportDirs(dir, gsxPaths[dir], incomplete[dir])
+		for _, dep := range deps {
+			graph.importers[dep] = append(graph.importers[dep], dir)
+		}
+		if !known {
+			graph.unknown = append(graph.unknown, dir)
+		}
+	}
+	m.mu.Lock()
+	m.refGraph = graph
+	m.refGraphBuilds++
+	m.mu.Unlock()
+	return graph
+}
+
+// cachedImportDirs memoizes referenceImportDirs per dir. An entry is evicted
+// with the dir's analysis (invalidateScopeLocked), which also drops the
+// reverse graph: only an edit to dir's own sources changes its import specs,
+// and an edit's affected set always contains the edited dir. A world reload
+// (rebuildFset) or a whole-scope invalidation drops every entry. Assumes
+// analysisMu.
+func (m *Module) cachedImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
+	m.mu.Lock()
+	entry, ok := m.importDirs[dir]
+	m.mu.Unlock()
+	if ok {
+		return entry.deps, entry.known
+	}
+	deps, known := m.referenceImportDirs(dir, gsxPaths, factsIncomplete)
+	m.mu.Lock()
+	if m.importDirs == nil {
+		m.importDirs = map[string]importDirsEntry{}
+	}
+	m.importDirs[dir] = importDirsEntry{deps, known}
+	m.mu.Unlock()
+	return deps, known
+}
+
+// importDirsEntry is one memoized referenceImportDirs answer.
+type importDirsEntry struct {
+	deps  []string
+	known bool
+}
+
+// referenceImportDirs returns the sorted module-local dirs dir's analysis
+// depends on, and whether that set is complete. For a gsx package (gsxPaths
+// non-empty) the edges are its .gsx files' inventory imports, its companion Go
+// files' imports and its configured imports — what recordImports records once
+// the package is analyzed. For a Go-only package they are its retained syntax
+// imports. Nothing is parsed. Assumes analysisMu.
+func (m *Module) referenceImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
+	known := !factsIncomplete
+	var paths []string
+	if len(gsxPaths) != 0 {
+		files := make(map[string]*gsxast.File, len(gsxPaths))
+		m.mu.Lock()
+		for _, path := range gsxPaths {
+			files[path] = nil // companionGoSources pairs outputs by path alone
+			paths = append(paths, m.sourceInventoryFacts[path].Imports()...)
+		}
+		m.mu.Unlock()
+		_, goPaths, err := m.companionGoSources(dir, files)
+		if err != nil {
+			known = false
+		}
+		paths = append(paths, goPaths...)
+		paths = append(paths, m.configuredImportPaths(dir)...)
+	} else {
+		m.mu.Lock()
+		source, found := m.sourcePackages[dir]
+		m.mu.Unlock()
+		if found {
+			for _, retained := range source.syntaxByFile {
+				filePaths, ok := parsedImportPaths(retained.file)
+				if !ok {
+					known = false
+					continue
+				}
+				paths = append(paths, filePaths...)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	var deps []string
+	for _, path := range paths {
+		dep, ok := m.sourcePackageDir(path)
+		if !ok || dep == dir || seen[dep] {
+			continue
+		}
+		seen[dep] = true
+		deps = append(deps, dep)
+	}
+	sort.Strings(deps)
+	return deps, known
+}

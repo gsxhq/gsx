@@ -31,6 +31,24 @@ func NewSymbolGraph() *SymbolGraph {
 	}
 }
 
+// NewPackageShard returns the finalized graph of one package's index keyed by
+// that package's own Keyer: the unit the language server caches per package
+// and unions per query. It is finalized here, so concurrent readers of a cached
+// shard never race on the lazy sort.
+func NewPackageShard(index *Index, keyer *Keyer) *SymbolGraph {
+	g := NewSymbolGraph()
+	g.AddIndex(index, keyer)
+	g.finalize()
+	return g
+}
+
+// SortSpans sorts spans by path, then start, then end, and drops duplicates —
+// the order Definitions and References return — so a union of several shards'
+// answers reads like one graph's.
+func SortSpans(spans []Span) []Span {
+	return sortDedupSpans(spans)
+}
+
 // AddIndex merges one package's index. Occurrences without a keyable object
 // (expressions, universe objects, foreign locals) are skipped. Call once per
 // package — a repeated add double-counts occurrences.

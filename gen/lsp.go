@@ -706,49 +706,32 @@ func (a lspAnalyzer) AnalyzeEphemeralNonBlocking(dir, path string, content []byt
 	return adaptPackageResult(pr), true, nil
 }
 
-// AnalyzeModule analyzes every gsx package in the module containing dir and
-// returns the merged module-wide *sourceintel.SymbolGraph. It reuses the warm
-// per-root Module (same instance Analyze uses), so the warm type-cache is
-// shared across per-dir Package calls. (*codegen.Module).SymbolGraph performs
-// the merge — every listed gsx dir's PackageResult plus reverse-dependency
-// Go-only packages — tolerating per-dir errors (partial results). Serialized
-// SetOverride/ClearOverride transitions update the warm Module before this
-// read-only analysis begins.
-func (a lspAnalyzer) AnalyzeModule(dir string, _ map[string][]byte) (*sourceintel.SymbolGraph, error) {
-	root, modPath, err := moduleRoot(dir)
+// ReferenceShards returns the shards of key's reference scope other than dir's
+// own package (see codegen.Module.ReferenceShards). The Module is resolved once
+// for the whole scope: every scope dir belongs to dir's module, and resolving
+// it per dir would re-read go.mod and gsx.toml each time — and a nested
+// gsx.toml would name a different config identity and reopen the Module.
+func (a lspAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	dirs, err := discoverDirs([]string{root})
-	if err != nil {
-		return nil, err
-	}
-	merged := resolveConfigBestEffort(dir, a.optCfg, a.warnw)
-	m, _, err := a.module(root, modPath, merged)
-	if err != nil {
-		return nil, err
-	}
-	return m.SymbolGraph(dirs)
+	return m.ReferenceShards(abs, key.PackagePath(), gsxOnly)
 }
 
-// PackageSymbolGraph returns the symbol graph of the one package in dir (see
-// codegen.Module.PackageIndex) from the warm Module for dir's module.
+// PackageSymbolGraph returns the cached symbol-graph shard of the one package
+// in dir (see codegen.Module.PackageShard) from the warm Module for dir's
+// module.
 func (a lspAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
 	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	index, pkg, err := m.PackageIndex(abs)
-	if err != nil || index == nil {
-		return nil, err
-	}
-	graph := sourceintel.NewSymbolGraph()
-	graph.AddIndex(index, sourceintel.NewKeyer(pkg))
-	return graph, nil
+	return m.PackageShard(abs)
 }
 
-// DeclarationSymbolGraph returns the symbol graph of the gsx package declaring
-// key, or (nil, nil) when key's package authors no .gsx in dir's module.
+// DeclarationSymbolGraph returns the shard of the gsx package declaring key, or
+// (nil, nil) when key's package authors no .gsx in dir's module.
 func (a lspAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	m, _, err := a.moduleForDir(dir)
 	if err != nil {
@@ -758,13 +741,7 @@ func (a lspAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKe
 	if !ok {
 		return nil, nil
 	}
-	result, err := m.Package(declDir)
-	if err != nil || result == nil || result.SourceIndex == nil {
-		return nil, err
-	}
-	graph := sourceintel.NewSymbolGraph()
-	graph.AddIndex(result.SourceIndex, sourceintel.NewKeyer(result.Types))
-	return graph, nil
+	return m.PackageShard(declDir)
 }
 
 // moduleForDir resolves dir's warm Module and dir's absolute path, the shared
@@ -786,18 +763,6 @@ func (a lspAnalyzer) moduleForDir(dir string) (*codegen.Module, string, error) {
 	return m, abs, nil
 }
 
-// AnalyzeModuleParams returns complete GSX-authored parameter families for
-// semantic rename. Unlike references and workspace symbols, rename cannot use
-// partial module results: an un-analyzable GSX package could contain an omitted
-// invocation, which would make the resulting WorkspaceEdit silently partial.
-//
-// Codegen publishes declarations, semantic body uses, and exact planner-bound
-// invocation attrs independently per package. This method performs the sole
-// module-wide join by the stable semantic key (target package path, component
-// key, ordinal). A ref
-// without a GSX declaration family is intentionally ignored: it belongs to a
-// plain-Go callable or an invalid/non-equivalent GSX family and is not a safe
-// rename target.
 // packageOutcome is one dir's Package result.
 type packageOutcome struct {
 	result *codegen.PackageResult
@@ -816,20 +781,105 @@ func packagesInDependencyOrder(m *codegen.Module, dirs []string) map[string]pack
 	return byDir
 }
 
+// AnalyzeModuleParams returns the complete GSX-authored parameter families dir's
+// package declares or references (see joinComponentParamFamilies). The language
+// server asks for one family's component instead (ComponentParamFamilies).
 func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp.ComponentParamRenameFact, error) {
-	root, modPath, err := moduleRoot(dir)
+	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	dirs, err := discoverDirs([]string{root})
+	cursor, err := m.Package(abs)
+	if err != nil {
+		return nil, fmt.Errorf("analyze component parameter package %s: %w", abs, err)
+	}
+	if cursor == nil {
+		return nil, nil // a Go-only package holds no .gsx parameter site
+	}
+	declaring := map[string]bool{}
+	for _, declaration := range cursor.ComponentParamDecls {
+		declaring[declaration.PackagePath] = true
+	}
+	for _, reference := range cursor.ComponentParamRefs {
+		declaring[reference.PackagePath] = true
+	}
+	return joinComponentParamFamilies(m, abs, slices.Sorted(maps.Keys(declaring)), func(key lsp.ComponentParamKey) bool {
+		return declaring[key.PackagePath]
+	})
+}
+
+// ComponentParamFamilies returns the complete parameter families of the one
+// component whose parameter the cursor at (path, offset) names — at a
+// declaration, an invocation attribute or a body use — or nil when the cursor
+// names none. The join covers only that component's declaring package and the
+// packages that transitively import it.
+func (a lspAnalyzer) ComponentParamFamilies(path string, offset int) ([]lsp.ComponentParamRenameFact, error) {
+	m, abs, err := a.moduleForDir(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	merged := resolveConfigBestEffort(dir, a.optCfg, a.warnw)
-	m, _, err := a.module(root, modPath, merged)
+	cursor, err := m.Package(abs)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("analyze component parameter package %s: %w", abs, err)
 	}
+	if cursor == nil {
+		return nil, nil
+	}
+	target, ok := componentParamKeyAt(cursor, path, offset)
+	if !ok {
+		return nil, nil
+	}
+	return joinComponentParamFamilies(m, abs, []string{target.PackagePath}, func(key lsp.ComponentParamKey) bool {
+		return key.PackagePath == target.PackagePath && key.ComponentKey == target.ComponentKey
+	})
+}
+
+// componentParamKeyAt finds the parameter family whose name the cursor at
+// (path, offset) sits on in one analyzed package's published facts.
+func componentParamKeyAt(result *codegen.PackageResult, path string, offset int) (lsp.ComponentParamKey, bool) {
+	path = filepath.Clean(path)
+	covers := func(position token.Position, name string) bool {
+		return filepath.Clean(position.Filename) == path && offset >= position.Offset && offset < position.Offset+len(name)
+	}
+	for _, declaration := range result.ComponentParamDecls {
+		for _, position := range declaration.Decls {
+			if covers(position, declaration.Name) {
+				return lsp.ComponentParamKey{PackagePath: declaration.PackagePath, ComponentKey: declaration.ComponentKey, Ordinal: declaration.Ordinal}, true
+			}
+		}
+	}
+	for _, reference := range result.ComponentParamRefs {
+		if covers(reference.Ref, reference.Name) {
+			return lsp.ComponentParamKey{PackagePath: reference.PackagePath, ComponentKey: reference.ComponentKey, Ordinal: reference.Ordinal}, true
+		}
+	}
+	return lsp.ComponentParamKey{}, false
+}
+
+// joinComponentParamFamilies returns the families keep selects, each complete.
+// Rename cannot use partial results: an un-analyzable GSX package in a family's
+// scope could contain an omitted invocation, which would make the resulting
+// WorkspaceEdit silently partial, so any analysis error there fails.
+//
+// Codegen publishes declarations, semantic body uses, and exact planner-bound
+// invocation attrs independently per package. This joins them by the stable
+// semantic key (target package path, component key, ordinal) over cursorDir
+// and each declaring package's reverse closure (Module.ReferenceScope): an
+// invocation must reach the component's package, through an authored import
+// or a configured one, so no other package can hold one. keep must select only
+// families declared in declaringPaths. A ref without a GSX declaration family
+// is intentionally ignored: it belongs to a plain-Go callable or an
+// invalid/non-equivalent GSX family and is not a safe rename target.
+func joinComponentParamFamilies(m *codegen.Module, cursorDir string, declaringPaths []string, keep func(lsp.ComponentParamKey) bool) ([]lsp.ComponentParamRenameFact, error) {
+	scope := []string{cursorDir}
+	for _, packagePath := range declaringPaths {
+		dirs, err := m.ReferenceScope(packagePath, true)
+		if err != nil {
+			return nil, err
+		}
+		scope = append(scope, dirs...)
+	}
+	dirs := sortedUniqueDirs(scope)
 
 	byDir := packagesInDependencyOrder(m, dirs)
 	results := make([]*codegen.PackageResult, 0, len(dirs))
@@ -860,6 +910,9 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 			if key.PackagePath == "" || key.ComponentKey == "" || key.Ordinal < 0 ||
 				declaration.Name == "" || declaration.Origin == nil || len(declaration.Decls) == 0 {
 				return nil, errors.New("codegen published an incomplete component parameter family")
+			}
+			if !keep(key) {
+				continue // complete only over its own declaring package's closure
 			}
 			if _, exists := byKey[key]; exists {
 				return nil, fmt.Errorf("codegen published duplicate component parameter family %+v", key)
@@ -925,7 +978,7 @@ func sortTokenPositions(positions []token.Position) {
 
 // ModuleSymbols returns every symbol declared in every .gsx package in the
 // module containing dir, for workspace/symbol. It reuses the warm per-root
-// Module (same instance Analyze/AnalyzeModule use) and calls lsp.FileSymbols on
+// Module (the same instance every other method uses) and calls lsp.FileSymbols on
 // each package's parsed files. Un-analyzable dirs are skipped (partial results
 // tolerated). Serialized buffer transitions already updated the warm Module.
 func (a lspAnalyzer) ModuleSymbols(dir string, override map[string][]byte) ([]lsp.Symbol, error) {

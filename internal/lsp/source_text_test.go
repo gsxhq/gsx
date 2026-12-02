@@ -431,8 +431,8 @@ func (a *authoritativeLocationAnalyzer) Analyze(string, map[string][]byte) (*Pac
 	}
 	return &Package{}, nil
 }
-func (a *authoritativeLocationAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
-	return a.graph, nil
+func (a *authoritativeLocationAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+	return nil, nil
 }
 func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
 	return a.graph, nil
@@ -440,7 +440,7 @@ func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel
 func (a *authoritativeLocationAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return a.graph, nil
 }
-func (a *authoritativeLocationAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
+func (a *authoritativeLocationAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 func (a *authoritativeLocationAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {

@@ -62,14 +62,19 @@ type Analyzer interface {
 	// omitting a path from a later Analyze override map is not that transition,
 	// because analyzers may retain warm per-module state between calls.
 	ClearOverride(path string) (affected []string, err error)
-	// AnalyzeModule analyzes every gsx package in the module containing dir and
-	// returns the merged module-wide symbol graph. Used by find-references;
-	// failure is non-fatal (the server falls back to per-package facts).
-	AnalyzeModule(dir string, override map[string][]byte) (*sourceintel.SymbolGraph, error)
+	// ReferenceShards returns the package shards (see PackageSymbolGraph), in
+	// dir's module, that can hold an occurrence of key — the declaring package
+	// and its reverse dependencies — except dir's own package, whose shard the
+	// caller already holds. gsxOnly keeps only packages that author .gsx. Used
+	// by find-references; failure is non-fatal (the server answers from the
+	// cursor's package alone).
+	ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error)
 	// PackageSymbolGraph returns the symbol graph of the one package in dir — a
 	// gsx package's retained analysis or a Go-only package's index — without
-	// analyzing the rest of the module. Used by go-to-definition from a .go
-	// cursor.
+	// analyzing the rest of the module. The graph is a per-package shard: it is
+	// cached until an edit's affected set or a world reload evicts the analysis
+	// it was built from, and it is the same instance on every call until then.
+	// Used by go-to-definition and find-references.
 	PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error)
 	// DeclarationSymbolGraph returns the symbol graph of the gsx package that
 	// declares key, in the module containing dir. It returns (nil, nil) when
@@ -77,10 +82,13 @@ type Analyzer interface {
 	// Only a key defined outside dir's package is looked up here; such a key is
 	// independent of the Keyer that minted it.
 	DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error)
-	// AnalyzeModuleParams returns complete, exact GSX parameter declarations,
-	// semantic body uses, and invocation facts for rename. It must not return
-	// partial families.
-	AnalyzeModuleParams(dir string, override map[string][]byte) ([]ComponentParamRenameFact, error)
+	// ComponentParamFamilies returns complete, exact GSX parameter
+	// declarations, semantic body uses, and invocation facts for rename: every
+	// parameter family of the component whose parameter the cursor at (path,
+	// offset) names, joined over that component's declaring package and its
+	// reverse dependencies (no other package can invoke it). It returns nil
+	// when the cursor names no parameter, and never partial families.
+	ComponentParamFamilies(path string, offset int) ([]ComponentParamRenameFact, error)
 	// ModuleSymbols returns every symbol (component + top-level Go decl) declared
 	// in every .gsx package in the module containing dir. Used by workspace/symbol.
 	ModuleSymbols(dir string, override map[string][]byte) ([]Symbol, error)
@@ -164,12 +172,9 @@ type Server struct {
 	workspaceViewValid    bool
 	pendingClientRequests map[string]func(frame) error
 
-	moduleGraph       *sourceintel.SymbolGraph   // whole-module symbol graph (lazy; find-references)
-	moduleGraphValid  bool                       // false ⇒ rebuild on next references request
-	moduleGraphRoot   string                     // module root (moduleGraphRootFor) the cached graph covers
-	moduleParams      []ComponentParamRenameFact // complete GSX parameter families (lazy; rename)
-	moduleParamsValid bool                       // false ⇒ rebuild on next rename request
-	moduleParamsDir   string                     // request directory that owns the cached module view
+	moduleParams       []ComponentParamRenameFact // complete GSX parameter families (lazy; rename)
+	moduleParamsValid  bool                       // false ⇒ rebuild on next rename request
+	moduleParamsCursor string                     // "path#offset" of the rename cursor the cached families answer
 
 	moduleSyms map[string]moduleSymbolCache // normalized module root → lazy workspace-symbol index
 
@@ -755,17 +760,16 @@ func (s *Server) invalidateModuleIndexes() {
 }
 
 func (s *Server) invalidateNonSymbolModuleIndexes() {
-	s.moduleGraph = nil
-	s.moduleGraphValid = false
-	s.moduleGraphRoot = ""
 	s.moduleParams = nil
 	s.moduleParamsValid = false
-	s.moduleParamsDir = ""
+	s.moduleParamsCursor = ""
 }
 
 // invalidateModuleIndexesForPath keeps unrelated initialized modules warm.
-// References and rename still use a single request-owned module index, so only
-// workspace symbols can currently be invalidated at finer granularity.
+// References keep no server-side index: their per-package shards live with the
+// analyzer's analyses and are evicted by the transition's affected set. Rename's
+// joined parameter families are dropped on any mutation; rebuilding them reads
+// only the declaring packages' closure from cached analyses.
 func (s *Server) invalidateModuleIndexesForPath(path string) {
 	s.invalidateNonSymbolModuleIndexes()
 	if module := workspaceModuleForPath(s.workspaceModules, path); module != "" {

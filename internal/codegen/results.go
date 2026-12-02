@@ -126,6 +126,10 @@ type PackageResult struct {
 	// SourceIndex is the immutable authored-source semantic index harvested from
 	// Info. It shares PackageResult's snapshot lifetime and invalidation.
 	SourceIndex *sourceintel.Index
+	// shard is SourceIndex keyed into a symbol graph (PackageShard), built on
+	// first use. It lives on the result so it is evicted exactly when the result
+	// is; guarded by Module.shardMu.
+	shard *sourceintel.SymbolGraph
 
 	ExprMap  map[gsxast.Node]goast.Expr
 	GSXFiles map[string]*gsxast.File

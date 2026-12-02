@@ -2,7 +2,6 @@ package lsp
 
 import (
 	"path/filepath"
-	"strings"
 	"sync"
 )
 
@@ -106,21 +105,6 @@ func (s *docStore) snapshotDir(dir string) map[string]docSnap {
 		p := uriToPath(uri)
 		if filepath.Dir(p) == dir {
 			out[p] = docSnap{text: d.text, version: d.version}
-		}
-	}
-	return out
-}
-
-// allOpenGSX returns abs-file-path -> bytes for every open .gsx document, for
-// whole-module analysis overrides (unsaved buffers across the module).
-func (s *docStore) allOpenGSX() map[string][]byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string][]byte{}
-	for uri, d := range s.docs {
-		p := uriToPath(uri)
-		if strings.HasSuffix(p, ".gsx") {
-			out[p] = []byte(d.text)
 		}
 	}
 	return out
