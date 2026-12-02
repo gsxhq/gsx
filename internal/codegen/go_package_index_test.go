@@ -120,6 +120,24 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 			}
 		}
 
+		// A package whose .gsx does not parse has unknown imports: it joins
+		// every closure (with its importers) rather than silently dropping out.
+		pagePath := filepath.Join(root, "app", "page.gsx")
+		m.SetOverride(pagePath, []byte("package app\n\nimport \"example.com/rd/components\"\n\ncomponent Page( {\n"))
+		dirs, err := m.ReferenceScope("example.com/rd/util", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(base(dirs), " "); got != "app cmd util" {
+			t.Errorf("ReferenceScope(util) with app unparseable = %q, want %q", got, "app cmd util")
+		}
+		if _, err := m.ClearOverride(pagePath); err != nil {
+			t.Fatal(err)
+		}
+		if dirs, _ := m.ReferenceScope("example.com/rd/util", false); strings.Join(base(dirs), " ") != "cmd util" {
+			t.Errorf("ReferenceScope(util) after repair = %v, want cmd util", base(dirs))
+		}
+
 		// The union of the scope's shards is the reference set.
 		inputGSX := filepath.Join(root, "components", "input.gsx")
 		components, err := m.PackageShard(filepath.Join(root, "components"))
@@ -130,7 +148,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if !ok || string(key) != "example.com/rd/components Input" {
 			t.Fatalf("Input key = %q %v", key, ok)
 		}
-		dirs, err := m.ReferenceScope(key.PackagePath(), false)
+		dirs, err = m.ReferenceScope(key.PackagePath(), false)
 		if err != nil {
 			t.Fatal(err)
 		}

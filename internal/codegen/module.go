@@ -254,18 +254,18 @@ type Module struct {
 	// module at the pre-shared-world cost of one load per cycle. See
 	// loadExternalGraph.
 	sharedWorldUnservable bool
-	fsetBaseline          int                 // m.fset.Base() captured after the last packages.Load (growth measured since here)
-	fsetRebuildBytes      int                 // rebuild fset when fset.Base()-fsetBaseline exceeds this; 0 disables
-	rebuildCount          int                 // count of fset rebuilds performed (observability; exposed via rebuilds())
-	sourceIndexBuildCount int                 // count of retained semantic index builds (observability; test hook)
-	goPackageAnalyses     int                 // count of Go-only package analyses actually performed (observability; test hook)
-	shardBuilds           int                 // count of package symbol-graph shards built (observability; IndexCounters)
-	importDirs            map[string][]string // dir -> its module-local import dirs (shippingImportDirs), evicted with the dir's analysis; guarded by mu
-	shardMu               sync.Mutex          // serializes PackageShard's lazy build so a shard is built once per analysis
-	companionIndexSkips   int                 // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
-	gcImporter            types.Importer      // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
-	mu                    sync.Mutex          // guards overrides, ext, both type caches/results/facts, both import graphs, dirty, and gcImporter publication
-	analysisMu            sync.Mutex          // serializes Package/Generate/typesPackage (see concurrency contract)
+	fsetBaseline          int                        // m.fset.Base() captured after the last packages.Load (growth measured since here)
+	fsetRebuildBytes      int                        // rebuild fset when fset.Base()-fsetBaseline exceeds this; 0 disables
+	rebuildCount          int                        // count of fset rebuilds performed (observability; exposed via rebuilds())
+	sourceIndexBuildCount int                        // count of retained semantic index builds (observability; test hook)
+	goPackageAnalyses     int                        // count of Go-only package analyses actually performed (observability; test hook)
+	shardBuilds           int                        // count of package symbol-graph shards built (observability; IndexCounters)
+	importDirs            map[string]importDirsEntry // dir -> its module-local import dirs (shippingImportDirsKnown), evicted with the dir's analysis; guarded by mu
+	shardMu               sync.Mutex                 // serializes PackageShard's lazy build so a shard is built once per analysis
+	companionIndexSkips   int                        // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
+	gcImporter            types.Importer             // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
+	mu                    sync.Mutex                 // guards overrides, ext, both type caches/results/facts, both import graphs, dirty, and gcImporter publication
+	analysisMu            sync.Mutex                 // serializes Package/Generate/typesPackage (see concurrency contract)
 }
 
 // defaultFsetRebuildBytes bounds the module-lifetime FileSet's project re-parse

@@ -160,14 +160,24 @@ func (m *Module) reverseClosureOf(declDir string, gsxDirs []string) []string {
 	for _, dir := range gsxDirs {
 		candidates[dir] = true
 	}
+	// A package whose imports cannot be read (a .gsx that does not parse)
+	// might import anything, so it is in every closure, and so are its
+	// importers. Dropping it would let a caller that must be complete — rename
+	// — skip a package that may invoke the declaration without even seeing
+	// that package's errors.
 	importers := map[string][]string{}
-	for dir := range candidates {
-		for _, dep := range m.cachedImportDirs(dir) {
-			importers[dep] = append(importers[dep], dir)
-		}
-	}
 	seen := map[string]bool{declDir: true}
 	queue := []string{declDir}
+	for dir := range candidates {
+		deps, known := m.cachedImportDirs(dir)
+		for _, dep := range deps {
+			importers[dep] = append(importers[dep], dir)
+		}
+		if !known && !seen[dir] {
+			seen[dir] = true
+			queue = append(queue, dir)
+		}
+	}
 	for len(queue) > 0 {
 		dir := queue[0]
 		queue = queue[1:]
@@ -185,24 +195,30 @@ func (m *Module) reverseClosureOf(declDir string, gsxDirs []string) []string {
 	return out
 }
 
-// cachedImportDirs is shippingImportDirs memoized per dir. An entry is evicted
+// cachedImportDirs is shippingImportDirsKnown memoized per dir. An entry is evicted
 // with the dir's analysis (invalidateScopeLocked): only an edit to dir's own
 // sources changes its import specs, and an edit's affected set always contains
 // the edited dir. A world reload (rebuildFset) or a whole-scope invalidation
 // drops every entry. Assumes analysisMu.
-func (m *Module) cachedImportDirs(dir string) []string {
+func (m *Module) cachedImportDirs(dir string) ([]string, bool) {
 	m.mu.Lock()
-	deps, ok := m.importDirs[dir]
+	entry, ok := m.importDirs[dir]
 	m.mu.Unlock()
 	if ok {
-		return deps
+		return entry.deps, entry.known
 	}
-	deps = m.shippingImportDirs(dir)
+	deps, known := m.shippingImportDirsKnown(dir)
 	m.mu.Lock()
 	if m.importDirs == nil {
-		m.importDirs = map[string][]string{}
+		m.importDirs = map[string]importDirsEntry{}
 	}
-	m.importDirs[dir] = deps
+	m.importDirs[dir] = importDirsEntry{deps, known}
 	m.mu.Unlock()
-	return deps
+	return deps, known
+}
+
+// importDirsEntry is one memoized shippingImportDirsKnown answer.
+type importDirsEntry struct {
+	deps  []string
+	known bool
 }
