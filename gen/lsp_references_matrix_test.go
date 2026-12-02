@@ -210,7 +210,7 @@ func (s *navSession) run(t *testing.T) {
 // locations decodes a references reply as sorted "file@offset" names.
 func (s *navSession) locations(t *testing.T, id int) []string {
 	t.Helper()
-	for _, chunk := range strings.Split(s.out, "Content-Length: ") {
+	for chunk := range strings.SplitSeq(s.out, "Content-Length: ") {
 		start := strings.Index(chunk, "{")
 		if start < 0 {
 			continue
