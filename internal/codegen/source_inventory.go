@@ -443,9 +443,14 @@ func (m *Module) settleGoOverrides() {
 			return
 		}
 		// A scheduled reload, or no world to repair, makes the next cold load
-		// the authority for these bytes.
+		// the authority for these bytes. The transitions become goSourceReload
+		// rather than being dropped: a reload scheduled for a .gsx reason can be
+		// withdrawn by a concurrent SetOverride before maybeRebuildFset reads
+		// sourceInventoryDirty, and these edits must still reach the world.
 		if m.sourceInventoryDirty || !m.sourceInventoryReady || m.helperGoSourceManifest == nil {
 			m.goOverridesPending = nil
+			m.goSourceReload = true
+			m.sourceInventoryDirty = true
 			m.mu.Unlock()
 			return
 		}

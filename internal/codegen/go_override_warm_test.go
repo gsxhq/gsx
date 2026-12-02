@@ -162,6 +162,47 @@ func TestGoOverrideEditsMatchFreshAnalysis(t *testing.T) {
 	}
 }
 
+// TestGoOverrideSurvivesWithdrawnGSXReload replays an interleaving the LSP
+// can produce, since it calls SetOverride without analysisMu: a .go edit is
+// pending while a .gsx import edit has already scheduled a reload; the next
+// analysis settles the .go edit into that reload; then, before the reload
+// runs, a concurrent .gsx edit withdraws its reason. The .go edit must still
+// reach the world. It shares no fixture with the test above because it needs
+// a Module whose only pending work is this interleaving.
+func TestGoOverrideSurvivesWithdrawnGSXReload(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping module-load test in -short mode")
+	}
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module example.com/app\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n\nreplace github.com/gsxhq/gsx => "+repoRoot(t)+"\n")
+	writeFile(t, root, "model/model.go", "package model\n\ntype Label string\n\nfunc Format(l Label) string { return string(l) }\n")
+	pageSrc := "package page\n\nimport \"example.com/app/model\"\n\ncomponent Page(label model.Label) { <p>{model.Format(label)}</p> }\n"
+	writeFile(t, root, "page/page.gsx", pageSrc)
+	pageDir := filepath.Join(root, "page")
+	pageGsx := filepath.Join(pageDir, "page.gsx")
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := m.Package(pageDir); err != nil || len(r.Diags) != 0 {
+		t.Fatalf("baseline: err=%v diags=%v", err, r.Diags)
+	}
+	// An import outside the loaded world schedules a reload for a .gsx reason.
+	m.SetOverride(pageGsx, []byte("package page\n\nimport (\n\t\"encoding/xml\"\n\t\"example.com/app/model\"\n)\n\nvar _ = xml.Header\n\ncomponent Page(label model.Label) { <p>{model.Format(label)}</p> }\n"))
+	m.SetOverride(filepath.Join(root, "model", "model.go"), []byte("package model\n\ntype Label string\n\nfunc Format(l Label, n int) string { return string(l) }\n"))
+	m.analysisMu.Lock()
+	m.settleGoOverrides() // the first half of maybeRebuildFset
+	m.analysisMu.Unlock()
+	m.SetOverride(pageGsx, []byte(pageSrc)) // withdraws the .gsx reason
+	r, err := m.Package(pageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Diags) == 0 {
+		t.Fatal("the pending .go edit was lost: page still type-checks against the old model.Format")
+	}
+}
+
 func writeDiags(b *strings.Builder, root string, diags []diag.Diagnostic) {
 	for _, d := range diags {
 		file, _ := filepath.Rel(root, d.Start.Filename)
