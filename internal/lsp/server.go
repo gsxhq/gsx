@@ -74,6 +74,8 @@ type Analyzer interface {
 	// DeclarationSymbolGraph returns the symbol graph of the gsx package that
 	// declares key, in the module containing dir. It returns (nil, nil) when
 	// key's package authors no .gsx source: no .gsx declaration can answer it.
+	// Only a key defined outside dir's package is looked up here; such a key is
+	// independent of the Keyer that minted it.
 	DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error)
 	// AnalyzeModuleParams returns complete, exact GSX parameter declarations,
 	// semantic body uses, and invocation facts for rename. It must not return

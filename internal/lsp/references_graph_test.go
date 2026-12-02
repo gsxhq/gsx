@@ -144,17 +144,19 @@ func TestSymbolGraphHandlers(t *testing.T) {
 		}
 	})
 
-	t.Run("go definition, declaring package without gsx", func(t *testing.T) {
-		// The cursor resolves, but its declaring package authors no .gsx, so no
-		// .gsx declaration can exist: null, without consulting any declaration.
-		withoutGSX := &moduleRefsAnalyzer{moduleGraph: graph, pkg: pkg, withoutDeclarations: true}
+	t.Run("go definition, same package never consults a second graph", func(t *testing.T) {
+		// Every key here is defined in the cursor's own package, so the
+		// answer comes from that package's graph alone: another graph's
+		// Keyer numbers "#n" keys differently and could name another object.
+		// The declaration graph is unavailable to prove it is not needed.
+		samePackage := &moduleRefsAnalyzer{moduleGraph: graph, pkg: pkg, withoutDeclarations: true}
 		off := strings.Index(symbolGraphHelper, "Model{}")
-		out := drive(t, withoutGSX, opened+definitionFrame(9, helperURI, positionForByteOffset(symbolGraphHelper, off, encUTF16))+exitFrame())
-		if got := definitionLocation(t, out, 9); got != nil {
-			t.Fatalf("definition = %+v, want null\n%s", got, out)
+		out := drive(t, samePackage, opened+definitionFrame(9, helperURI, positionForByteOffset(symbolGraphHelper, off, encUTF16))+exitFrame())
+		if got := definitionLocation(t, out, 9); got == nil || filepath.Base(uriToPath(got.URI)) != "page.gsx" {
+			t.Fatalf("definition = %+v, want page.gsx\n%s", got, out)
 		}
-		if len(withoutGSX.declarationKeys) != 1 || withoutGSX.declarationKeys[0].PackagePath() == "" {
-			t.Fatalf("declaration requests = %q, want the cursor's one key", withoutGSX.declarationKeys)
+		if len(samePackage.declarationKeys) != 0 {
+			t.Fatalf("same-package key consulted the declaration graph: %q", samePackage.declarationKeys)
 		}
 	})
 }

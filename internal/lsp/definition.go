@@ -858,11 +858,21 @@ func (s *Server) handleGoDefinition(f frame, path string, sources *requestSource
 	if !found {
 		return s.reply(f.ID, nil)
 	}
-	declarations, _ := s.analyzer.DeclarationSymbolGraph(dir, key)
-	if declarations == nil {
-		return s.reply(f.ID, nil)
+	// An index holds definitions only for its own package's objects, so a key
+	// defined here is answered here. That must not go through a second graph:
+	// keys the cursor's package mints for objects objectpath cannot address
+	// ("#n") are numbered per Keyer, so another graph's "#n" names a different
+	// object. A key defined elsewhere is foreign to this package, and foreign
+	// keys are Keyer-independent.
+	definitions := graph.Definitions(key)
+	if len(definitions) == 0 {
+		declarations, _ := s.analyzer.DeclarationSymbolGraph(dir, key)
+		if declarations == nil {
+			return s.reply(f.ID, nil)
+		}
+		definitions = declarations.Definitions(key)
 	}
-	locations := appendSpanLocations(nil, sources, filterAuthoredGSX(declarations.Definitions(key)))
+	locations := appendSpanLocations(nil, sources, filterAuthoredGSX(definitions))
 	switch len(locations) {
 	case 0:
 		return s.reply(f.ID, nil)
