@@ -1,6 +1,6 @@
 # gsx language server: performance criteria (draft)
 
-Status: draft for maintainer review. Baseline numbers are single runs on eos (v0.5.0 and #282, merged as 79f19020); no p50/p95 distribution exists yet.
+Status: decisions settled 2026-12-02 (section 6); targets C2–C6 pending re-baseline. Baseline numbers are single runs on eos (v0.5.0 and #282, merged as 79f19020); no p50/p95 distribution exists yet.
 
 ## 1. Criteria
 
@@ -175,20 +175,34 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
 - Telemetry upload: local stats only.
 - Sharing gopls' cache: private format, keyed by its executable hash [G19].
 
-## 6. Open decisions
+## 6. Decisions
 
-1. **Memory target.** Is 600 MB steady on eos right, given gopls runs alongside?
-2. **On-disk cache.** Never, after items 1–2, or now? It is the only route to sub-second cold starts in a new session.
-3. **Degradation contract.** Replace empty-on-contention with wait-on-snapshot, or with `ContentModified`/`RequestCancelled`?
-4. **Stats surface.** Custom `gsx/stats` request, `executeCommand`, or a debug flag; and whether it is public.
-5. **References scope.** Whole module always, or bounded as gopls does [G6], with a progress token?
-6. **Debounce.** Keep 1 s (gopls' default) or make it configurable; C6 depends on it.
-7. **Where timings run.** Hosted runners are noisy and eos may be private: scheduled self-hosted job or manual per-release run?
-8. **Warm-up trigger (U3).** First `.gsx`-module open, first navigation request, or `initialize`? Eager start trades 2.5 GB today for no hang on the first definition.
-9. **`.go` requests during warm-up (U4).** Bounded wait then `null` loses the Go→gsx jump for those seconds; waiting makes gsx the slow server. Is 200 ms the right bound?
-10. **Progress threshold (U1).** 500 ms, or begin immediately as gopls does for its load?
-11. **User cancel of warm-up.** Allow `window/workDoneProgress/cancel` to stop the module load (and restart on the next request), or follow gopls and make the first load uncancellable?
-12. **Re-baseline.** Current numbers are single runs; C2–C6 need 20 or more samples and the unmeasured rows filled before targets are ratified.
+Settled by the maintainer on 2026-12-02:
+
+1. **Memory (C8).** 600 MB steady on eos is a stretch goal, not a gate. Track RSS per release. Set the gating number once the lazy world (lesson 1) shows what is reachable.
+2. **On-disk cache.** Defer until the lazy world and index shards land, then decide with measured cold cost.
+3. **Busy analysis.** Requests wait on the current snapshot and honor `$/cancelRequest` (-32800). Never reply empty because analysis is busy.
+4. **Stats and timing runs.** A hidden `gsx/stats` request exposes the counters. CI gates on counters only. Wall-clock benchmarks run manually per release on a developer machine against eos.
+5. **References, rename, workspace symbols.** Scope to the declaring package and its reverse dependencies, served from per-package shards, with progress when cold.
+6. **Debounce.** Keep 1 s.
+7. **Warm-up trigger (U3).** Background load on the first open in a module that contains `.gsx`.
+8. **`.go` requests during warm-up (U4).** Wait at most 200 ms, then answer `null`.
+9. **Progress threshold (U1).** `begin` after 500 ms of work.
+10. **Cancelling warm-up.** Not cancellable, as in gopls. A cancelled waiting request still replies -32800 within 100 ms.
+11. **Ratification.** Targets C2–C6 are ratified only after a re-baseline with 20 or more samples, and with the unmeasured rows filled in.
+
+## 7. Test coverage
+
+Every criterion ships with a test that fails when it regresses. Every navigation feature is covered from both buffer kinds.
+
+- **Counter gates** (C1, C3, C4, C5). Examples:
+  - open a Go-only `.go` file: 0 loads;
+  - definition after an edit: at most 1 package re-analyzed, 0 module walks;
+  - references from a `.go` cursor: only the declaring package and its reverse dependencies are analyzed;
+  - the same scenario at N and 2N packages reports equal counters.
+- **Navigation matrix.** Definition, references, hover and rename, from a `.go` cursor and from a `.gsx` cursor. Symbol kinds: component, component parameter, type, method, field, embedded field, anonymous-struct field (a `#n` key), and a build-tag variant family. Packages: same package, a gsx package, and a Go-only package. Each cell asserts the exact location set; a cursor in `.go` returns `.gsx` locations only.
+- **UX transcripts** (U1, U4, U5, U6), as listed in section 2.
+- **Cost.** Extend existing Module-backed fixtures. The subprocess benchmark stays behind `make bench-lsp`.
 
 ## Sources
 
