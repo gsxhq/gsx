@@ -297,6 +297,32 @@ func (m *Module) reverseDependencyGoDirs() ([]string, error) {
 	return out, nil
 }
 
+// PackageIndex returns the symbol index of the one package in dir and the
+// package it was checked into: the retained analysis of a gsx package, or the
+// Go-only index (GoPackageIndex) otherwise. A gsx package whose analysis has
+// only diagnostics returns a nil index.
+func (m *Module) PackageIndex(dir string) (*sourceintel.Index, *types.Package, error) {
+	if !m.isGsxPackage(dir) {
+		return m.GoPackageIndex(dir)
+	}
+	result, err := m.Package(dir)
+	if err != nil || result == nil {
+		return nil, nil, err
+	}
+	return result.SourceIndex, result.Types, nil
+}
+
+// GSXPackageDir resolves a module-local import path to its directory when that
+// package authors .gsx source. Any other import path — a Go-only package, or
+// one outside this module — reports false.
+func (m *Module) GSXPackageDir(importPath string) (string, bool) {
+	dir, found := m.sourcePackageDir(importPath)
+	if !found || !m.isGsxPackage(dir) {
+		return "", false
+	}
+	return dir, true
+}
+
 // SymbolGraph merges the retained analysis of every listed gsx package dir
 // (Package) with every reverse-dependency Go-only package (GoPackageIndex).
 // Un-analyzable dirs are skipped (partial graph), matching find-references'

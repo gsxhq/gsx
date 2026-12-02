@@ -48,6 +48,12 @@ func (symbolFileAnalyzer) AnalyzeEphemeralNonBlocking(string, string, []byte) (*
 func (symbolFileAnalyzer) AnalyzeModule(string, map[string][]byte) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
+func (symbolFileAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
+func (symbolFileAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
 func (symbolFileAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }

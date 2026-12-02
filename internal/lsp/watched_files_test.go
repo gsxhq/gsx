@@ -163,6 +163,12 @@ func (a *watchedFilesAnalyzer) AnalyzeModule(string, map[string][]byte) (*source
 	a.moduleCalls++
 	return nil, nil
 }
+func (a *watchedFilesAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
+func (a *watchedFilesAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	return nil, nil
+}
 
 func (a *watchedFilesAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
 	a.symbolCalls++

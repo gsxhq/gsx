@@ -33,7 +33,11 @@ var errFake = errors.New("module error")
 // Package so s.pkgs[dir] is populated after didOpen.
 type moduleRefsAnalyzer struct {
 	moduleCalls int
-	moduleGraph *sourceintel.SymbolGraph
+	// declarationKeys records every DeclarationSymbolGraph request;
+	// withoutDeclarations answers each as a package that authors no .gsx.
+	declarationKeys     []sourceintel.ObjectKey
+	withoutDeclarations bool
+	moduleGraph         *sourceintel.SymbolGraph
 	// graphsByDir answers AnalyzeModule per requested directory, standing in for
 	// a workspace whose modules each have their own graph. moduleGraph answers
 	// any directory it has no entry for.
@@ -71,6 +75,19 @@ func (a *moduleRefsAnalyzer) AnalyzeModule(dir string, overrides map[string][]by
 		return graph, a.moduleErr
 	}
 	return a.moduleGraph, a.moduleErr
+}
+func (a *moduleRefsAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
+	if graph, ok := a.graphsByDir[dir]; ok {
+		return graph, a.moduleErr
+	}
+	return a.moduleGraph, a.moduleErr
+}
+func (a *moduleRefsAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	a.declarationKeys = append(a.declarationKeys, key)
+	if a.withoutDeclarations {
+		return nil, nil
+	}
+	return a.PackageSymbolGraph(dir)
 }
 func (a *moduleRefsAnalyzer) AnalyzeModuleParams(string, map[string][]byte) ([]ComponentParamRenameFact, error) {
 	return nil, nil

@@ -106,6 +106,7 @@ func TestSymbolGraphHandlers(t *testing.T) {
 	})
 
 	t.Run("go definition", func(t *testing.T) {
+		moduleCalls := analyzer.moduleCalls
 		for _, tc := range []struct{ needle, wantFile string }{
 			{"Model{}", "page.gsx"}, // type declared in .gsx
 			// Embedded field: the ident is a field DEFINITION in helper.go and a
@@ -135,6 +136,27 @@ func TestSymbolGraphHandlers(t *testing.T) {
 			if got == nil || filepath.Base(uriToPath(got.URI)) != tc.wantFile {
 				t.Fatalf("%s: definition = %+v, want %s\n%s", tc.needle, got, tc.wantFile, out)
 			}
+		}
+		// Definition is answered by the cursor's package and the declaring
+		// package alone: the whole-module graph is references' cost, not its.
+		if analyzer.moduleCalls != moduleCalls {
+			t.Fatalf("go definition built the whole-module graph %d times", analyzer.moduleCalls-moduleCalls)
+		}
+	})
+
+	t.Run("go definition, same package never consults a second graph", func(t *testing.T) {
+		// Every key here is defined in the cursor's own package, so the
+		// answer comes from that package's graph alone: another graph's
+		// Keyer numbers "#n" keys differently and could name another object.
+		// The declaration graph is unavailable to prove it is not needed.
+		samePackage := &moduleRefsAnalyzer{moduleGraph: graph, pkg: pkg, withoutDeclarations: true}
+		off := strings.Index(symbolGraphHelper, "Model{}")
+		out := drive(t, samePackage, opened+definitionFrame(9, helperURI, positionForByteOffset(symbolGraphHelper, off, encUTF16))+exitFrame())
+		if got := definitionLocation(t, out, 9); got == nil || filepath.Base(uriToPath(got.URI)) != "page.gsx" {
+			t.Fatalf("definition = %+v, want page.gsx\n%s", got, out)
+		}
+		if len(samePackage.declarationKeys) != 0 {
+			t.Fatalf("same-package key consulted the declaration graph: %q", samePackage.declarationKeys)
 		}
 	})
 }

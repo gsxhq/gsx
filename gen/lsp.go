@@ -731,6 +731,61 @@ func (a lspAnalyzer) AnalyzeModule(dir string, _ map[string][]byte) (*sourceinte
 	return m.SymbolGraph(dirs)
 }
 
+// PackageSymbolGraph returns the symbol graph of the one package in dir (see
+// codegen.Module.PackageIndex) from the warm Module for dir's module.
+func (a lspAnalyzer) PackageSymbolGraph(dir string) (*sourceintel.SymbolGraph, error) {
+	m, abs, err := a.moduleForDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	index, pkg, err := m.PackageIndex(abs)
+	if err != nil || index == nil {
+		return nil, err
+	}
+	graph := sourceintel.NewSymbolGraph()
+	graph.AddIndex(index, sourceintel.NewKeyer(pkg))
+	return graph, nil
+}
+
+// DeclarationSymbolGraph returns the symbol graph of the gsx package declaring
+// key, or (nil, nil) when key's package authors no .gsx in dir's module.
+func (a lspAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
+	m, _, err := a.moduleForDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	declDir, ok := m.GSXPackageDir(key.PackagePath())
+	if !ok {
+		return nil, nil
+	}
+	result, err := m.Package(declDir)
+	if err != nil || result == nil || result.SourceIndex == nil {
+		return nil, err
+	}
+	graph := sourceintel.NewSymbolGraph()
+	graph.AddIndex(result.SourceIndex, sourceintel.NewKeyer(result.Types))
+	return graph, nil
+}
+
+// moduleForDir resolves dir's warm Module and dir's absolute path, the shared
+// prologue of the single-package graph methods.
+func (a lspAnalyzer) moduleForDir(dir string) (*codegen.Module, string, error) {
+	root, modPath, err := moduleRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	merged := resolveConfigBestEffort(dir, a.optCfg, a.warnw)
+	m, _, err := a.module(root, modPath, merged)
+	if err != nil {
+		return nil, "", err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	return m, abs, nil
+}
+
 // AnalyzeModuleParams returns complete GSX-authored parameter families for
 // semantic rename. Unlike references and workspace symbols, rename cannot use
 // partial module results: an un-analyzable GSX package could contain an omitted
