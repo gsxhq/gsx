@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,9 @@ type frozenGoEnvironment struct {
 	// goMod is the GOMOD go env reported. canonicalGoEnvironment drops it from
 	// cacheEnv, so it is retained here for callers that need the location.
 	goMod string
+	// goArch is the effective GOARCH, which with the gc compiler (the only one
+	// a context seals) selects the target type sizes.
+	goArch string
 }
 
 // ErrUncacheableGoContext marks a valid Go command context whose semantic
@@ -53,6 +57,7 @@ type GoCommandContext struct {
 	cacheKeyErr error
 	cacheEnv    []byte
 	goMod       string
+	goArch      string
 	vendorDir   bool
 }
 
@@ -82,6 +87,7 @@ func CaptureGoCommandContext(moduleRoot string) *GoCommandContext {
 		context.buildEnv = frozen.buildEnv
 		context.cacheEnv = frozen.cacheEnv
 		context.goMod = frozen.goMod
+		context.goArch = frozen.goArch
 		if context.buildEnvErr == nil {
 			context.goLauncher, context.buildEnvErr = snapshot.SealToolchain(context.moduleRoot, context.buildEnv, frozen.toolDir, frozen.hostOS)
 		}
@@ -110,6 +116,17 @@ func (context *GoCommandContext) GoMod() (string, error) {
 // the only supported path for pre-analysis Go metadata queries that must agree
 // with a Module created from this context.
 func (context *GoCommandContext) Run(args ...string) ([]byte, error) {
+	return context.run(false, args...)
+}
+
+// runAsPackages is Run with PWD set to the module root, as go/packages runs
+// the go command (x/tools internal/gocommand): cmd/go then spells paths
+// under the module root as the Module does, not through resolved symlinks.
+func (context *GoCommandContext) runAsPackages(args ...string) ([]byte, error) {
+	return context.run(true, args...)
+}
+
+func (context *GoCommandContext) run(pwd bool, args ...string) ([]byte, error) {
 	if context == nil {
 		return nil, fmt.Errorf("codegen: nil Go command context")
 	}
@@ -122,7 +139,11 @@ func (context *GoCommandContext) Run(args ...string) ([]byte, error) {
 	if err := context.ValidateCurrent(); err != nil {
 		return nil, fmt.Errorf("codegen: validate Go command context before running %s: %w", strings.Join(args, " "), err)
 	}
-	output, runErr := context.goLauncher.Run(context.moduleRoot, context.buildEnv, args...)
+	env := context.buildEnv
+	if pwd {
+		env = append(slices.Clip(env), "PWD="+context.moduleRoot)
+	}
+	output, runErr := context.goLauncher.Run(context.moduleRoot, env, args...)
 	if err := context.ValidateCurrent(); err != nil {
 		validationErr := fmt.Errorf("codegen: Go command context changed while running %s: %w", strings.Join(args, " "), err)
 		if runErr != nil {
@@ -373,6 +394,7 @@ func freezeGoCommandEnvironment(buildEnv []string, moduleRoot, packagesDriverPat
 		hostOS:   toolchain.GOHOSTOS,
 		cacheEnv: canonicalEnvironment,
 		goMod:    goMod,
+		goArch:   environment["GOARCH"],
 	}, nil
 }
 

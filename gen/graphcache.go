@@ -67,7 +67,10 @@ type graphEntry struct {
 // overlay (module-relative paths and bytes) and go.mod/go.sum. identity is
 // codegenIdentity, so a gsx binary never reuses entries another one stored. It
 // contains no checkout path, so checkouts of one module share a key.
-func graphKey(fingerprint, identity string, manifest *sourceview.Manifest, patterns []string) (string, error) {
+//
+// query names the go list query (graphQuery.identity). It is written only
+// when non-empty, so the generate query keeps the keys it always had.
+func graphKey(fingerprint, identity, query string, manifest *sourceview.Manifest, patterns []string) (string, error) {
 	hash := sha256.New()
 	field := func(data []byte) {
 		var size [8]byte
@@ -79,6 +82,10 @@ func graphKey(fingerprint, identity string, manifest *sourceview.Manifest, patte
 	field([]byte(fingerprint))
 	field([]byte(identity))
 	field([]byte(manifest.ModulePath()))
+	if query != "" {
+		field([]byte("query"))
+		field([]byte(query))
+	}
 	field([]byte(fmt.Sprint(len(patterns))))
 	for _, pattern := range patterns {
 		field([]byte(pattern))

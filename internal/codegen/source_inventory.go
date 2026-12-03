@@ -110,14 +110,19 @@ func packageLanguageVersion(pkg *packages.Package) (string, bool) {
 	if pkg == nil || pkg.Module == nil {
 		return "", false
 	}
-	version := pkg.Module.GoVersion
+	return goDirectiveLanguageVersion(pkg.Module.GoVersion), true
+}
+
+// goDirectiveLanguageVersion is the types.Config.GoVersion for a package of
+// a module whose go directive is version (go1.16 when the module has none).
+func goDirectiveLanguageVersion(version string) string {
 	if version == "" {
-		return "go1.16", true
+		return "go1.16"
 	}
 	if !strings.HasPrefix(version, "go") {
 		version = "go" + version
 	}
-	return version, true
+	return version
 }
 
 type gsxSourceInventoryFact = sourceview.FileFact
@@ -385,6 +390,7 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 			// and under the name the authoritative load gave this file, so
 			// positions and diagnostics match a fresh load. A parse error would
 			// be a load-time ParseError on the package; leave that to cmd/go.
+			goFilesParsed.Add(1)
 			newFile, err := parser.ParseFile(m.fset, old.tokenName, newSource, parser.AllErrors|parser.ParseComments)
 			if err != nil {
 				return false
@@ -1175,12 +1181,24 @@ func logicalProjectPath(path, moduleRoot, physicalRoot string) (string, bool) {
 // one-way external boundary and are rejected; they are never published through
 // the cold importer or reconstructed from source in a phase-local universe.
 func externalBackedgePackages(loaded []*packages.Package, localPaths map[string]string) map[string][]string {
-	byPath := map[string]*packages.Package{}
+	imports := map[string][]string{}
 	packages.Visit(loaded, nil, func(pkg *packages.Package) {
-		if pkg != nil && pkg.PkgPath != "" {
-			byPath[pkg.PkgPath] = pkg
+		if pkg == nil || pkg.PkgPath == "" {
+			return
 		}
+		keys := make([]string, 0, len(pkg.Imports))
+		for importedPath := range pkg.Imports {
+			keys = append(keys, importedPath)
+		}
+		imports[pkg.PkgPath] = keys
 	})
+	return backedgesFromImports(imports, localPaths)
+}
+
+// backedgesFromImports is externalBackedgePackages over a bare import graph
+// (package path -> imported paths), shared with the metadata graph so both
+// reject the same packages.
+func backedgesFromImports(imports map[string][]string, localPaths map[string]string) map[string][]string {
 	memo := map[string]map[string]bool{}
 	visiting := map[string]bool{}
 	var localDependencies func(string) map[string]bool
@@ -1198,11 +1216,9 @@ func externalBackedgePackages(loaded []*packages.Package, localPaths map[string]
 		}
 		visiting[path] = true
 		deps := map[string]bool{}
-		if pkg := byPath[path]; pkg != nil {
-			for importedPath := range pkg.Imports {
-				for localPath := range localDependencies(importedPath) {
-					deps[localPath] = true
-				}
+		for _, importedPath := range imports[path] {
+			for localPath := range localDependencies(importedPath) {
+				deps[localPath] = true
 			}
 		}
 		delete(visiting, path)
@@ -1211,7 +1227,7 @@ func externalBackedgePackages(loaded []*packages.Package, localPaths map[string]
 	}
 
 	backedges := map[string][]string{}
-	for path := range byPath {
+	for path := range imports {
 		if _, local := localPaths[path]; local {
 			continue
 		}
@@ -1258,6 +1274,9 @@ func (m *Module) typeCheckEnvironmentForDir(dir string) (typeCheckEnvironment, e
 	if packageInfo.goVersion == "" {
 		return typeCheckEnvironment{}, fmt.Errorf("codegen: Go language version is missing for %s", dir)
 	}
+	// Every type-check of a main-module package asks for its environment
+	// here first, which makes this the one place to account its closure.
+	m.noteTypeChecked(packageInfo.pkgPath)
 	return typeCheckEnvironment{sizes: packageInfo.sizes, goVersion: packageInfo.goVersion}, nil
 }
 

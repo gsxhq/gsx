@@ -42,14 +42,28 @@ type Params struct {
 	// NoiseFiles is the number of non-source files under a node_modules
 	// tree, which no module walk may descend into.
 	NoiseFiles int
+	// ThirdPartyModules is the number of third-party modules: nested modules
+	// under third_party/, required through directory replacements. Module i
+	// is imported by Go importer g(i) only, so module 0 is in the closure of
+	// the probes' first Go importer (DefGoToGSX, GoOnlyFile) and every other
+	// module is outside it: the externals a lazy world never checks for that
+	// probe. At most GoImporters.
+	ThirdPartyModules int
+	// ThirdPartyPackages is the number of packages per third-party module: a
+	// root package importing a chain of the rest, each of which also imports
+	// one standard-library package from a fixed list, so a module pulls in a
+	// realistic standard-library closure.
+	ThirdPartyPackages int
 }
 
 // Presets are the generator sizes named by the spec. S and 2S differ only in
-// package counts and noise, so a scenario's counters can be compared at N and
-// 2N; M is eos-shaped; L is four times M to expose superlinear behaviour.
+// package counts, noise and third-party modules outside the probe's closure,
+// so a scenario's counters can be compared at N and 2N; M is eos-shaped; L is
+// four times M to expose superlinear behaviour. M and L carry no third-party
+// modules yet, which keeps them comparable with the recorded baselines.
 var Presets = map[string]Params{
-	"S":  {Seed: 1, GSXPackages: 20, GoImporters: 20, FilesPerPackage: 3.5, Hubs: 2, MaxImports: 2, Depth: 4, NoiseFiles: 200},
-	"2S": {Seed: 1, GSXPackages: 40, GoImporters: 40, FilesPerPackage: 3.5, Hubs: 2, MaxImports: 2, Depth: 4, NoiseFiles: 400},
+	"S":  {Seed: 1, GSXPackages: 20, GoImporters: 20, FilesPerPackage: 3.5, Hubs: 2, MaxImports: 2, Depth: 4, NoiseFiles: 200, ThirdPartyModules: 4, ThirdPartyPackages: 4},
+	"2S": {Seed: 1, GSXPackages: 40, GoImporters: 40, FilesPerPackage: 3.5, Hubs: 2, MaxImports: 2, Depth: 4, NoiseFiles: 400, ThirdPartyModules: 8, ThirdPartyPackages: 4},
 	"M":  {Seed: 1, GSXPackages: 231, GoImporters: 256, FilesPerPackage: 3.5, Hubs: 8, MaxImports: 3, Depth: 8, LargeFiles: 40, NoiseFiles: 37000},
 	"L":  {Seed: 1, GSXPackages: 924, GoImporters: 1024, FilesPerPackage: 3.5, Hubs: 16, MaxImports: 3, Depth: 10, LargeFiles: 80, NoiseFiles: 148000},
 }
@@ -62,7 +76,7 @@ const ModulePath = "example.com/synth"
 
 // GeneratorVersion changes whenever Generate's output for equal Params
 // changes, so cached preset modules are never reused across it.
-const GeneratorVersion = 2
+const GeneratorVersion = 3
 
 // ProbesFile is the name of the probe manifest written at the module root.
 const ProbesFile = "lspbench.json"
@@ -115,7 +129,8 @@ type gsxPkg struct {
 // root/lspbench.json. Generated .x.go files are not written: run
 // `gsx generate` in root afterwards, as a real project would have.
 func Generate(root, gsxRoot string, p Params) (Probes, error) {
-	if p.GSXPackages <= p.Hubs || p.Hubs < 1 || p.Depth < 2 || p.GoImporters < 1 || p.FilesPerPackage < 1 {
+	if p.GSXPackages <= p.Hubs || p.Hubs < 1 || p.Depth < 2 || p.GoImporters < 1 || p.FilesPerPackage < 1 ||
+		p.ThirdPartyModules < 0 || p.ThirdPartyModules > p.GoImporters || (p.ThirdPartyModules > 0 && p.ThirdPartyPackages < 1) {
 		return Probes{}, fmt.Errorf("lspbench: invalid params %+v", p)
 	}
 	if entries, err := os.ReadDir(root); err == nil && len(entries) > 0 {
@@ -124,7 +139,17 @@ func Generate(root, gsxRoot string, p Params) (Probes, error) {
 	rng := rand.New(rand.NewPCG(uint64(p.Seed), 0x5eed))
 	w := &writer{root: root}
 
-	w.file("go.mod", fmt.Sprintf("module %s\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n\nreplace github.com/gsxhq/gsx => %s\n", ModulePath, gsxRoot))
+	var goMod strings.Builder
+	fmt.Fprintf(&goMod, "module %s\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n", ModulePath)
+	for i := range p.ThirdPartyModules {
+		fmt.Fprintf(&goMod, "\nrequire %s v0.0.0\n", thirdPartyPath(i))
+	}
+	fmt.Fprintf(&goMod, "\nreplace github.com/gsxhq/gsx => %s\n", gsxRoot)
+	for i := range p.ThirdPartyModules {
+		fmt.Fprintf(&goMod, "\nreplace %s => ./%s\n", thirdPartyPath(i), thirdPartyDir(i))
+	}
+	w.file("go.mod", goMod.String())
+	writeThirdParty(w, p)
 
 	pkgs := planGSX(rng, p)
 	for i := range pkgs {
@@ -317,6 +342,9 @@ func writeGoImporters(w *writer, rng *rand.Rand, p Params, pkgs []gsxPkg) []goPk
 		g.dir = "svc/" + g.name
 		var b strings.Builder
 		fmt.Fprintf(&b, "package %s\n\nimport (\n\t\"github.com/gsxhq/gsx\"\n\n\t%q\n", g.name, importPath(view.dir))
+		if i < p.ThirdPartyModules {
+			fmt.Fprintf(&b, "\t%q\n", thirdPartyPath(i))
+		}
 		var prev *goPkg
 		if i%4 == 3 {
 			prev = &out[rng.IntN(len(out))]
@@ -327,11 +355,70 @@ func writeGoImporters(w *writer, rng *rand.Rand, p Params, pkgs []gsxPkg) []goPk
 		if prev != nil {
 			fmt.Fprintf(&b, "\t_ = %s.Render(title)\n", prev.name)
 		}
+		if i < p.ThirdPartyModules {
+			fmt.Fprintf(&b, "\t_ = %s.Version()\n", thirdPartyName(i))
+		}
 		fmt.Fprintf(&b, "\treturn %s.View0(%s.Item0{Title: title}, %q)\n}\n", view.name, view.name, g.name)
 		w.file(g.dir+"/"+g.name+".go", b.String())
 		out = append(out, g)
 	}
 	return out
+}
+
+func thirdPartyName(i int) string { return fmt.Sprintf("sdk%02d", i) }
+func thirdPartyPath(i int) string { return "example.com/thirdparty/" + thirdPartyName(i) }
+func thirdPartyDir(i int) string  { return "third_party/" + thirdPartyName(i) }
+
+// thirdPartyStd is the standard library the third-party packages import,
+// one each in turn, with a declaration each refers to.
+var thirdPartyStd = [...]struct{ path, use string }{
+	{"encoding/json", "json.Marshal"},
+	{"net/http", "http.StatusText"},
+	{"text/template", "template.HTMLEscapeString"},
+	{"crypto/tls", "tls.VersionName"},
+	{"database/sql", "sql.Drivers"},
+	{"encoding/xml", "xml.EscapeText"},
+	{"net/smtp", "smtp.PlainAuth"},
+	{"archive/zip", "zip.OpenReader"},
+	{"image/png", "png.Decode"},
+	{"compress/gzip", "gzip.NewReader"},
+	{"regexp", "regexp.MustCompile"},
+	{"go/parser", "parser.ParseExpr"},
+}
+
+// writeThirdParty writes the third-party modules. Module i's root package
+// imports its packages p0..pN-2; pK imports pK-1 and one standard-library
+// package.
+func writeThirdParty(w *writer, p Params) {
+	for i := range p.ThirdPartyModules {
+		name, dir := thirdPartyName(i), thirdPartyDir(i)
+		w.file(dir+"/go.mod", fmt.Sprintf("module %s\n\ngo 1.26.1\n", thirdPartyPath(i)))
+		var root strings.Builder
+		fmt.Fprintf(&root, "// Package %s is synthetic third-party code.\npackage %s\n\nimport (\n", name, name)
+		for k := range p.ThirdPartyPackages - 1 {
+			fmt.Fprintf(&root, "\t%q\n", fmt.Sprintf("%s/p%d", thirdPartyPath(i), k))
+		}
+		root.WriteString(")\n\n// Version names the module.\nfunc Version() string {\n")
+		for k := range p.ThirdPartyPackages - 1 {
+			fmt.Fprintf(&root, "\t_ = p%d.Name()\n", k)
+		}
+		fmt.Fprintf(&root, "\treturn %q\n}\n", name)
+		w.file(dir+"/"+name+".go", root.String())
+		for k := range p.ThirdPartyPackages - 1 {
+			std := thirdPartyStd[(i*p.ThirdPartyPackages+k)%len(thirdPartyStd)]
+			var b strings.Builder
+			fmt.Fprintf(&b, "package p%d\n\nimport (\n\t%q\n", k, std.path)
+			if k > 0 {
+				fmt.Fprintf(&b, "\n\t%q\n", fmt.Sprintf("%s/p%d", thirdPartyPath(i), k-1))
+			}
+			fmt.Fprintf(&b, ")\n\nvar _ = %s\n\n// Name names the package.\nfunc Name() string {\n", std.use)
+			if k > 0 {
+				fmt.Fprintf(&b, "\t_ = p%d.Name()\n", k-1)
+			}
+			fmt.Fprintf(&b, "\treturn %q\n}\n", fmt.Sprintf("p%d", k))
+			w.file(fmt.Sprintf("%s/p%d/p%d.go", dir, k, k), b.String())
+		}
+	}
 }
 
 // writeNoise writes a node_modules-style tree of n non-source files in
