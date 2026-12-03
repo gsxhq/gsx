@@ -1,12 +1,10 @@
 package codegen
 
 import (
-	"bytes"
 	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 
@@ -180,30 +178,6 @@ func generateConfiguredWorld(t *testing.T, opts Options, dir string) (*Module, m
 		t.Fatal("Generate produced no output")
 	}
 	return m, out
-}
-
-func assertGeneratedEqual(t *testing.T, want, got map[string][]byte) {
-	t.Helper()
-	keys := func(m map[string][]byte) []string {
-		out := make([]string, 0, len(m))
-		for k := range m {
-			out = append(out, k)
-		}
-		sort.Strings(out)
-		return out
-	}
-	wantKeys, gotKeys := keys(want), keys(got)
-	if len(wantKeys) != len(gotKeys) {
-		t.Fatalf("generated files = %v, want %v", gotKeys, wantKeys)
-	}
-	for i, k := range wantKeys {
-		if gotKeys[i] != k {
-			t.Fatalf("generated files = %v, want %v", gotKeys, wantKeys)
-		}
-		if !bytes.Equal(want[k], got[k]) {
-			t.Fatalf("emitted different bytes for %s:\n--- want ---\n%s\n--- got ---\n%s", k, want[k], got[k])
-		}
-	}
 }
 
 // uniqueOrigin returns a go.mod directive no other test's go.mod carries, so
