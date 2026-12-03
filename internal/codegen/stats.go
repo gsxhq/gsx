@@ -21,10 +21,12 @@ type AnalysisCounters struct {
 	// TypedLoads counts packages.Load calls that type-check (NeedTypes).
 	TypedLoads int64
 	// ExternalPackagesChecked counts the non-main-module packages those
-	// loads type-checked, summed over loads.
+	// loads type-checked from source (not from export data), summed over
+	// loads.
 	ExternalPackagesChecked int64
-	// GoFilesParsed counts .go files parsed from disk or a buffer: by loads,
-	// and by in-place syntax swaps. Skeletons and snippets are not counted.
+	// GoFilesParsed counts whole .go files parsed from disk or a buffer: by
+	// loads, in-place syntax swaps, and direct declaration reads. Skeletons,
+	// snippets and import-only or package-clause-only scans are not counted.
 	GoFilesParsed int64
 }
 

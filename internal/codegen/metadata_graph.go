@@ -23,11 +23,15 @@ import (
 // query, minus the overlay and the patterns. It is go/packages' own query for
 // the typed load's Config (golistargs and jsonFlag, x/tools go/packages)
 // without the fields only types or syntax need, so both select the same
-// packages and files. EmbedFiles is listed for the graph cache's witness.
+// packages and files and report the same errors. It must not list a field
+// the typed load does not: EmbedFiles, for one, makes cmd/go resolve embed
+// patterns and report their errors, which the typed load never sees. Without
+// it nothing in the graph depends on embedded files, so the graph cache's
+// witness needs none.
 var metadataGraphQuery = []string{
 	"list",
 	"-e",
-	"-json=Name,ImportPath,Error,Dir,GoFiles,CgoFiles,CompiledGoFiles,EmbedFiles,Imports,DepsErrors,Module,Standard",
+	"-json=Name,ImportPath,Error,Dir,GoFiles,CgoFiles,CompiledGoFiles,Imports,DepsErrors,Module,Standard",
 	"-compiled=true",
 	"-test=false",
 	"-export=false",

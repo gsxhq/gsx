@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/tools/go/packages"
@@ -28,14 +29,16 @@ func loadPackages(cfg *packages.Config, patterns ...string) ([]*packages.Package
 	if typed {
 		typedLoads.Add(1)
 	}
+	var parsed *sync.Map
 	if cfg.Mode&(packages.NeedSyntax|packages.NeedTypes|packages.NeedTypesInfo) != 0 {
+		parsed = new(sync.Map)
 		counted := *cfg
-		counted.ParseFile = countingParseFile(cfg.ParseFile)
+		counted.ParseFile = countingParseFile(cfg.ParseFile, parsed)
 		cfg = &counted
 	}
 	pkgs, err := packages.Load(cfg, patterns...)
 	if typed {
-		externalPackagesChecked.Add(int64(countExternalChecked(pkgs)))
+		externalPackagesChecked.Add(int64(countExternalChecked(pkgs, parsed)))
 	}
 	return pkgs, err
 }
@@ -48,9 +51,10 @@ var (
 )
 
 // countingParseFile wraps a Config.ParseFile so every parse counts in
-// goFilesParsed. A nil parse is go/packages' default (packages.go, x/tools
-// v0.52.0), reproduced exactly so the load is unchanged.
-func countingParseFile(parse func(*token.FileSet, string, []byte) (*ast.File, error)) func(*token.FileSet, string, []byte) (*ast.File, error) {
+// goFilesParsed and is recorded in parsed. A nil parse is go/packages'
+// default (packages.go, x/tools v0.52.0), reproduced exactly so the load is
+// unchanged.
+func countingParseFile(parse func(*token.FileSet, string, []byte) (*ast.File, error), parsed *sync.Map) func(*token.FileSet, string, []byte) (*ast.File, error) {
 	if parse == nil {
 		parse = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
 			return parser.ParseFile(fset, filename, src, parser.AllErrors|parser.ParseComments)
@@ -58,23 +62,31 @@ func countingParseFile(parse func(*token.FileSet, string, []byte) (*ast.File, er
 	}
 	return func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
 		goFilesParsed.Add(1)
+		parsed.Store(filename, true)
 		return parse(fset, filename, src)
 	}
 }
 
 // countExternalChecked counts the packages of a typed load that go/packages
-// type-checked and that are not main-module packages: the standard library
-// and third-party code the load paid for. unsafe has no source to check.
-func countExternalChecked(pkgs []*packages.Package) int {
+// type-checked from source and that are not main-module packages: the
+// standard library and third-party code the load paid to check. A package
+// typed from export data has no file in parsed; go/packages decides that per
+// package (needsrc), so the parse record is the exact witness.
+func countExternalChecked(pkgs []*packages.Package, parsed *sync.Map) int {
+	if parsed == nil {
+		return 0
+	}
 	n := 0
 	packages.Visit(pkgs, nil, func(p *packages.Package) {
-		if p.Types == nil || p.PkgPath == "unsafe" {
+		if p.Types == nil || (p.Module != nil && p.Module.Main) {
 			return
 		}
-		if p.Module != nil && p.Module.Main {
-			return
+		for _, file := range p.CompiledGoFiles {
+			if _, ok := parsed.Load(file); ok {
+				n++
+				return
+			}
 		}
-		n++
 	})
 	return n
 }

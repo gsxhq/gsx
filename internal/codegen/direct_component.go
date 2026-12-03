@@ -130,6 +130,7 @@ func directHelperOccupiedNamesFromView(packageName string, files map[string]*gsx
 			}
 			continue
 		}
+		goFilesParsed.Add(1)
 		file, parseErr := parser.ParseFile(fset, path, source, 0)
 		if parseErr != nil {
 			return nil, fmt.Errorf("codegen: parse direct helper declarations in %s: %w", path, parseErr)
