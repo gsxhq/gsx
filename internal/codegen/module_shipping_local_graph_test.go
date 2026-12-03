@@ -25,7 +25,9 @@ func TestModuleImporterClearsLoadingStackAfterFailedDagImport(t *testing.T) {
 				pkgPath:         badPath,
 				name:            "bad",
 				compiledGoFiles: []string{filepath.Join(badDir, "bad.go")},
-				invariantErrors: []string{"loaded syntax is missing for bad.go"},
+				syntax: &projectSyntaxStore{done: true, result: projectSyntax{
+					invariantErrors: []string{"loaded syntax is missing for bad.go"},
+				}},
 			},
 		},
 		imports:    map[string][]string{},

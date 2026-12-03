@@ -330,7 +330,8 @@ type importDirsEntry struct {
 // non-empty) the edges are its .gsx files' inventory imports, its companion Go
 // files' imports and its configured imports — what recordImports records once
 // the package is analyzed. For a Go-only package they are its retained syntax
-// imports. Nothing is parsed. Assumes analysisMu.
+// imports. No .gsx is parsed; a package's Go syntax is parsed here if nothing
+// used it before (project_syntax.go). Assumes analysisMu.
 func (m *Module) referenceImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
 	known := !factsIncomplete
 	var paths []string
@@ -353,7 +354,7 @@ func (m *Module) referenceImportDirs(dir string, gsxPaths []string, factsIncompl
 		source, found := m.sourcePackages[dir]
 		m.mu.Unlock()
 		if found {
-			for _, retained := range source.syntaxByFile {
+			for _, retained := range source.syntax.parsed().syntaxByFile {
 				filePaths, ok := parsedImportPaths(retained.file)
 				if !ok {
 					known = false

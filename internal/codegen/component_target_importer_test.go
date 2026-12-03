@@ -246,8 +246,8 @@ func TestTargetSourceInventoryRepresentsGsxOnlyPackageWithPairedOutput(t *testin
 	if !ready || !found {
 		t.Fatalf("GSX-only inventory = found %v ready %v, want explicit package entry", found, ready)
 	}
-	if len(packageInfo.compiledGoFiles) != 0 || len(packageInfo.metadataErrors) != 0 {
-		t.Fatalf("GSX-only inventory = files %v metadata %v, want authoritative empty companion set", packageInfo.compiledGoFiles, packageInfo.metadataErrors)
+	if errs := packageInfo.syntax.parsed().metadataErrors; len(packageInfo.compiledGoFiles) != 0 || len(errs) != 0 {
+		t.Fatalf("GSX-only inventory = files %v metadata %v, want authoritative empty companion set", packageInfo.compiledGoFiles, errs)
 	}
 	pkg, err := newComponentTargetImporter(module, external).Import("example.com/app/ui")
 	if err != nil {

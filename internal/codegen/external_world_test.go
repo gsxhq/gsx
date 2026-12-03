@@ -423,11 +423,12 @@ func TestExternalWorldRetainsMainModuleConfigDir(t *testing.T) {
 	if len(pkg.compiledGoFiles) != 1 || pkg.compiledGoFiles[0] != mergeFile {
 		t.Fatalf("retained compiled files = %v, want [%s]", pkg.compiledGoFiles, mergeFile)
 	}
-	if pkg.syntaxByFile[mergeFile].file == nil {
+	syntax := pkg.syntax.parsed()
+	if syntax.syntaxByFile[mergeFile].file == nil {
 		t.Fatalf("retained syntax for %s is missing: LSP nav into the merger would fail", mergeFile)
 	}
-	if len(pkg.invariantErrors) != 0 {
-		t.Fatalf("retained merger package is incomplete: %v", pkg.invariantErrors)
+	if len(syntax.invariantErrors) != 0 {
+		t.Fatalf("retained merger package is incomplete: %v", syntax.invariantErrors)
 	}
 	if _, err := m.typeCheckEnvironmentForDir(mergeDir); err != nil {
 		t.Fatalf("type-check environment for the merger dir: %v", err)

@@ -42,11 +42,13 @@ func loadPackages(cfg *packages.Config, patterns ...string) ([]*packages.Package
 	return pkgs, err
 }
 
-// typedLoads, externalPackagesChecked, goFilesParsed: see AnalysisCounters.
+// typedLoads, externalPackagesChecked, goFilesParsed, projectGoFilesParsed:
+// see AnalysisCounters.
 var (
 	typedLoads              atomic.Int64
 	externalPackagesChecked atomic.Int64
 	goFilesParsed           atomic.Int64
+	projectGoFilesParsed    atomic.Int64
 )
 
 // countingParseFile wraps a Config.ParseFile so every parse counts in

@@ -556,8 +556,9 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   body-less, into a process-wide external world (configured packages keep
   checks with bodies), so a cold query checks only its import closure
   (gated: `ExternalPackagesChecked` equals the probe's listed closure at S and
-  2S). Open: cold first query (project syntax is still parsed module-wide;
-  step 3), a `.go` edit through a parse error still reloads, cold
+  2S). Main-module Go syntax is parsed per package on first use (step 3;
+  gated: the cold load parses exactly the probe's main-module closure). Open:
+  a `.go` edit through a parse error in a parsed package still reloads, cold
   workspace/symbol, RSS beyond the step-2 ceiling, analysis that cannot be
   interrupted once running (codegen takes no context), and analyzer state
   that requests share rather than snapshot.
@@ -565,8 +566,9 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
 - [ ] **Lazy world loading** - metadata-only load, body-less external checks,
   lazy project parsing, content keys and retention tiers:
   `docs/superpowers/specs/2026-12-02-lazy-world-loading-design.md` (accepted
-  2026-12-03; steps 1-2 landed: metadata graph, external world with body-less
-  checks; step 3, lazy project parsing, is next).
+  2026-12-03; steps 1-3 landed: metadata graph, external world with body-less
+  checks, lazy project parsing; step 4, the metadata-versus-content split, is
+  next).
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.

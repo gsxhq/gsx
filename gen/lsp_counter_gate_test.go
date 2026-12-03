@@ -22,13 +22,14 @@ import (
 // in-process over the synthetic modules S and 2S and reads gsx/stats counter
 // deltas, never wall-clock time:
 //
-//   - U3 / lazy world step 2: the first open in a module, a .go file in a
-//     Go-only package, starts the module load in the background: one
-//     metadata load, no packages.Load and no typed load, and it type-checks
-//     exactly the external import closure of what it analyzes, which the test
+//   - U3 / lazy world steps 2 and 3: the first open in a module, a .go file
+//     in a Go-only package, starts the module load in the background: one
+//     metadata load, no packages.Load and no typed load. It type-checks
+//     exactly the external import closure of what it analyzes and parses
+//     exactly the Go files of its main-module closure, both of which the test
 //     computes from its own go list of the probe package.
 //   - C1: opening another .go file in a Go-only package performs no
-//     packages.Load, no type-check and no module walk.
+//     packages.Load, no type-check, no Go parse and no module walk.
 //   - C3: definition after a .gsx edit re-analyzes exactly the edited package,
 //     with no load and no module walk.
 //   - C3 for .go: definition after a body edit to a Go-only package re-checks
@@ -79,17 +80,19 @@ func TestLSPCounterGates(t *testing.T) {
 	double := measureFresh("2S")
 
 	want := map[string]map[string]int64{
-		// ExternalPackagesChecked: the closure, checked below.
-		"U3 first open warms the module": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 1, "MetadataLoads": 1, "TypedLoads": 0, "ExternalPackagesChecked": -1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 2},
-		"C1 open Go-only .go":            {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
-		"C3 definition after .gsx edit":  {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
-		"C3 definition after .go edit":   {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		// ExternalPackagesChecked and GoFilesParsed: the closures, checked
+		// below.
+		"U3 first open warms the module": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 1, "MetadataLoads": 1, "TypedLoads": 0, "ExternalPackagesChecked": -1, "ProjectGoFilesParsed": -1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 2},
+		"C1 open Go-only .go":            {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "ProjectGoFilesParsed": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		"C3 definition after .gsx edit":  {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "ProjectGoFilesParsed": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
+		// The swap re-parses the one edited file.
+		"C3 definition after .go edit": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "ProjectGoFilesParsed": 1, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
 		// Not a budget to meet but behavior to keep: the reload is the
 		// authoritative answer to a changed import. What it re-analyzes is
 		// the probe's import closure, which the generator draws differently
 		// at S and 2S, so only the load is gated (-1: not gated). The world
 		// survives it; only the newly imported package can need typing.
-		"definition after .go import edit": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 1, "TypedLoads": 0, "ExternalPackagesChecked": -1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 0},
+		"definition after .go import edit": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 1, "TypedLoads": 0, "ExternalPackagesChecked": -1, "ProjectGoFilesParsed": -1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 0},
 	}
 	// Lazy world step 2: the cold load checks exactly the external closure
 	// of what it analyzed, as the Module counts it and as go list of the
@@ -99,11 +102,19 @@ func TestLSPCounterGates(t *testing.T) {
 		if checked == 0 || checked != measured.ListedClosure || checked != measured.Closure {
 			t.Errorf("%s: the cold load checked %d external packages; want the probe's listed closure %d (the Module counts %d)", preset, checked, measured.ListedClosure, measured.Closure)
 		}
+		parsed := measured.Scenarios["U3 first open warms the module"]["ProjectGoFilesParsed"]
+		if parsed == 0 || parsed != measured.ListedLocalFiles {
+			t.Errorf("%s: the cold load parsed %d main-module Go files; want the files of the probe's listed main-module closure, %d", preset, parsed, measured.ListedLocalFiles)
+		}
+		if measured.ModuleFiles <= measured.ListedLocalFiles {
+			t.Errorf("%s: the module lists %d Go files, the closure %d; want files outside the closure", preset, measured.ModuleFiles, measured.ListedLocalFiles)
+		}
 		if measured.World <= measured.ListedClosure {
 			t.Errorf("%s: the metadata graph holds %d external packages, the closure %d; want externals outside the closure", preset, measured.World, measured.ListedClosure)
 		}
 	}
 	t.Logf("cold-definition external closure / external packages listed: S %d/%d, 2S %d/%d", small.ListedClosure, small.World, double.ListedClosure, double.World)
+	t.Logf("cold-definition main-module Go files parsed / listed: S %d/%d, 2S %d/%d", small.ListedLocalFiles, small.ModuleFiles, double.ListedLocalFiles, double.ModuleFiles)
 	if small.ListedClosure != double.ListedClosure {
 		t.Errorf("cold-definition external closure = %d at S, %d at 2S; want equal", small.ListedClosure, double.ListedClosure)
 	}
@@ -137,10 +148,14 @@ type lspGateMeasure struct {
 	// ListedClosure the external closure of the probe package as go list
 	// reports it; World the external packages in the metadata graph.
 	Closure, ListedClosure, World int64
+	// ListedLocalFiles is the Go files the load parses for the probe's
+	// main-module closure as go list reports it; ModuleFiles the same for
+	// the whole module.
+	ListedLocalFiles, ModuleFiles int64
 }
 
 // lspGateCounters are the counters the gate reads per window.
-var lspGateCounters = []string{"ProjectLoadCalls", "ExternalWorldLoads", "MetadataLoads", "TypedLoads", "ExternalPackagesChecked", "GSXPackagesAnalyzed", "GoPackagesChecked", "DeclarationPackagesChecked", "ModuleWalks"}
+var lspGateCounters = []string{"ProjectLoadCalls", "ExternalWorldLoads", "MetadataLoads", "TypedLoads", "ExternalPackagesChecked", "ProjectGoFilesParsed", "GSXPackagesAnalyzed", "GoPackagesChecked", "DeclarationPackagesChecked", "ModuleWalks"}
 
 func measureLSPCounterGates(t *testing.T, preset string) lspGateMeasure {
 	repoRoot, err := filepath.Abs("..")
@@ -291,7 +306,9 @@ func measureLSPCounterGates(t *testing.T, preset string) lspGateMeasure {
 		}
 		// The warm-up checked the .go probe's package, so the closure at
 		// #3 is the cold-definition closure of that probe.
-		listed, world := listedExternalClosure(t, root, filepath.Dir(filepath.Join(root, filepath.FromSlash(probes.GoOnlyFile))))
+		probeDir := filepath.Dir(filepath.Join(root, filepath.FromSlash(probes.GoOnlyFile)))
+		listed, world := listedExternalClosure(t, root, probeDir)
+		localFiles, moduleFiles := listedLocalFiles(t, root, probeDir)
 		return lspGateMeasure{
 			Scenarios: scenarioCounters{
 				"U3 first open warms the module":   delta(2, 3),
@@ -300,9 +317,11 @@ func measureLSPCounterGates(t *testing.T, preset string) lspGateMeasure {
 				"C3 definition after .go edit":     delta(10, 12),
 				"definition after .go import edit": delta(12, 14),
 			},
-			Closure:       counters(3)["ExternalClosureSize"],
-			ListedClosure: listed,
-			World:         world,
+			Closure:          counters(3)["ExternalClosureSize"],
+			ListedClosure:    listed,
+			World:            world,
+			ListedLocalFiles: localFiles,
+			ModuleFiles:      moduleFiles,
 		}
 	}
 }
@@ -335,6 +354,46 @@ func listedExternalClosure(t *testing.T, root, dir string) (closure, world int64
 	// The probe's gsx dependencies resolve the configured filter package,
 	// gsx/std, the default configuration's only one.
 	return count("./"+filepath.ToSlash(rel), "github.com/gsxhq/gsx/std"), count("./...", "github.com/gsxhq/gsx", "github.com/gsxhq/gsx/std")
+}
+
+// listedLocalFiles counts, with go list, the Go files a load parses for the
+// main-module packages of dir's import closure, and of the whole module: the
+// count computed independently of the Module. It reads the module after
+// listedExternalClosure generated it, so go list sees each gsx package's
+// imports through its .x.go files. The load never sees those: the manifest
+// overlays every paired .x.go with a build-ignored file and gives each gsx
+// package one sentinel file instead, so a gsx package counts its authored Go
+// files plus one.
+func listedLocalFiles(t *testing.T, root, dir string) (closure, module int64) {
+	t.Helper()
+	count := func(pattern string) int64 {
+		cmd := exec.Command("go", "list", "-deps", "-compiled", "-f", "{{if .Module}}{{if .Module.Main}}{{range .CompiledGoFiles}}{{.}} {{end}}\n{{end}}{{end}}", pattern)
+		cmd.Dir = root
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go list %s: %v", pattern, err)
+		}
+		var files int64
+		for line := range strings.Lines(string(out)) {
+			gsx := false
+			for file := range strings.FieldsSeq(line) {
+				if strings.HasSuffix(file, ".x.go") {
+					gsx = true
+				} else {
+					files++
+				}
+			}
+			if gsx {
+				files++
+			}
+		}
+		return files
+	}
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count("./" + filepath.ToSlash(rel)), count("./...")
 }
 
 // otherGoOnlyFile returns a .go file, other than skip, in a directory of the

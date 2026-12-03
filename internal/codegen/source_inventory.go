@@ -16,7 +16,6 @@ import (
 	"sync"
 
 	"github.com/gsxhq/gsx/internal/sourceview"
-	"golang.org/x/tools/go/packages"
 )
 
 // projectSourcePackage is the Go command's active compiled-file selection for
@@ -27,11 +26,11 @@ type projectSourcePackage struct {
 	pkgPath         string
 	name            string
 	compiledGoFiles []string
-	syntaxByFile    map[string]retainedGoSource
-	metadataErrors  []packages.Error
-	invariantErrors []string
-	sizes           types.Sizes
-	goVersion       string
+	// syntax is the package's compiled-file syntax and its read, parse and
+	// cmd/go errors, parsed on first use (project_syntax.go).
+	syntax    *projectSyntaxStore
+	sizes     types.Sizes
+	goVersion string
 }
 
 // retainedGoSource is one hand-written Go file exactly as it entered the
@@ -320,10 +319,19 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 	// or disappearance (go_disk_reload_test.go case 5).
 	excluded := pairedOutputsInDirs(before, dirSet)
 	maps.Copy(excluded, pairedOutputsInDirs(after, dirSet))
+	// Hold each edited package's syntax store from validation to apply, in
+	// dir order (projectSyntaxStore.lock), so a package cannot be parsed
+	// from the old bytes between the two.
+	sort.Strings(canonical)
+	for _, dir := range canonical {
+		if pkg, ok := m.sourcePackages[dir]; ok && pkg.syntax != nil {
+			pkg.syntax.lock()
+			defer pkg.syntax.unlock()
+		}
+	}
 	type syntaxEdit struct {
-		dir    string
-		path   string
-		source retainedGoSource
+		store *projectSyntaxStore
+		swap  projectSyntaxSwap
 	}
 	var edits []syntaxEdit
 	for _, dir := range canonical {
@@ -346,6 +354,11 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 			}
 		}
 		pkg, pkgFound := m.sourcePackages[dir]
+		var syntax projectSyntax
+		parsed := false
+		if pkgFound && pkg.syntax != nil {
+			syntax, parsed = pkg.syntax.stateLocked()
+		}
 		for path, oldSnapshot := range oldFiles {
 			newSnapshot := newFiles[path]
 			if fileSnapshotEquals(oldSnapshot, newSnapshot) {
@@ -363,15 +376,30 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 			if !pkgFound || !sortedContains(pkg.compiledGoFiles, path) {
 				continue
 			}
+			if pkg.syntax == nil {
+				return false
+			}
+			// A package nothing has parsed yet keeps the new bytes, under
+			// their path, for its first parse: that parse is the one a fresh
+			// load would make, since the header cmd/go read is unchanged, and
+			// it reports any parse error in them where a load would.
+			// cmd/go's own errors still refuse, as below.
+			if !parsed {
+				if len(pkg.syntax.listErrors) != 0 {
+					return false
+				}
+				edits = append(edits, syntaxEdit{store: pkg.syntax, swap: projectSyntaxSwap{path: path, content: newSource}})
+				continue
+			}
 			// A prior authoritative load may have published the package with
 			// syntax or metadata errors. Its retained syntax is not a valid
 			// baseline for a warm repair: replacing one file would leave those
 			// errors attached to the package indefinitely. Force cmd/go to
 			// reload the repaired package instead.
-			if len(pkg.metadataErrors) != 0 || len(pkg.invariantErrors) != 0 {
+			if len(syntax.metadataErrors) != 0 || len(syntax.invariantErrors) != 0 {
 				return false
 			}
-			old := pkg.syntaxByFile[path]
+			old := syntax.syntaxByFile[path]
 			if old.file == nil {
 				return false
 			}
@@ -380,22 +408,20 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 			// positions and diagnostics match a fresh load. A parse error would
 			// be a load-time ParseError on the package; leave that to cmd/go.
 			goFilesParsed.Add(1)
+			projectGoFilesParsed.Add(1)
 			newFile, err := parser.ParseFile(m.fset, old.tokenName, newSource, parser.AllErrors|parser.ParseComments)
 			if err != nil {
 				return false
 			}
-			edits = append(edits, syntaxEdit{dir: dir, path: path, source: retainedGoSource{
+			edits = append(edits, syntaxEdit{store: pkg.syntax, swap: projectSyntaxSwap{path: path, retain: retainedGoSource{
 				file:      newFile,
 				tokenName: old.tokenName,
 				hash:      sha256.Sum256(newSource),
-			}})
+			}}})
 		}
 	}
 	for _, edit := range edits {
-		pkg := m.sourcePackages[edit.dir]
-		pkg.syntaxByFile = maps.Clone(pkg.syntaxByFile)
-		pkg.syntaxByFile[edit.path] = edit.source
-		m.sourcePackages[edit.dir] = pkg
+		edit.store.applyLocked(edit.swap)
 	}
 	return true
 }

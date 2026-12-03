@@ -182,7 +182,8 @@ type Options struct {
 // pkgTypes → re-parse into the same fset) accumulates fset entries
 // (token.FileSet is append-only). maybeRebuildFset (called at the start of
 // Package/Generate) bounds this: when project re-parse growth
-// (fset.Base() - fsetBaseline) exceeds fsetRebuildBytes, rebuildFset replaces
+// (fset.Base() - fsetBaseline, less the main-module syntax first parsed since
+// the load) exceeds fsetRebuildBytes, rebuildFset replaces
 // the fset AND drops every project cache holding positions into it TOGETHER,
 // so nothing live holds positions into the discarded fset. It is a
 // project-only reset: the external world and its types survive. The import
@@ -205,6 +206,7 @@ type Module struct {
 	metadata                  *metadataGraph                      // the metadata graph ext serves; published and dropped with ext
 	extClosure                *metadataClosure                    // external closure of the configured packages resolved and every package type-checked since ext was published; guarded by mu
 	sourcePackages            map[string]projectSourcePackage     // abs dir -> authoritative active compiled Go files from the metadata graph
+	projectSyntax             *projectSyntaxSource                // the load's input to every sourcePackages syntax store; nil without a load
 	sourcePackageDirs         map[string]string                   // exact module-local import path -> clean abs dir, built once with sourcePackages
 	sourceGsxDirs             map[string]bool                     // authoritative module-owned dirs containing GSX source; public watch output filter
 	savedSourceManifest       *sourceview.Manifest                // immutable explicitly-refreshed saved bytes/membership beneath overrides
@@ -718,15 +720,24 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		// Main-module syntax is parsed into the Module FileSet, so every
+		// Main-module syntax is parsed lazily, per package, into the Module
+		// FileSet (project_syntax.go), so every
 		// project position lives in m.fset and every external one in the
 		// world's (positionResolver).
-		parsedHashes := newParsedSourceHashes(manifest.ModuleRoot(), manifest.PhysicalRoot())
 		sentinelFiles := make(map[string]bool)
 		for _, path := range manifest.SentinelFiles() {
 			sentinelFiles[path] = true
 		}
-		sourcePackages := graph.parseSourcePackages(fset, packagesOverlay, sentinelFiles, manifest.ModuleRoot(), manifest.PhysicalRoot(), m.opts.ModuleRoot, parsedHashes)
+		projectSyntax := &projectSyntaxSource{
+			fset:          fset,
+			hashes:        newParsedSourceHashes(manifest.ModuleRoot(), manifest.PhysicalRoot()),
+			overlay:       packagesOverlay,
+			manifest:      manifest,
+			excludedFiles: sentinelFiles,
+			moduleRoot:    manifest.ModuleRoot(),
+			physicalRoot:  manifest.PhysicalRoot(),
+		}
+		sourcePackages := graph.projectSourcePackages(projectSyntax, m.opts.ModuleRoot)
 		sourcePackageDirs := make(map[string]string, len(sourcePackages))
 		for dir, sourcePackage := range sourcePackages {
 			sourcePackageDirs[sourcePackage.pkgPath] = dir
@@ -754,6 +765,7 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		m.metadata = graph
 		m.extClosure = newMetadataClosure(graph)
 		m.sourcePackages = sourcePackages
+		m.projectSyntax = projectSyntax
 		m.sourcePackageDirs = sourcePackageDirs
 		m.savedSourceManifest = savedManifest
 		m.sourceManifest = manifest
@@ -1212,12 +1224,14 @@ func (m *Module) rendererTableFor(dir string, filterPkgs []string) (rendererTabl
 }
 
 // maybeRebuildFset rebuilds the FileSet (and ext/pkgTypes/pkgResults) when project re-parse
-// growth since the last load exceeds fsetRebuildBytes. A zero threshold disables it.
+// growth since the last load exceeds fsetRebuildBytes. Main-module syntax parsed
+// for the first time after the load is not growth: the load parsed it eagerly
+// before (project_syntax.go). A zero threshold disables it.
 // Called at the start of Package/Generate (under analysisMu), before applyDirty.
 func (m *Module) maybeRebuildFset() {
 	m.settleGoOverrides()
 	m.mu.Lock()
-	over := m.sourceInventoryDirty || m.fsetRebuildBytes > 0 && m.fset.Base()-m.fsetBaseline > m.fsetRebuildBytes
+	over := m.sourceInventoryDirty || m.fsetRebuildBytes > 0 && m.fset.Base()-m.fsetBaseline-m.projectSyntax.firstParsed() > m.fsetRebuildBytes
 	m.mu.Unlock()
 	if over {
 		m.rebuildFset()
@@ -1247,6 +1261,7 @@ func (m *Module) rebuildFset() {
 	m.externalImportPaths = map[string]bool{}
 	m.externalBackedges = map[string][]string{}
 	m.sourcePackages = map[string]projectSourcePackage{}
+	m.projectSyntax = nil
 	m.sourcePackageDirs = map[string]string{}
 	m.sourceGsxDirs = map[string]bool{}
 	m.sourceManifest = nil
