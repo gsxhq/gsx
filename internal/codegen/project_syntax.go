@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gsxhq/gsx/internal/sourceview"
 	"golang.org/x/tools/go/packages"
@@ -44,6 +45,10 @@ type projectSyntaxSource struct {
 	excludedFiles map[string]bool
 	moduleRoot    string
 	physicalRoot  string
+	// firstParseBytes is the FileSet space the packages' first parses
+	// took: the Module's growth budget (maybeRebuildFset) counts re-parses
+	// since the load, and a first parse is part of the load, done late.
+	firstParseBytes atomic.Int64
 }
 
 // projectSyntaxStore is one package's lazily filled syntax store. The first
@@ -115,6 +120,9 @@ func (s *projectSyntaxStore) parseLocked() projectSyntax {
 					results[i].errs = parseErrors(err)
 					continue
 				}
+				// parser.ParseFile adds the file to the FileSet with its
+				// source's length, which advances Base by that plus one.
+				src.firstParseBytes.Add(int64(len(content)) + 1)
 				file, err := src.hashes.parseFile(src.fset, filename, content)
 				results[i].file = file
 				if err != nil {
@@ -230,4 +238,12 @@ func (s *projectSyntaxStore) applyLocked(swap projectSyntaxSwap) {
 		s.pending = map[string][]byte{}
 	}
 	s.pending[swap.path] = swap.content
+}
+
+// firstParsed is the FileSet space first parses have taken; 0 without a load.
+func (src *projectSyntaxSource) firstParsed() int {
+	if src == nil {
+		return 0
+	}
+	return int(src.firstParseBytes.Load())
 }

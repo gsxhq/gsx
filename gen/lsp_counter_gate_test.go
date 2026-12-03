@@ -376,7 +376,7 @@ func listedLocalFiles(t *testing.T, root, dir string) (closure, module int64) {
 		var files int64
 		for line := range strings.Lines(string(out)) {
 			gsx := false
-			for _, file := range strings.Fields(line) {
+			for file := range strings.FieldsSeq(line) {
 				if strings.HasSuffix(file, ".x.go") {
 					gsx = true
 				} else {

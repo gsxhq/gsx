@@ -27,8 +27,9 @@ type AnalysisCounters struct {
 	// re-check of a configured package with bodies is not a new package).
 	ExternalPackagesChecked int64
 	// GoFilesParsed counts whole .go files parsed from disk or a buffer: by
-	// loads, in-place syntax swaps, and direct declaration reads. Skeletons,
-	// snippets and import-only or package-clause-only scans are not counted.
+	// loads, the external world, the main-module syntax store, in-place syntax
+	// swaps, and direct declaration reads. Skeletons, snippets and
+	// import-only or package-clause-only scans are not counted.
 	GoFilesParsed int64
 	// ProjectGoFilesParsed is the part of GoFilesParsed that parsed
 	// main-module syntax for a Module's lazy store: a package's compiled

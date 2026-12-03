@@ -66,6 +66,12 @@ func TestLazyProjectSyntax(t *testing.T) {
 	if got := Counters().ProjectGoFilesParsed - before; got != 3 {
 		t.Errorf("Package(page) parsed %d main-module files; want 3 (page's sentinel, model's two)", got)
 	}
+	// The fset growth budget (maybeRebuildFset) does not count first parses:
+	// exactly the FileSet space of those three files is credited.
+	modelBytes := len("package model\n\ntype Label string\n\nfunc Format(l Label) string { return string(l) }\n") + len("package model\n\nfunc More() string { return \"more\" }\n")
+	if got, want := m.projectSyntax.firstParsed(), modelBytes+len("package page\n")+3; got != want {
+		t.Errorf("first parses credited %d bytes of FileSet growth; want %d", got, want)
+	}
 	for _, name := range []string{"cold", "edited", "broken"} {
 		if parsed(name) {
 			t.Errorf("%s was parsed though nothing reached it", name)
@@ -105,8 +111,12 @@ func TestLazyProjectSyntax(t *testing.T) {
 	if err := os.WriteFile(coldGo, []byte("package cold\n\nfunc Cold() string { return \"unrefreshed\" }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	base, credited := m.fset.Base(), m.projectSyntax.firstParsed()
 	if got := store("cold").parsed().syntaxByFile[coldGo].hash; got != sha256.Sum256(saved) {
 		t.Errorf("cold.go was parsed from bytes other than the load's")
+	}
+	if grew, credit := m.fset.Base()-base, m.projectSyntax.firstParsed()-credited; grew != credit || grew == 0 {
+		t.Errorf("a first parse grew the FileSet by %d and was credited %d; want equal", grew, credit)
 	}
 
 	// A swap on a package nothing parsed records the bytes and parses
