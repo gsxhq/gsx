@@ -40,6 +40,7 @@ func parseHandwrittenGoFiles(dir string) []*goast.File {
 			strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, ".x.go") {
 			continue
 		}
+		goFilesParsed.Add(1)
 		file, parseErr := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
 		if parseErr == nil && file != nil {
 			files = append(files, file)

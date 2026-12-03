@@ -3,6 +3,7 @@ package codegen
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -161,6 +162,13 @@ func typedLoadRoots(m *Module, manifest *sourceview.Manifest) []string {
 	return append(roots, manifest.LoadRoots()...)
 }
 
+// sourceManifestForTest is the manifest the Module's world was loaded under.
+func (m *Module) sourceManifestForTest() *sourceview.Manifest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sourceManifest
+}
+
 func nonNil(m map[string][]string) map[string][]string {
 	if m == nil {
 		return map[string][]string{}
@@ -189,4 +197,30 @@ func setDifference(got, want []string) string {
 		}
 	}
 	return fmt.Sprintf("only metadata %v; only typed %v", onlyGot, onlyWant)
+}
+
+// TestMetadataParityUnresolvedEmbed pins that the metadata query lists only
+// fields the typed load lists: an EmbedFiles request makes cmd/go resolve
+// embed patterns, so a pattern matching nothing (a //go:embed all:dist before
+// the first front-end build) would be an error only the metadata graph saw.
+// The parity hook in TestMain is the assertion; this test publishes the world.
+func TestMetadataParityUnresolvedEmbed(t *testing.T) {
+	root := t.TempDir()
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "go.mod", "module example.com/app\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n\nreplace github.com/gsxhq/gsx => "+repoRoot+"\n")
+	writeFile(t, filepath.Join(root, "assets"), "assets.go", "package assets\n\nimport \"embed\"\n\n//go:embed all:dist\nvar Dist embed.FS\n")
+	writeFile(t, filepath.Join(root, "page"), "page.gsx", "package page\n\ncomponent Page() { <p>page</p> }\n")
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Package(filepath.Join(root, "page")); err != nil {
+		t.Fatal(err)
+	}
+	if diffs := metadataParityDiffs(m, m.sourceManifestForTest()); len(diffs) > 0 {
+		t.Fatalf("metadata graph disagrees with the typed load:\n%s", strings.Join(diffs, "\n"))
+	}
 }
