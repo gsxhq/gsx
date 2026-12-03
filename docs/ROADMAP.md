@@ -555,6 +555,10 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   (codegen takes no context), and analyzer state that requests share rather
   than snapshot.
 
+- [ ] **Lazy world loading** - metadata-only load, body-less external checks,
+  lazy project parsing, content keys and retention tiers:
+  `docs/superpowers/specs/2026-12-02-lazy-world-loading-design.md` (accepted
+  2026-12-03; step 1, the metadata graph and closure counters, is next).
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.
