@@ -91,16 +91,14 @@ func (manifest *Manifest) prefetchGoFiles(input GraphWitnessInput) map[string]pr
 	var wg sync.WaitGroup
 	work := make(chan string)
 	for range min(runtime.GOMAXPROCS(0), max(len(keys), 1)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for key := range work {
 				source, err := os.ReadFile(filepath.Join(manifest.physicalRoot, filepath.FromSlash(key)))
 				mu.Lock()
 				out[key] = prefetchedFile{source: source, err: err}
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	for _, key := range keys {
 		work <- key
