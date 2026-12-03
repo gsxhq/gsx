@@ -36,6 +36,7 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 		"TypedLoads":                 c.TypedLoads,
 		"ExternalPackagesChecked":    c.ExternalPackagesChecked,
 		"GoFilesParsed":              c.GoFilesParsed,
+		"ProjectGoFilesParsed":       c.ProjectGoFilesParsed,
 		"GSXPackagesAnalyzed":        int64(w.GSXAnalyses),
 		"IndexedPackageAnalyses":     int64(w.PackageAnalyses),
 		"GoPackagesChecked":          int64(w.GoPackageAnalyses),

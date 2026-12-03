@@ -718,15 +718,23 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		// Main-module syntax is parsed into the Module FileSet, so every
+		// Main-module syntax is parsed lazily, per package, into the Module
+		// FileSet (project_syntax.go), so every
 		// project position lives in m.fset and every external one in the
 		// world's (positionResolver).
-		parsedHashes := newParsedSourceHashes(manifest.ModuleRoot(), manifest.PhysicalRoot())
 		sentinelFiles := make(map[string]bool)
 		for _, path := range manifest.SentinelFiles() {
 			sentinelFiles[path] = true
 		}
-		sourcePackages := graph.parseSourcePackages(fset, packagesOverlay, sentinelFiles, manifest.ModuleRoot(), manifest.PhysicalRoot(), m.opts.ModuleRoot, parsedHashes)
+		sourcePackages := graph.projectSourcePackages(&projectSyntaxSource{
+			fset:          fset,
+			hashes:        newParsedSourceHashes(manifest.ModuleRoot(), manifest.PhysicalRoot()),
+			overlay:       packagesOverlay,
+			manifest:      manifest,
+			excludedFiles: sentinelFiles,
+			moduleRoot:    manifest.ModuleRoot(),
+			physicalRoot:  manifest.PhysicalRoot(),
+		}, m.opts.ModuleRoot)
 		sourcePackageDirs := make(map[string]string, len(sourcePackages))
 		for dir, sourcePackage := range sourcePackages {
 			sourcePackageDirs[sourcePackage.pkgPath] = dir

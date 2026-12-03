@@ -87,7 +87,7 @@ func (m *Module) shippingImportDirs(dir string) []string {
 	case ready && !found:
 		return nil
 	case ready && !gsxSource:
-		for _, retained := range source.syntaxByFile {
+		for _, retained := range source.syntax.parsed().syntaxByFile {
 			filePaths, ok := parsedImportPaths(retained.file)
 			if ok {
 				paths = append(paths, filePaths...)

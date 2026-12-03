@@ -30,6 +30,10 @@ type AnalysisCounters struct {
 	// loads, in-place syntax swaps, and direct declaration reads. Skeletons,
 	// snippets and import-only or package-clause-only scans are not counted.
 	GoFilesParsed int64
+	// ProjectGoFilesParsed is the part of GoFilesParsed that parsed
+	// main-module syntax for a Module's lazy store: a package's compiled
+	// files on its first use (project_syntax.go), and in-place swaps.
+	ProjectGoFilesParsed int64
 }
 
 // Counters returns the current process-wide analysis counters.
@@ -43,6 +47,7 @@ func Counters() AnalysisCounters {
 		TypedLoads:              typedLoads.Load(),
 		ExternalPackagesChecked: externalPackagesChecked.Load(),
 		GoFilesParsed:           goFilesParsed.Load(),
+		ProjectGoFilesParsed:    projectGoFilesParsed.Load(),
 	}
 }
 

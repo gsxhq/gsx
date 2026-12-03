@@ -2,16 +2,12 @@ package codegen
 
 import (
 	"fmt"
-	goast "go/ast"
 	"go/scanner"
-	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/gsxhq/gsx/internal/sourceview"
@@ -21,7 +17,8 @@ import (
 // The metadata graph is the Module's load
 // (docs/superpowers/specs/2026-12-02-lazy-world-loading-design.md, 3.1):
 // cmd/go's package selection for the Module's load patterns, with no syntax
-// and no types. Main-module syntax is parsed from it (parseSourcePackages) and
+// and no types. Main-module syntax is parsed from it per package on first use
+// (projectSourcePackages, project_syntax.go) and
 // external packages are typed from it on demand (external_world.go).
 
 // metadataGraphQuery is the go list invocation of the Module's metadata
@@ -190,109 +187,29 @@ func (g *metadataGraph) sourcePackages(excludedFiles map[string]bool, moduleRoot
 	return out
 }
 
-// parseSourcePackages returns the main-module source packages, their
-// compiled files parsed into fset as go/packages parses a source package
-// (packages.go, x/tools v0.52.0): content from overlay, else disk; parse
-// errors after cmd/go's, in file order; a file that cannot be read is an
-// error and no syntax. Files run through hashes, which records the parsed
-// bytes' digest beside the syntax. excludedFiles (the manifest's sentinels)
-// are parsed but not retained.
-func (g *metadataGraph) parseSourcePackages(fset *token.FileSet, overlay map[string][]byte, excludedFiles map[string]bool, moduleRoot, physicalRoot, loadDir string, hashes *parsedSourceHashes) map[string]projectSourcePackage {
-	metadata := g.sourcePackages(excludedFiles, moduleRoot, physicalRoot, loadDir)
-	type parsed struct {
-		file *goast.File
-		errs []packages.Error
-	}
-	type job struct {
-		filename string
-		out      *parsed
-	}
-	files := make(map[string][]string, len(metadata))
-	results := make(map[string][]parsed, len(metadata))
-	var jobs []job
-	for dir, source := range metadata {
-		names := compiledGoFiles(g.packages[source.pkgPath], loadDir)
-		files[dir] = names
-		results[dir] = make([]parsed, len(names))
-		for i, name := range names {
-			jobs = append(jobs, job{filename: name, out: &results[dir][i]})
-		}
-	}
-	work := make(chan job)
-	var wg sync.WaitGroup
-	for range min(runtime.GOMAXPROCS(0), max(len(jobs), 1)) {
-		wg.Go(func() {
-			for j := range work {
-				goFilesParsed.Add(1)
-				src, ok := overlay[j.filename]
-				if !ok {
-					var err error
-					if src, err = os.ReadFile(j.filename); err != nil {
-						j.out.errs = parseErrors(err)
-						continue
-					}
-				}
-				file, err := hashes.parseFile(fset, j.filename, src)
-				j.out.file = file
-				if err != nil {
-					j.out.errs = parseErrors(err)
-				}
-			}
-		})
-	}
-	for _, j := range jobs {
-		work <- j
-	}
-	close(work)
-	wg.Wait()
-
+// projectSourcePackages returns the main-module source packages with their
+// syntax not yet parsed: each package's store parses its compiled files on
+// first use into src's FileSet, as go/packages parses a source package
+// (packages.go, x/tools v0.52.0): parse errors after cmd/go's, in file order;
+// a file that cannot be read is an error and no syntax. Files run through
+// src.hashes, which records the parsed bytes' digest beside the syntax.
+// src.excludedFiles (the manifest's sentinels) are parsed but not retained.
+func (g *metadataGraph) projectSourcePackages(src *projectSyntaxSource, loadDir string) map[string]projectSourcePackage {
+	metadata := g.sourcePackages(src.excludedFiles, src.moduleRoot, src.physicalRoot, loadDir)
 	out := make(map[string]projectSourcePackage, len(metadata))
 	for dir, source := range metadata {
-		metadataErrors := append([]packages.Error(nil), source.listErrors...)
-		syntaxByFile := make(map[string]retainedGoSource, len(files[dir]))
-		for i, filename := range files[dir] {
-			result := results[dir][i]
-			metadataErrors = append(metadataErrors, result.errs...)
-			if result.file == nil {
-				continue
-			}
-			// tokenName is the name the parser stamped on this file's
-			// token.File: the path cmd/go listed, and the key the parse-time
-			// hash was recorded under. It is retained so a later consumer can
-			// prove a token.Pos still resolves to THIS file (an fset rebuild
-			// reassigns position ranges; a retained AST left behind by one
-			// would otherwise resolve into a different file's offsets).
-			tokenName := filepath.Clean(filename)
-			path := tokenName
-			if logical, ok := logicalProjectPath(path, moduleRoot, physicalRoot); ok {
-				path = logical
-			}
-			if excludedFiles[path] {
-				continue
-			}
-			retained := retainedGoSource{file: result.file, tokenName: tokenName}
-			if sum, ok := hashes.lookup(tokenName); ok {
-				retained.hash = sum
-			}
-			syntaxByFile[path] = retained
-		}
-		var invariantErrors []string
-		if len(metadataErrors) == 0 {
-			for _, path := range source.compiledGoFiles {
-				if syntaxByFile[path].file == nil {
-					invariantErrors = append(invariantErrors, "loaded syntax is missing for "+path)
-				}
-			}
-		}
 		out[dir] = projectSourcePackage{
 			pkgPath:         source.pkgPath,
 			name:            source.name,
 			compiledGoFiles: source.compiledGoFiles,
-			syntaxByFile:    syntaxByFile,
-			metadataErrors:  metadataErrors,
-			invariantErrors: invariantErrors,
-			sizes:           g.sizes,
-			goVersion:       source.goVersion,
+			syntax: &projectSyntaxStore{
+				source:          src,
+				filenames:       compiledGoFiles(g.packages[source.pkgPath], loadDir),
+				compiledGoFiles: source.compiledGoFiles,
+				listErrors:      source.listErrors,
+			},
+			sizes:     g.sizes,
+			goVersion: source.goVersion,
 		}
 	}
 	return out

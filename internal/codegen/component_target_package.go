@@ -181,15 +181,16 @@ func (m *Module) companionGoSources(dir string, gsxFiles map[string]*gsxast.File
 	if !found {
 		return nil, nil, nil
 	}
-	if len(packageInfo.metadataErrors) != 0 {
-		messages := make([]string, 0, len(packageInfo.metadataErrors))
-		for _, loadErr := range packageInfo.metadataErrors {
+	syntax := packageInfo.syntax.parsed()
+	if len(syntax.metadataErrors) != 0 {
+		messages := make([]string, 0, len(syntax.metadataErrors))
+		for _, loadErr := range syntax.metadataErrors {
 			messages = append(messages, loadErr.Error())
 		}
 		return nil, nil, fmt.Errorf("codegen: cannot determine active companion Go files in %s: %s", dir, strings.Join(messages, "; "))
 	}
-	if len(packageInfo.invariantErrors) != 0 {
-		return nil, nil, fmt.Errorf("codegen: incomplete active companion syntax inventory in %s: %s", dir, strings.Join(packageInfo.invariantErrors, "; "))
+	if len(syntax.invariantErrors) != 0 {
+		return nil, nil, fmt.Errorf("codegen: incomplete active companion syntax inventory in %s: %s", dir, strings.Join(syntax.invariantErrors, "; "))
 	}
 	var files []companionGoFile
 	var imports []string
@@ -197,7 +198,7 @@ func (m *Module) companionGoSources(dir string, gsxFiles map[string]*gsxast.File
 		if paired[path] {
 			continue
 		}
-		retained := packageInfo.syntaxByFile[path]
+		retained := syntax.syntaxByFile[path]
 		file := retained.file
 		if file == nil {
 			return nil, nil, fmt.Errorf("codegen: active companion syntax missing for %s", path)

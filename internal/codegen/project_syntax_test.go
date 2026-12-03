@@ -1,0 +1,171 @@
+package codegen
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"golang.org/x/tools/go/packages"
+)
+
+// TestLazyProjectSyntax pins the lazy main-module syntax store
+// (project_syntax.go) on one Module:
+//
+//   - analysis parses exactly the packages it reaches, each once;
+//   - a package's read, parse and cmd/go errors, parsed late, are
+//     go/packages' errors for that package, in its order;
+//   - a file never parsed reads the bytes the load saw, not a later disk
+//     write nothing refreshed;
+//   - an in-place swap on a package nothing parsed records the new bytes:
+//     no reload, no parse, and the first parse reads and hashes them, a parse
+//     error included, as a fresh Module does.
+func TestLazyProjectSyntax(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping module-load test in -short mode")
+	}
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module example.com/app\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n\nreplace github.com/gsxhq/gsx => "+repoRoot(t)+"\n")
+	writeFile(t, root, "model/model.go", "package model\n\ntype Label string\n\nfunc Format(l Label) string { return string(l) }\n")
+	writeFile(t, root, "model/more.go", "package model\n\nfunc More() string { return \"more\" }\n")
+	writeFile(t, root, "page/page.gsx", "package page\n\nimport \"example.com/app/model\"\n\ncomponent Page(label model.Label) { <p>{model.Format(label)}</p> }\n")
+	writeFile(t, root, "cold/cold.go", "package cold\n\nfunc Cold() string { return \"cold\" }\n")
+	writeFile(t, root, "edited/edited.go", "package edited\n\nfunc Edited() string { return \"saved\" }\n")
+	writeFile(t, root, "broken/a.go", "package broken\n\nfunc A( {\n")
+	writeFile(t, root, "broken/b.go", "package broken\n\nimport \"example.com/app/missing\"\n\nvar _ = missing.X\n\nfunc B() int { return 1 }}\n")
+	writeFile(t, root, "broken/c.go", "package other\n\nfunc C() {}\n")
+	dir := func(name string) string { return filepath.Join(root, name) }
+
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := func(name string) *projectSyntaxStore {
+		t.Helper()
+		pkg, found, ready := m.targetSourcePackage(dir(name))
+		if !found || !ready || pkg.syntax == nil {
+			t.Fatalf("%s: no source package (found %v, ready %v)", name, found, ready)
+		}
+		return pkg.syntax
+	}
+	parsed := func(name string) bool {
+		s := store(name)
+		s.lock()
+		defer s.unlock()
+		_, done := s.stateLocked()
+		return done
+	}
+
+	// Analysis parses what it reaches: page's sentinel and model's two files.
+	before := Counters().ProjectGoFilesParsed
+	if _, err := m.Package(dir("page")); err != nil {
+		t.Fatal(err)
+	}
+	if got := Counters().ProjectGoFilesParsed - before; got != 3 {
+		t.Errorf("Package(page) parsed %d main-module files; want 3 (page's sentinel, model's two)", got)
+	}
+	for _, name := range []string{"cold", "edited", "broken"} {
+		if parsed(name) {
+			t.Errorf("%s was parsed though nothing reached it", name)
+		}
+	}
+	before = Counters().ProjectGoFilesParsed
+	if _, err := m.Package(dir("page")); err != nil {
+		t.Fatal(err)
+	}
+	store("model").parsed()
+	if got := Counters().ProjectGoFilesParsed - before; got != 0 {
+		t.Errorf("reusing parsed packages parsed %d files; want 0", got)
+	}
+
+	// Errors parsed late are go/packages' errors for the package, in order.
+	lazyErrors := store("broken").parsed().metadataErrors
+	loaded, err := packages.Load(&packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedSyntax,
+		Dir:  root,
+	}, "./broken")
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("packages.Load ./broken: %v (%d packages)", err, len(loaded))
+	}
+	if !reflect.DeepEqual(lazyErrors, loaded[0].Errors) {
+		t.Errorf("lazily parsed errors differ from go/packages'\nlazy: %s\ngo/packages: %s", formatErrors(lazyErrors), formatErrors(loaded[0].Errors))
+	}
+	if len(lazyErrors) < 3 {
+		t.Errorf("broken reports %d errors; want cmd/go's and both files' parse errors: %s", len(lazyErrors), formatErrors(lazyErrors))
+	}
+
+	// A disk write nothing refreshed does not reach a file never parsed.
+	coldGo := filepath.Join(dir("cold"), "cold.go")
+	saved, err := os.ReadFile(coldGo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(coldGo, []byte("package cold\n\nfunc Cold() string { return \"unrefreshed\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := store("cold").parsed().syntaxByFile[coldGo].hash; got != sha256.Sum256(saved) {
+		t.Errorf("cold.go was parsed from bytes other than the load's")
+	}
+
+	// A swap on a package nothing parsed records the bytes and parses
+	// nothing; the first parse reads them.
+	editedGo := filepath.Join(dir("edited"), "edited.go")
+	loads := m.externalLoads()
+	for i, src := range []string{
+		"package edited\n\nfunc Edited() string { return \"buffer\" }\n",
+		"package edited\n\nfunc Edited() string { return \n",
+	} {
+		before = Counters().ProjectGoFilesParsed
+		m.SetOverride(editedGo, []byte(src))
+		if _, err := m.Package(dir("page")); err != nil { // settles the override
+			t.Fatal(err)
+		}
+		if got := Counters().ProjectGoFilesParsed - before; got != 0 {
+			t.Errorf("edit %d: the swap of a file never parsed parsed %d files; want 0", i, got)
+		}
+		if got := m.externalLoads() - loads; got != 0 {
+			t.Fatalf("edit %d: the swap reloaded %d times; want 0", i, got)
+		}
+		if parsed("edited") {
+			t.Fatalf("edit %d: the swap parsed the package", i)
+		}
+		s := store("edited")
+		s.lock()
+		pending, ok := s.pending[editedGo]
+		s.unlock()
+		if !ok || string(pending) != src {
+			t.Fatalf("edit %d: the swap recorded %q; want the buffer", i, pending)
+		}
+	}
+	warmSyntax := store("edited").parsed()
+
+	fresh, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.SetOverride(editedGo, []byte("package edited\n\nfunc Edited() string { return \n"))
+	if _, err := fresh.externalImporter(); err != nil {
+		t.Fatal(err)
+	}
+	freshPkg, found, _ := fresh.targetSourcePackage(dir("edited"))
+	if !found {
+		t.Fatal("fresh Module has no edited package")
+	}
+	freshSyntax := freshPkg.syntax.parsed()
+	if !reflect.DeepEqual(warmSyntax.metadataErrors, freshSyntax.metadataErrors) || len(warmSyntax.metadataErrors) == 0 {
+		t.Errorf("errors after the swap differ from a fresh Module's\nwarm: %s\nfresh: %s", formatErrors(warmSyntax.metadataErrors), formatErrors(freshSyntax.metadataErrors))
+	}
+	if warm, fresh := warmSyntax.syntaxByFile[editedGo].hash, freshSyntax.syntaxByFile[editedGo].hash; warm != fresh || warm != sha256.Sum256([]byte("package edited\n\nfunc Edited() string { return \n")) {
+		t.Errorf("hash after the swap = %x, fresh %x; want the buffer's", warm, fresh)
+	}
+}
+
+func formatErrors(errs []packages.Error) string {
+	out := ""
+	for _, err := range errs {
+		out += fmt.Sprintf("\n  %d %s: %s", err.Kind, err.Pos, err.Msg)
+	}
+	return out
+}
