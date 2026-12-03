@@ -1,6 +1,6 @@
 # Lazy world loading
 
-Status: accepted 2026-12-03 (decisions in section 6); steps 1 and 2 landed (step 2 notes at the end of section 5), step 3 is next. Step 3 of the LSP performance plan (`2026-12-02-lsp-performance-criteria.md`, lesson 1). No number below is measured unless it cites section 8 of that spec; the rest are estimates that step 1 replaces with counters.
+Status: accepted 2026-12-03 (decisions in section 6); steps 1–3 landed (notes at the end of section 5), step 4 is next. Step 3 of the LSP performance plan (`2026-12-02-lsp-performance-criteria.md`, lesson 1). No number below is measured unless it cites section 8 of that spec; the rest are estimates that step 1 replaces with counters.
 
 ## 1. Goal and non-goals
 
@@ -147,6 +147,11 @@ Each step ships alone. Byte-identity for every step: `go test ./internal/corpus 
 **Step 2 as built.** Two choices go beyond the text above; neither changes a decision.
 - World entries are keyed by a recursive package key (3.6's shape: metadata, compiled files, Go version, dependencies' keys) rather than by import path alone. The world's own identity is as in 3.5; the key makes an entry impossible to bind to dependencies of other content, which a path key would only avoid by the origin hash. Contents under the module cache, the build cache and a release GOROOT are fixed by the key; other files are stamped.
 - Decision 2 needed the graph cache check itself to accept open buffers: a manifest with overrides stays witnessable (the witness already reads overlaid headers and embed lines; an overlay entry in a directory no listing describes is unwitnessable), and the graph key leaves authored Go buffers' bytes to the witness.
+
+**Step 3 as built.** Three choices go beyond 3.2 and 3.7; none changes a decision.
+- A never-parsed file's bytes come from the load's manifest snapshot, not from a disk read at first use. The manifest already holds every authored Go file's bytes as the load saw them, so a late parse cannot read a file written after the load (a generated `.x.go`, an edit not yet refreshed). Compiled files outside the module, cmd/go's cgo outputs in the build cache, are read at load, since a cache trim could remove them before first use.
+- A swap on a package nothing has parsed records the new bytes and does not parse them, so a parse error in them is reported by the package's first parse, as a fresh load reports it, instead of forcing a reload. cmd/go's errors on the package still refuse the swap.
+- `ProjectGoFilesParsed` is the gated counter: `GoFilesParsed` also counts the external world's parses since step 2. First parses after the load do not spend the FileSet growth budget, which counts re-parses.
 
 ## 6. Risks and open decisions
 
