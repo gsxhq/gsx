@@ -151,6 +151,7 @@ Each step ships alone. Byte-identity for every step: `go test ./internal/corpus 
 **Step 3 as built.** Three choices go beyond 3.2 and 3.7; none changes a decision.
 - A never-parsed file's bytes come from the load's manifest snapshot, not from a disk read at first use. The manifest already holds every authored Go file's bytes as the load saw them, so a late parse cannot read a file written after the load (a generated `.x.go`, an edit not yet refreshed). Compiled files outside the module, cmd/go's cgo outputs in the build cache, are read at load, since a cache trim could remove them before first use.
 - A swap on a package nothing has parsed records the new bytes and does not parse them, so a parse error in them is reported by the package's first parse, as a fresh load reports it, instead of forcing a reload. cmd/go's errors on the package still refuse the swap.
+- Measured on eos-shape (10 fresh processes per scenario, p50): cold definition `.go` → `.gsx` 1.65 s and `.gsx` → `.gsx` 2.35 s with the graph cache warm (2.94 s and 3.74 s off), against step 2's 1.72 s and 2.53 s in the same session; first diagnostics 2.37 s. Go files parsed 6,952 → 2,697 and 8,208 → 4,374; the rest is the external closure. The cold-session C8 ceiling (decision 5) is now **564 MB**, from 878 MB.
 - `ProjectGoFilesParsed` is the gated counter: `GoFilesParsed` also counts the external world's parses since step 2. First parses after the load do not spend the FileSet growth budget, which counts re-parses.
 
 ## 6. Risks and open decisions
