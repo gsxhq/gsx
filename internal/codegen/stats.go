@@ -13,6 +13,21 @@ type AnalysisCounters struct {
 	SharedWorldLoads             int64
 	SharedWorldHits              int64
 	SharedWorldCoverageFallbacks int64
+	// MetadataLoads counts metadata-only package graph acquisitions (the
+	// lazy-world graph, ListMetadataGraph or a MetadataGraphSource), cache
+	// hits included; MetadataCacheHits counts those served without go list.
+	MetadataLoads     int64
+	MetadataCacheHits int64
+	// TypedLoads counts packages.Load calls that type-check (NeedTypes).
+	TypedLoads int64
+	// ExternalPackagesChecked counts the non-main-module packages those
+	// loads type-checked from source (not from export data), summed over
+	// loads.
+	ExternalPackagesChecked int64
+	// GoFilesParsed counts whole .go files parsed from disk or a buffer: by
+	// loads, in-place syntax swaps, and direct declaration reads. Skeletons,
+	// snippets and import-only or package-clause-only scans are not counted.
+	GoFilesParsed int64
 }
 
 // Counters returns the current process-wide analysis counters.
@@ -22,6 +37,11 @@ func Counters() AnalysisCounters {
 		SharedWorldLoads:             SharedWorldLoads(),
 		SharedWorldHits:              SharedWorldHits(),
 		SharedWorldCoverageFallbacks: SharedWorldCoverageFallbacks(),
+		MetadataLoads:                metadataLoads.Load(),
+		MetadataCacheHits:            metadataCacheHits.Load(),
+		TypedLoads:                   typedLoads.Load(),
+		ExternalPackagesChecked:      externalPackagesChecked.Load(),
+		GoFilesParsed:                goFilesParsed.Load(),
 	}
 }
 

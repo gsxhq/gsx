@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -33,7 +34,10 @@ type ModuleMetadata struct {
 // Its fields are exported because encoding/json fills the `go list -json`
 // schema directly.
 type PackageMetadata struct {
-	ImportPath      string
+	ImportPath string
+	// Name is the package clause name. Empty in graphs listed without it
+	// (the generate graph query does not need it).
+	Name            string
 	Dir             string
 	Imports         []string
 	Deps            []string
@@ -45,6 +49,31 @@ type PackageMetadata struct {
 	EmbedFiles []string
 	Standard   bool
 	Module     *ModuleMetadata
+	// Error and DepsErrors are cmd/go's per-package errors, present only in
+	// graphs listed with -e (the Module metadata query).
+	Error      *PackageError
+	DepsErrors []*PackageError
+	// ImporterErrors are errors cmd/go reported on a duplicate, erroneous
+	// variant of a package this one imports, attributed to this importer as
+	// go/packages attributes them (golang.org/issue/36188; see DecodeGraph).
+	ImporterErrors []*PackageError `json:",omitempty"`
+}
+
+// PackageError is cmd/go's `go list -json` package error.
+type PackageError struct {
+	ImportStack []string
+	Pos         string
+	Err         string
+}
+
+// HasErrors reports whether any package of graph carries a cmd/go error.
+func (graph Graph) HasErrors() bool {
+	for _, metadata := range graph {
+		if metadata.Error != nil || len(metadata.DepsErrors) > 0 || len(metadata.ImporterErrors) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Graph is an import-path-indexed cmd/go package selection.
@@ -52,14 +81,22 @@ type Graph map[string]PackageMetadata
 
 // DecodeGraph decodes the concatenated JSON objects emitted by `go list
 // -deps -json -compiled`.
+//
+// With -e, cmd/go can list one import path twice: an invalid import (of a
+// main package, say) yields an erroneous variant beside the real package.
+// DecodeGraph resolves it as go/packages does (golist.go, x/tools v0.52.0):
+// the first error-free variant wins, and the error of an earlier erroneous
+// variant is attributed to its importer when it is an import-site error. Without
+// -e such a listing fails in cmd/go, so this only matters for -e queries.
 func DecodeGraph(reader io.Reader) (Graph, error) {
 	graph := make(Graph)
+	importerErrors := map[string][]*PackageError{}
 	decoder := json.NewDecoder(reader)
 	for {
 		var metadata PackageMetadata
 		err := decoder.Decode(&metadata)
 		if err == io.EOF {
-			return graph, nil
+			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("sourceview: decode Go package graph: %w", err)
@@ -67,8 +104,64 @@ func DecodeGraph(reader io.Reader) (Graph, error) {
 		if metadata.ImportPath == "" {
 			return nil, fmt.Errorf("sourceview: Go package graph contains an empty import path")
 		}
+		if old, found := graph[metadata.ImportPath]; found {
+			if old.Error == nil && metadata.Error == nil {
+				if !reflect.DeepEqual(old, metadata) {
+					return nil, fmt.Errorf("sourceview: go list gives conflicting information for package %v", metadata.ImportPath)
+				}
+				continue
+			}
+			if old.Error != nil {
+				importer, attributed, err := importSiteErrorImporter(old)
+				if err != nil {
+					return nil, err
+				}
+				if attributed {
+					importerErrors[importer] = append(importerErrors[importer], old.Error)
+				}
+			}
+			if old.Error == nil {
+				continue
+			}
+		}
 		graph[metadata.ImportPath] = metadata
 	}
+	for importer, errs := range importerErrors {
+		if metadata, ok := graph[importer]; ok {
+			metadata.ImporterErrors = append(metadata.ImporterErrors, errs...)
+			graph[importer] = metadata
+		}
+	}
+	return graph, nil
+}
+
+// importSiteErrorImporter returns the importer an erroneous duplicate
+// variant's error belongs to, when the error is one go/packages moves to the
+// importer: an import of a non-importable package, or a disallowed use of an
+// internal package.
+func importSiteErrorImporter(variant PackageMetadata) (string, bool, error) {
+	var kind string
+	switch {
+	case strings.Contains(variant.Error.Err, "not an importable package"):
+		kind = "not an importable package"
+	case strings.Contains(variant.Error.Err, "use of internal package") && strings.Contains(variant.Error.Err, "not allowed"):
+		kind = "use of internal package not allowed"
+	default:
+		return "", false, nil
+	}
+	stack := variant.Error.ImportStack
+	if len(stack) < 1 {
+		return "", false, fmt.Errorf("sourceview: go list gave a %q error with an empty import stack", kind)
+	}
+	importer := stack[len(stack)-1]
+	if importer == variant.ImportPath {
+		// Older go commands put the package itself on top of the stack.
+		if len(stack) < 2 {
+			return "", false, fmt.Errorf("sourceview: go list gave a %q error with an import stack without an importer", kind)
+		}
+		importer = stack[len(stack)-2]
+	}
+	return importer, true, nil
 }
 
 type cacheInput struct {

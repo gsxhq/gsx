@@ -11,8 +11,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // GraphWitnessInput names what a stored go list graph read from the main
@@ -22,6 +24,11 @@ import (
 type GraphWitnessInput struct {
 	Dirs       []string
 	EmbedFiles []string
+	// Tree witnesses the whole main-module directory tree as well, for a
+	// graph listed with the ./... pattern: a directory gaining its first Go
+	// file, or a new directory, changes what ./... matches without touching
+	// any directory in Dirs.
+	Tree bool `json:",omitempty"`
 }
 
 // ErrWitnessUnavailable reports that the manifest cannot prove what go list
@@ -49,7 +56,62 @@ func (manifest *Manifest) GraphWitnessFrom(input GraphWitnessInput, listings *Un
 // directories' listings and Go files. Overlaid paths still use their overlay
 // bytes, so on an unchanged tree it equals GraphWitness.
 func (manifest *Manifest) DiskGraphWitness(input GraphWitnessInput) (string, error) {
-	return manifest.witnessDigest(input, diskWitnessSource{manifest})
+	return manifest.witnessDigest(input, diskWitnessSource{manifest: manifest, prefetched: manifest.prefetchGoFiles(input)})
+}
+
+// prefetchGoFiles reads, concurrently, the Go files the disk witness of
+// input will most likely read: those of every directory the walk listed for a
+// Tree witness, else those of the listed input directories. The digest
+// itself stays sequential; a file it reads that is not here is read then.
+// Reading ahead within one DiskGraphWitness call observes the same disk
+// moment the sequential reads would: the call is one snapshot either way.
+func (manifest *Manifest) prefetchGoFiles(input GraphWitnessInput) map[string]prefetchedFile {
+	var dirs []string
+	if input.Tree {
+		for key := range manifest.dirListings {
+			dirs = append(dirs, key)
+		}
+	} else {
+		for _, key := range input.Dirs {
+			if _, ok := manifest.dirListings[key]; ok {
+				dirs = append(dirs, key)
+			}
+		}
+	}
+	var keys []string
+	for _, dir := range dirs {
+		for _, name := range manifest.dirListings[dir].files {
+			if strings.HasSuffix(name, ".go") {
+				keys = append(keys, path.Join(dir, name))
+			}
+		}
+	}
+	out := make(map[string]prefetchedFile, len(keys))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	work := make(chan string)
+	for range min(runtime.GOMAXPROCS(0), max(len(keys), 1)) {
+		wg.Go(func() {
+			for key := range work {
+				source, err := os.ReadFile(filepath.Join(manifest.physicalRoot, filepath.FromSlash(key)))
+				mu.Lock()
+				out[key] = prefetchedFile{source: source, err: err}
+				mu.Unlock()
+			}
+		})
+	}
+	for _, key := range keys {
+		work <- key
+	}
+	close(work)
+	wg.Wait()
+	return out
+}
+
+// prefetchedFile is one os.ReadFile result of prefetchGoFiles.
+type prefetchedFile struct {
+	source []byte
+	err    error
 }
 
 // GraphStatPaths returns, sorted and as physical paths, what a graph store
@@ -252,6 +314,12 @@ func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSour
 			return "", err
 		}
 	}
+	if input.Tree {
+		w.field("tree")
+		if err := manifest.writeTreeWitness(&w, src, overlayNames); err != nil {
+			return "", err
+		}
+	}
 	w.count(len(embeds))
 	for _, embed := range embeds {
 		w.field(embed)
@@ -329,6 +397,65 @@ func witnessPrefixes(dir string) []string {
 		}
 	}
 	return prefixes
+}
+
+// writeTreeWitness writes every directory the ./... pattern can reach, as
+// cmd/go walks it from the module root: each listed directory's witness and
+// its subdirectory names, recursing into each subdirectory; a directory with
+// no Go file contributes only that fact. A nested module,
+// an unimportable name, or an entry the walk does not enter (a symlink, or
+// one created after the walk) ends that branch, as it ends cmd/go's.
+func (manifest *Manifest) writeTreeWitness(w *witnessWriter, src witnessSource, overlayNames map[string][]string) error {
+	queue := []string{"."}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		w.field(dir)
+		node, err := src.node(dir)
+		if err != nil {
+			return err
+		}
+		switch node.kind {
+		case witnessListed:
+			if node.goMod && dir != "." {
+				w.field("nested-module")
+				continue
+			}
+			// ./... matches only a directory holding Go files, so for one
+			// without, what can change the match is a Go file appearing.
+			if hasGoFile(node.files) || hasGoFile(overlayNames[dir]) {
+				w.field("package")
+				if err := manifest.writePresentDir(w, dir, node, overlayNames, src); err != nil {
+					return err
+				}
+			} else {
+				w.field("no-go")
+			}
+			subdirs := slices.Clone(node.subdirs)
+			slices.Sort(subdirs)
+			w.count(len(subdirs))
+			for _, name := range subdirs {
+				w.field(name)
+				queue = append(queue, path.Join(dir, name))
+			}
+		case witnessNestedModule:
+			w.field("nested-module")
+		case witnessUnimportable:
+			w.field("unimportable")
+		case witnessUnrecorded:
+			if dir == "." {
+				return witnessUnavailable("module root is not listed")
+			}
+			w.field("unrecorded")
+		default:
+			return witnessUnavailable("directory %s did not resolve", dir)
+		}
+	}
+	return nil
+}
+
+func hasGoFile(names []string) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return strings.HasSuffix(name, ".go") })
 }
 
 // writeDirWitness writes the state of every directory from the root down to
@@ -515,7 +642,12 @@ func (src manifestWitnessSource) goFile(key, name string) ([]byte, error) {
 
 // diskWitnessSource classifies and lists directories as the Build walk would,
 // from a fresh read of the physical tree.
-type diskWitnessSource struct{ manifest *Manifest }
+type diskWitnessSource struct {
+	manifest *Manifest
+	// prefetched holds reads made ahead by prefetchGoFiles, keyed by
+	// module-relative slash path.
+	prefetched map[string]prefetchedFile
+}
 
 func (src diskWitnessSource) node(key string) (witnessNode, error) {
 	node, err := readDirNode(src.manifest.physicalRoot, key, true)
@@ -593,11 +725,14 @@ func (src diskWitnessSource) unwalkedNode(key string) (witnessNode, error) {
 
 func (src diskWitnessSource) goFile(key, name string) ([]byte, error) {
 	physical := filepath.Join(src.manifest.physicalRoot, filepath.FromSlash(key), name)
-	source, err := os.ReadFile(physical)
-	if err != nil {
-		return nil, witnessUnavailable("read Go file %s: %v", physical, err)
+	read, ok := src.prefetched[path.Join(key, name)]
+	if !ok {
+		read.source, read.err = os.ReadFile(physical)
 	}
-	return source, nil
+	if read.err != nil {
+		return nil, witnessUnavailable("read Go file %s: %v", physical, read.err)
+	}
+	return read.source, nil
 }
 
 // witnessWriter length-prefixes every field so concatenations are unambiguous.

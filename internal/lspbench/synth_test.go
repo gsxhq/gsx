@@ -1,6 +1,7 @@
 package lspbench
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -112,5 +113,44 @@ func TestGenerateDeterministic(t *testing.T) {
 	}
 	if _, ok := ta[probes.GoOnlyFile]; !ok || !strings.HasPrefix(probes.GoOnlyFile, "svc/") {
 		t.Errorf("GoOnlyFile %q is not a generated Go-only file", probes.GoOnlyFile)
+	}
+
+	// Third-party modules: each a nested module replaced from go.mod, its
+	// packages chained, imported by exactly one Go importer; only module 0
+	// by the probes' Go importer, so the rest are outside its closure.
+	if params.ThirdPartyModules < 2 {
+		t.Fatalf("S has %d third-party modules; the lazy-world gate needs externals outside the probe's closure", params.ThirdPartyModules)
+	}
+	importers := map[string][]string{}
+	for rel, content := range ta {
+		if !strings.HasPrefix(rel, "svc/") && !strings.HasPrefix(rel, "ui/") {
+			continue
+		}
+		for i := range params.ThirdPartyModules {
+			if strings.Contains(content, `"`+thirdPartyPath(i)+`"`) {
+				importers[thirdPartyName(i)] = append(importers[thirdPartyName(i)], rel)
+			}
+		}
+	}
+	for i := range params.ThirdPartyModules {
+		name := thirdPartyName(i)
+		if !strings.Contains(ta["go.mod"], "replace "+thirdPartyPath(i)+" => ./"+thirdPartyDir(i)) {
+			t.Errorf("go.mod does not replace %s", thirdPartyPath(i))
+		}
+		if _, ok := ta[thirdPartyDir(i)+"/go.mod"]; !ok {
+			t.Errorf("%s has no go.mod", thirdPartyDir(i))
+		}
+		for k := range params.ThirdPartyPackages - 1 {
+			if _, ok := ta[fmt.Sprintf("%s/p%d/p%d.go", thirdPartyDir(i), k, k)]; !ok {
+				t.Errorf("%s has no package p%d", name, k)
+			}
+		}
+		want := fmt.Sprintf("svc/g%03d/g%03d.go", i, i)
+		if got := importers[name]; len(got) != 1 || got[0] != want {
+			t.Errorf("%s imported by %v, want only %s", name, got, want)
+		}
+	}
+	if probes.GoOnlyFile != "svc/g000/g000.go" {
+		t.Errorf("GoOnlyFile = %s; the third-party layout assumes g000", probes.GoOnlyFile)
 	}
 }

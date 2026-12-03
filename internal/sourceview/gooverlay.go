@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -38,6 +39,34 @@ func (manifest *Manifest) MaterializeGoOverlay() (*GoOverlay, error) {
 	if err := manifest.CheckReadable(); err != nil {
 		return nil, err
 	}
+	targets := make(map[string][]byte, len(manifest.overlay))
+	for _, logical := range manifest.OverlayPaths() {
+		rel, err := filepath.Rel(manifest.moduleRoot, logical)
+		if err != nil || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("sourceview: Go overlay target %s is outside logical module root %s", logical, manifest.moduleRoot)
+		}
+		targets[filepath.Join(manifest.physicalRoot, rel)] = manifest.overlay[logical]
+	}
+	return materializeOverlay(targets)
+}
+
+// MaterializePackagesOverlay writes PackagesOverlay as a cmd/go overlay file,
+// as go/packages writes Config.Overlay: both spellings of each target, for a
+// go command run with PWD at the logical module root.
+func (manifest *Manifest) MaterializePackagesOverlay() (*GoOverlay, error) {
+	if err := manifest.CheckReadable(); err != nil {
+		return nil, err
+	}
+	targets, err := manifest.PackagesOverlay()
+	if err != nil {
+		return nil, err
+	}
+	return materializeOverlay(targets)
+}
+
+// materializeOverlay writes targets (path -> bytes) as an overlay JSON file
+// with one private backing file per target.
+func materializeOverlay(targets map[string][]byte) (*GoOverlay, error) {
 	dir, err := os.MkdirTemp("", "gsx-sourceview-overlay-")
 	if err != nil {
 		return nil, fmt.Errorf("sourceview: create Go overlay directory: %w", err)
@@ -46,18 +75,18 @@ func (manifest *Manifest) MaterializeGoOverlay() (*GoOverlay, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	replacements := make(map[string]string, len(manifest.overlay))
-	for index, logical := range manifest.OverlayPaths() {
-		rel, err := filepath.Rel(manifest.moduleRoot, logical)
-		if err != nil || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fail(fmt.Errorf("sourceview: Go overlay target %s is outside logical module root %s", logical, manifest.moduleRoot))
-		}
-		transport := filepath.Join(manifest.physicalRoot, rel)
+	paths := make([]string, 0, len(targets))
+	for path := range targets {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	replacements := make(map[string]string, len(targets))
+	for index, target := range paths {
 		backing := filepath.Join(dir, fmt.Sprintf("%06d.go", index))
-		if err := os.WriteFile(backing, manifest.overlay[logical], 0o600); err != nil {
-			return fail(fmt.Errorf("sourceview: write Go overlay backing for %s: %w", logical, err))
+		if err := os.WriteFile(backing, targets[target], 0o600); err != nil {
+			return fail(fmt.Errorf("sourceview: write Go overlay backing for %s: %w", target, err))
 		}
-		replacements[transport] = backing
+		replacements[target] = backing
 	}
 	data, err := json.Marshal(struct {
 		Replace map[string]string
