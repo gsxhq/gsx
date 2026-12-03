@@ -40,7 +40,7 @@ func quotedPathList(paths []string) string {
 // user imports receive a stable positioned diagnostic instead of a generic
 // importer failure.
 type externalBackedgeImporter struct {
-	packages  mapImporter
+	packages  types.Importer
 	backedges map[string][]string
 }
 

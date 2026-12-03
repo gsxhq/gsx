@@ -107,7 +107,7 @@ func TestWatchSession_ColdStartParseWorkIsLinear(t *testing.T) {
 //     Go-syntax fast path re-parses the edited file into the retained FileSet
 //     and swaps it into the retained package, so no world reload is scheduled
 //     at all (see internal/codegen's refreshGoSyntaxLocked). This row used to
-//     be exactly 1 — the in-place reload's project-half load — and flipping it
+//     be exactly 1 — the in-place reload — and flipping it
 //     to 0 is the whole point of the fast path.
 //   - a second .go body edit cycle must cost the SAME zero: warm cycles do not
 //     accumulate deferred reload work.
@@ -133,20 +133,14 @@ func TestWatchSession_ColdStartParseWorkIsLinear(t *testing.T) {
 // leaked background goroutine at most one.
 func TestWatchSession_EditLoadBudget(t *testing.T) {
 	const fillerDirs = 10
+	loads := worldLoadCalls
 
-	// goEditReloadBudget is the exact number of packages.Load calls ONE
-	// in-place world reload performs on this fixture: loadExternalGraph's
-	// project-half load (sharedworld.go, one call covering "./..." — the WHOLE
-	// module in a single call, not one per dir) plus zero calls for the shared
-	// gsx-runtime closure, which loadSharedWorld already cached fresh from cold
-	// start. The project-half load is the only per-reload cost because this
-	// fixture's Options carry no filters/renderers/aliases/class-merger, so
-	// sharedWorldComposition composes to exactly {runtime, std} (ok=true) and
-	// no fallback full load triggers. It is independent of fillerDirs:
-	// "./..." is one packages.Load call regardless of how many directories it
-	// walks, which is the invariant this test exists to pin — a regression
-	// toward reopen-per-dir would scale with fillerDirs instead of staying
-	// flat.
+	// goEditReloadBudget is the exact number of loads ONE in-place world
+	// reload performs on this fixture: one metadata graph over "./..." (the
+	// WHOLE module in one go list, not one per dir) and no packages.Load, the
+	// external world staying warm. It is independent of fillerDirs, which is
+	// the invariant this test exists to pin — a regression toward
+	// reopen-per-dir would scale with fillerDirs instead of staying flat.
 	const goEditReloadBudget = 1
 
 	measure := func() (gsxDelta, goDelta1, goDelta2, addDelta uint64) {
@@ -180,7 +174,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 			"package page\n\nimport \"example.com/m/dep\"\n\ncomponent Page() {\n\t<p>v2 {dep.Value()}</p>\n}\n")
 		dirty := newWatchDirtySet()
 		dirty.dirs[pageDir] = true
-		before := codegen.ProjectLoadCalls()
+		before := loads()
 		results, _, err := dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after gsx edit: %v", err)
@@ -190,7 +184,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 				t.Fatalf("gsx-edit regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		gsxDelta = codegen.ProjectLoadCalls() - before
+		gsxDelta = loads() - before
 
 		// (b) .go body edit — same signature, changed literal.
 		writeFileT(t, filepath.Join(depDir, "dep.go"),
@@ -198,7 +192,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 		dirty = newWatchDirtySet()
 		dirty.goDirs[depDir] = true
 		dirty.goDirty = true
-		before = codegen.ProjectLoadCalls()
+		before = loads()
 		results, rebuild, err := dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after go edit: %v", err)
@@ -211,7 +205,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 				t.Fatalf("go-edit regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		goDelta1 = codegen.ProjectLoadCalls() - before
+		goDelta1 = loads() - before
 
 		// (c) a second .go edit cycle — must cost the same constant as the
 		// first, not grow across repeated cycles.
@@ -220,7 +214,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 		dirty = newWatchDirtySet()
 		dirty.goDirs[depDir] = true
 		dirty.goDirty = true
-		before = codegen.ProjectLoadCalls()
+		before = loads()
 		results, rebuild, err = dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after second go edit: %v", err)
@@ -233,7 +227,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 				t.Fatalf("second go-edit regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		goDelta2 = codegen.ProjectLoadCalls() - before
+		goDelta2 = loads() - before
 
 		// (d) a .go edit the fast path refuses: adding a file to dep/ changes
 		// the package's compiled membership. This row must still pay the one
@@ -244,7 +238,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 		dirty = newWatchDirtySet()
 		dirty.goDirs[depDir] = true
 		dirty.goDirty = true
-		before = codegen.ProjectLoadCalls()
+		before = loads()
 		results, _, err = dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after adding a file to dep/: %v", err)
@@ -254,7 +248,7 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 				t.Fatalf("membership-change regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		addDelta = codegen.ProjectLoadCalls() - before
+		addDelta = loads() - before
 		return gsxDelta, goDelta1, goDelta2, addDelta
 	}
 
@@ -267,17 +261,24 @@ func TestWatchSession_EditLoadBudget(t *testing.T) {
 		addDelta = min(addDelta, addDeltaB)
 	}
 	if gsxDelta != 0 {
-		t.Errorf(".gsx body edit issued %d packages.Load calls, want 0 — a body-only edit must stay on the cached external importer", gsxDelta)
+		t.Errorf(".gsx body edit issued %d loads, want 0 — a body-only edit must stay on the cached external importer", gsxDelta)
 	}
 	if goDelta1 != 0 {
-		t.Errorf(".go body edit issued %d packages.Load calls, want 0 — the warm Go-syntax fast path must swap the re-parsed file into the retained package instead of reloading the world", goDelta1)
+		t.Errorf(".go body edit issued %d loads, want 0 — the warm Go-syntax fast path must swap the re-parsed file into the retained package instead of reloading the world", goDelta1)
 	}
 	if goDelta2 != 0 {
-		t.Errorf("second .go body edit issued %d packages.Load calls, want the same 0 as the first — warm cycles must not accumulate deferred reload work", goDelta2)
+		t.Errorf("second .go body edit issued %d loads, want the same 0 as the first — warm cycles must not accumulate deferred reload work", goDelta2)
 	}
 	if addDelta != goEditReloadBudget {
-		t.Errorf("adding a .go file to the package issued %d packages.Load calls, want exactly %d (one in-place world reload's project-half load) — a membership change must still reload authoritatively", addDelta, goEditReloadBudget)
+		t.Errorf("adding a .go file to the package issued %d loads, want exactly %d (one in-place world reload's metadata load) — a membership change must still reload authoritatively", addDelta, goEditReloadBudget)
 	}
+}
+
+// worldLoadCalls counts every load a world reload can issue: packages.Load
+// calls and metadata graph acquisitions. Process-wide.
+func worldLoadCalls() uint64 {
+	c := codegen.Counters()
+	return uint64(c.ProjectLoadCalls + c.MetadataLoads)
 }
 
 // writeConfiguredModuleWorldBudgetFixture stages the CONFIGURED-module fixture
@@ -313,11 +314,7 @@ func writeConfiguredModuleWorldBudgetFixture(t *testing.T, root, modName string)
 		"package mrg\n\nimport \"strings\"\n\nfunc Merge(classes []string) string { return strings.Join(classes, \" \") }\n")
 	writeFileT(t, filepath.Join(filterDir, "filters.go"),
 		"package filters\n\nimport \"strings\"\n\nfunc Shout(s string) string { return strings.ToUpper(s) + \"!\" }\n")
-	// dep stays inside the servable surface: main-module code importing only the
-	// stdlib the runtime closure already carries. A dependency outside the
-	// configured closure would make the whole module unservable — correctly, and
-	// for one load — which is a different gate (internal/codegen's
-	// TestSharedWorldOutOfConfigImportRefusedForFree).
+	// dep is ordinary main-module code importing the standard library.
 	writeFileT(t, filepath.Join(depDir, "dep.go"),
 		"package dep\n\nimport \"strings\"\n\nfunc Value() string { return strings.ToLower(\"EXTRA\") }\n")
 	writeFileT(t, filepath.Join(viewsDir, "card.gsx"),
@@ -327,71 +324,54 @@ func writeConfiguredModuleWorldBudgetFixture(t *testing.T, root, modName string)
 
 // TestWatchSession_ConfiguredModuleWorldBudget pins Task 4's acceptance gate
 // (docs/superpowers/specs/2026-08-13-project-shared-world-design.md,
-// "Acceptance gates" #2): a CONFIGURED module — an out-of-module filter package
-// composed into the world, a class merger the main module owns, and an ordinary
-// project dependency that stays inside the composed closure — must hold the same
-// world discipline TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold pins for
-// the unconfigured fixture, PLUS the payoff that motivates this whole phase: a
-// second Module opened in this process over the SAME root and configuration
-// must reuse the cached world instead of reloading it.
+// "Acceptance gates" #2, carried over to the external world of
+// 2026-12-02-lazy-world-loading-design.md): a CONFIGURED module — an
+// out-of-module filter package, a class merger the main module owns, and an
+// ordinary project dependency — must hold the same world discipline
+// TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold pins for the
+// unconfigured fixture, PLUS the payoff of a process-wide world: a second
+// Module opened in this process over the SAME root and configuration must
+// reuse it.
 //
 //   - cold start (the session's first Generate) performs exactly ONE world
-//     LOOKUP. Lookups, not loads: every loadSharedWorld call
-//     increments exactly one of SharedWorldLoads or SharedWorldHits, so their
-//     sum counts calls regardless of what an earlier test in the process left
-//     in the cache. Counting loads alone is worthless here — neither tier's key
-//     mentions this fixture's temp root, so a sibling test of the same shape
-//     pre-warms both entries and every load-delta assertion passes vacuously
-//     (the retry-and-take-the-minimum below makes that certain, since the
-//     second window is all hits). Two lookups would mean a second,
-//     differently-keyed world, which is the regression this bound exists for:
-//     getting it to one required routing
-//     prepareWatchSession's class-merger validation through the session's own
-//     already-open Module (codegen.Module.ValidateConfiguredMergers) instead of
-//     a throwaway probe Module scoped to just the merger, whose narrower
-//     composition used to mint a second, differently-keyed world at every
-//     configured-module session startup;
-//   - a .go edit OUTSIDE the composed closure (dep/, an ordinary project
-//     dependency, mirroring TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold's
-//     shape) forces the usual one in-place project-half reload
-//     (TestWatchSession_EditLoadBudget's goEditLoadBudget) but must NOT
-//     reload the world itself — dep.go is not one of the world's stamped
-//     files;
-//   - opening a SECOND watch session over the identical root and cfg — the
-//     same class merger and filter package, so sharedWorldKey computes the
-//     same key — must serve the process-wide cached world: zero further
-//     world loads, and at least one recorded world HIT (SharedWorldHits),
-//     the process-cache payoff this phase exists to prove.
+//     LOOKUP. Lookups, not creations: every metadata load acquires a world,
+//     incrementing exactly one of ExternalWorldLoads or ExternalWorldHits, so
+//     their sum counts acquisitions regardless of what an earlier test in the
+//     process left in the registry. Two would mean a second load at startup,
+//     which is the regression this bound exists for: getting it to one
+//     required routing prepareWatchSession's class-merger validation through
+//     the session's own already-open Module
+//     (codegen.Module.ValidateConfiguredMergers) instead of a throwaway probe
+//     Module;
+//   - a .go body edit in dep/ stays warm (no load at all), and a membership
+//     change there forces the one in-place metadata reload
+//     (TestWatchSession_EditLoadBudget's goEditReloadBudget) but must NOT
+//     create a world — dep is main-module code, never stamped into one;
+//   - opening a SECOND watch session over the identical root and cfg must
+//     serve the process-wide world: zero further world creations, and at
+//     least one recorded world HIT (ExternalWorldHits).
 //
-// Deliberately NOT t.Parallel(): codegen.SharedWorldLoads, codegen.
-// SharedWorldHits, and codegen.ProjectLoadCalls are all process-wide
-// counters (same discipline as TestWatchSession_EditLoadBudget and every
-// other counter-reading test in this package — see gen/watch_sharedworld_
-// test.go's comment block, memorialized after a t.Parallel() regression on a
-// ">= 1" world-load bound). A non-parallel test has the package's only
-// running slot for the assertions below, which a concurrent sibling test's
-// own packages.Load or cache-hit traffic could otherwise falsely trip in
-// either direction. A budget breach is retried once in a fresh module and
-// the two measurements' minimum is taken for every delta, including the
-// "at least 1" hit bound: a real regression (broken caching) reports 0 hits
-// in BOTH windows, so min(0, 0) still fails correctly; foreign traffic can
-// only inflate a measurement, so taking the min never manufactures a false
-// pass — same reasoning as TestWatchSession_EditLoadBudget's retry.
+// Deliberately NOT t.Parallel(): the world and load counters are
+// process-wide (same discipline as TestWatchSession_EditLoadBudget and every
+// other counter-reading test in this package). A budget breach is retried
+// once in a fresh module and the two measurements' minimum is taken for every
+// delta, including the "at least 1" hit bound: a real regression (broken
+// sharing) reports 0 hits in BOTH windows, so min(0, 0) still fails
+// correctly; foreign traffic can only inflate a measurement, so taking the
+// min never manufactures a false pass.
 func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 	// goEditReloadBudget mirrors TestWatchSession_EditLoadBudget's constant of
-	// the same name: loadExternalGraph's project-half load is the only
-	// packages.Load call an in-place world reload performs, whether or not
-	// the module carries a class merger and filter package — sharedWorldComposition
-	// widens the composed PATH SET, not the number of load calls. A dep.go BODY
-	// edit no longer reaches it at all (the warm Go-syntax fast path keeps the
-	// world loaded, so its budget is 0); the reload budget is charged by the
-	// membership-change row below, which the fast path refuses.
+	// the same name: one metadata load per in-place world reload, whatever the
+	// configuration. A dep.go BODY edit does not reach it (the warm Go-syntax
+	// fast path keeps the world loaded, so its budget is 0); the reload budget
+	// is charged by the membership-change row below, which the fast path
+	// refuses.
 
-	// worldLookups counts loadSharedWorld CALLS: each one increments exactly one
+	// worldLookups counts world acquisitions: each one increments exactly one
 	// of the two counters, so the sum is order-independent where either counter
 	// alone is not.
 	worldLookups := func() uint64 {
-		return uint64(codegen.SharedWorldLoads() + codegen.SharedWorldHits())
+		return uint64(codegen.ExternalWorldLoads() + codegen.ExternalWorldHits())
 	}
 
 	const goEditReloadBudget = 1
@@ -422,8 +402,8 @@ func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 		dirty := newWatchDirtySet()
 		dirty.goDirs[depDir] = true
 		dirty.goDirty = true
-		beforeWorld := codegen.SharedWorldLoads()
-		beforeProj := codegen.ProjectLoadCalls()
+		beforeWorld := codegen.ExternalWorldLoads()
+		beforeProj := worldLoadCalls()
 		results, rebuild, err := dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after dep edit: %v", err)
@@ -436,8 +416,8 @@ func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 				t.Fatalf("dep-edit regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		goEditWorldDelta = uint64(codegen.SharedWorldLoads() - beforeWorld)
-		goEditProjDelta = codegen.ProjectLoadCalls() - beforeProj
+		goEditWorldDelta = uint64(codegen.ExternalWorldLoads() - beforeWorld)
+		goEditProjDelta = worldLoadCalls() - beforeProj
 
 		// A membership change in the same out-of-closure package: the fast
 		// path refuses it, so the configured module pays exactly one in-place
@@ -447,7 +427,7 @@ func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 		dirty = newWatchDirtySet()
 		dirty.goDirs[depDir] = true
 		dirty.goDirty = true
-		beforeProj = codegen.ProjectLoadCalls()
+		beforeProj = worldLoadCalls()
 		results, _, err = dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after adding dep/extra.go: %v", err)
@@ -457,11 +437,11 @@ func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 				t.Fatalf("membership-change regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		addProjDelta = codegen.ProjectLoadCalls() - beforeProj
+		addProjDelta = worldLoadCalls() - beforeProj
 
 		// A second Module — a fresh watch session — over the SAME root and cfg.
-		beforeWorld2 := codegen.SharedWorldLoads()
-		beforeHits := codegen.SharedWorldHits()
+		beforeWorld2 := codegen.ExternalWorldLoads()
+		beforeHits := codegen.ExternalWorldHits()
 		_, startup2, err := startWatchSessionForTest(cfg)
 		if err != nil {
 			t.Fatalf("second startWatchSessionForTest: %v", err)
@@ -471,8 +451,8 @@ func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 				t.Fatalf("second session startup regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		secondWorldDelta = uint64(codegen.SharedWorldLoads() - beforeWorld2)
-		secondHitDelta = uint64(codegen.SharedWorldHits() - beforeHits)
+		secondWorldDelta = uint64(codegen.ExternalWorldLoads() - beforeWorld2)
+		secondHitDelta = uint64(codegen.ExternalWorldHits() - beforeHits)
 		return coldLookupDelta, goEditWorldDelta, goEditProjDelta, addProjDelta, secondWorldDelta, secondHitDelta
 	}
 
@@ -493,10 +473,10 @@ func TestWatchSession_ConfiguredModuleWorldBudget(t *testing.T) {
 		t.Errorf("dep.go edit (outside the composed closure) reloaded the shared world %d times, want 0", goEditWorldDelta)
 	}
 	if goEditProjDelta != 0 {
-		t.Errorf("dep.go body edit issued %d packages.Load calls, want 0 — the warm Go-syntax fast path serves a configured module exactly like an unconfigured one", goEditProjDelta)
+		t.Errorf("dep.go body edit issued %d loads, want 0 — the warm Go-syntax fast path serves a configured module exactly like an unconfigured one", goEditProjDelta)
 	}
 	if addProjDelta != goEditReloadBudget {
-		t.Errorf("adding dep/extra.go issued %d packages.Load calls, want exactly %d (one in-place world reload's project-half load)", addProjDelta, goEditReloadBudget)
+		t.Errorf("adding dep/extra.go issued %d loads, want exactly %d (one in-place world reload's metadata load)", addProjDelta, goEditReloadBudget)
 	}
 	if secondWorldDelta != 0 {
 		t.Errorf("second Module open over the same root/config issued %d shared-world loads, want 0 — the process cache should have served it", secondWorldDelta)

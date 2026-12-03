@@ -549,21 +549,24 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   answering empty; the module loads in the background on the first open, with
   work-done progress, a 200 ms answer budget for `.go` during the load, and one
   `showMessage` per failed load (C7, U1–U6; transcript gates in
-  `internal/lsp/server_concurrency_test.go`). Lazy world step 1
-  (`2026-12-02-lazy-world-loading-design.md`): a metadata-only package graph
-  is listed beside the typed load, through the graph cache, and makes the
-  external closure measurable (`ExternalClosureSize`, `MetadataLoads`,
-  `TypedLoads`, `ExternalPackagesChecked`, `GoFilesParsed`); it changes no
-  analysis yet. Open: cold first query
-  (module-wide load), a `.go` edit through a parse error still reloads, cold
-  workspace/symbol, RSS, analysis that cannot be interrupted once running
-  (codegen takes no context), and analyzer state that requests share rather
-  than snapshot.
+  `internal/lsp/server_concurrency_test.go`). Lazy world steps 1-2
+  (`2026-12-02-lazy-world-loading-design.md`): the Module's load is one
+  metadata-only package graph, through the graph cache (open buffers
+  included), with no `packages.Load`; external packages are typed on demand,
+  body-less, into a process-wide external world (configured packages keep
+  checks with bodies), so a cold query checks only its import closure
+  (gated: `ExternalPackagesChecked` equals the probe's listed closure at S and
+  2S). Open: cold first query (project syntax is still parsed module-wide;
+  step 3), a `.go` edit through a parse error still reloads, cold
+  workspace/symbol, RSS beyond the step-2 ceiling, analysis that cannot be
+  interrupted once running (codegen takes no context), and analyzer state
+  that requests share rather than snapshot.
 
 - [ ] **Lazy world loading** - metadata-only load, body-less external checks,
   lazy project parsing, content keys and retention tiers:
   `docs/superpowers/specs/2026-12-02-lazy-world-loading-design.md` (accepted
-  2026-12-03; step 1, the metadata graph and closure counters, is next).
+  2026-12-03; steps 1-2 landed: metadata graph, external world with body-less
+  checks; step 3, lazy project parsing, is next).
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.

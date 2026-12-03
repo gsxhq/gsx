@@ -2,36 +2,42 @@ package codegen
 
 import (
 	"fmt"
+	goast "go/ast"
+	"go/scanner"
+	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/gsxhq/gsx/internal/sourceview"
 	"golang.org/x/tools/go/packages"
 )
 
-// The metadata graph is step 1 of the lazy world
-// (docs/superpowers/specs/2026-12-02-lazy-world-loading-design.md, 3.1 and 5):
+// The metadata graph is the Module's load
+// (docs/superpowers/specs/2026-12-02-lazy-world-loading-design.md, 3.1):
 // cmd/go's package selection for the Module's load patterns, with no syntax
-// and no types. In this step it is built beside the typed load and read only
-// to measure (ExternalClosureSize); nothing consults it for analysis yet.
+// and no types. Main-module syntax is parsed from it (parseSourcePackages) and
+// external packages are typed from it on demand (external_world.go).
 
 // metadataGraphQuery is the go list invocation of the Module's metadata
 // query, minus the overlay and the patterns. It is go/packages' own query for
-// the typed load's Config (golistargs and jsonFlag, x/tools go/packages)
-// without the fields only types or syntax need, so both select the same
-// packages and files and report the same errors. It must not list a field
-// the typed load does not: EmbedFiles, for one, makes cmd/go resolve embed
-// patterns and report their errors, which the typed load never sees. Without
-// it nothing in the graph depends on embedded files, so the graph cache's
-// witness needs none.
+// a typed load (golistargs and jsonFlag, x/tools go/packages; NeedName,
+// NeedCompiledGoFiles, NeedImports, NeedDeps, NeedModule) without the fields
+// only types or syntax need, so it selects the packages and files go/packages
+// would and reports the errors it would. It must not list a field such a load
+// does not: EmbedFiles, for one, makes cmd/go resolve embed patterns and
+// report their errors, which go/packages never sees. Without it nothing in
+// the graph depends on embedded files, so the graph cache's witness needs
+// none.
 var metadataGraphQuery = []string{
 	"list",
 	"-e",
-	"-json=Name,ImportPath,Error,Dir,GoFiles,CgoFiles,CompiledGoFiles,Imports,DepsErrors,Module,Standard",
+	"-json=Name,ImportPath,Error,Dir,GoFiles,CgoFiles,CompiledGoFiles,Imports,ImportMap,DepsErrors,Module,Standard",
 	"-compiled=true",
 	"-test=false",
 	"-export=false",
@@ -81,10 +87,10 @@ var (
 	metadataCacheHits atomic.Int64
 )
 
-// metadataGraph is one immutable metadata graph with the facts the typed load
-// provides today, derived without types: the main-module packages
-// (projectSourcePackages' selection rule), the rejected back-edge packages
-// (externalBackedgePackages), and the target type sizes.
+// metadataGraph is one immutable metadata graph with the facts derived from
+// it without types: the main-module packages (metadataProjectDir), the
+// rejected back-edge packages (backedgesFromImports), and the target type
+// sizes.
 type metadataGraph struct {
 	packages map[string]*sourceview.PackageMetadata // import path -> metadata
 	sizes    types.Sizes
@@ -117,9 +123,9 @@ func newMetadataGraph(graph sourceview.Graph, goArch, moduleRoot, physicalRoot, 
 	return g, nil
 }
 
-// metadataProjectDir applies projectSourcePackages' selection rule to one
-// listed package: a main-module package of modulePath, rooted at moduleRoot,
-// whose import path is the one its dir implies.
+// metadataProjectDir is the retained-source selection rule for one listed
+// package: a main-module package of modulePath, rooted at moduleRoot, whose
+// import path is the one its dir implies.
 func metadataProjectDir(pkg *sourceview.PackageMetadata, moduleRoot, physicalRoot, modulePath string) (string, bool) {
 	if pkg.Dir == "" || pkg.Module == nil || !pkg.Module.Main || pkg.Module.Path != modulePath {
 		return "", false
@@ -139,8 +145,8 @@ func metadataProjectDir(pkg *sourceview.PackageMetadata, moduleRoot, physicalRoo
 	return dir, true
 }
 
-// metadataSourcePackage is what retainedSourcePackage takes from the typed
-// load that metadata alone provides: everything but syntax and parse errors.
+// metadataSourcePackage is the metadata half of a projectSourcePackage:
+// everything but syntax and parse errors.
 type metadataSourcePackage struct {
 	pkgPath         string
 	name            string
@@ -149,9 +155,9 @@ type metadataSourcePackage struct {
 	goVersion       string
 }
 
-// sourcePackages derives, per logical dir, the metadata half of
-// projectSourcePackages' result, with excludedFiles (the manifest's sentinel
-// files) left out as retainedSourcePackage leaves them out.
+// sourcePackages derives, per logical dir, the metadata half of each
+// projectSourcePackage, with excludedFiles (the manifest's sentinel files)
+// left out.
 func (g *metadataGraph) sourcePackages(excludedFiles map[string]bool, moduleRoot, physicalRoot, loadDir string) map[string]metadataSourcePackage {
 	out := make(map[string]metadataSourcePackage, len(g.project))
 	for path, dir := range g.project {
@@ -182,6 +188,130 @@ func (g *metadataGraph) sourcePackages(excludedFiles map[string]bool, moduleRoot
 		}
 	}
 	return out
+}
+
+// parseSourcePackages returns the main-module source packages, their
+// compiled files parsed into fset as go/packages parses a source package
+// (packages.go, x/tools v0.52.0): content from overlay, else disk; parse
+// errors after cmd/go's, in file order; a file that cannot be read is an
+// error and no syntax. Files run through hashes, which records the parsed
+// bytes' digest beside the syntax. excludedFiles (the manifest's sentinels)
+// are parsed but not retained.
+func (g *metadataGraph) parseSourcePackages(fset *token.FileSet, overlay map[string][]byte, excludedFiles map[string]bool, moduleRoot, physicalRoot, loadDir string, hashes *parsedSourceHashes) map[string]projectSourcePackage {
+	metadata := g.sourcePackages(excludedFiles, moduleRoot, physicalRoot, loadDir)
+	type parsed struct {
+		file *goast.File
+		errs []packages.Error
+	}
+	type job struct {
+		filename string
+		out      *parsed
+	}
+	files := make(map[string][]string, len(metadata))
+	results := make(map[string][]parsed, len(metadata))
+	var jobs []job
+	for dir, source := range metadata {
+		names := compiledGoFiles(g.packages[source.pkgPath], loadDir)
+		files[dir] = names
+		results[dir] = make([]parsed, len(names))
+		for i, name := range names {
+			jobs = append(jobs, job{filename: name, out: &results[dir][i]})
+		}
+	}
+	work := make(chan job)
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), max(len(jobs), 1)) {
+		wg.Go(func() {
+			for j := range work {
+				goFilesParsed.Add(1)
+				src, ok := overlay[j.filename]
+				if !ok {
+					var err error
+					if src, err = os.ReadFile(j.filename); err != nil {
+						j.out.errs = parseErrors(err)
+						continue
+					}
+				}
+				file, err := hashes.parseFile(fset, j.filename, src)
+				j.out.file = file
+				if err != nil {
+					j.out.errs = parseErrors(err)
+				}
+			}
+		})
+	}
+	for _, j := range jobs {
+		work <- j
+	}
+	close(work)
+	wg.Wait()
+
+	out := make(map[string]projectSourcePackage, len(metadata))
+	for dir, source := range metadata {
+		metadataErrors := append([]packages.Error(nil), source.listErrors...)
+		syntaxByFile := make(map[string]retainedGoSource, len(files[dir]))
+		for i, filename := range files[dir] {
+			result := results[dir][i]
+			metadataErrors = append(metadataErrors, result.errs...)
+			if result.file == nil {
+				continue
+			}
+			// tokenName is the name the parser stamped on this file's
+			// token.File: the path cmd/go listed, and the key the parse-time
+			// hash was recorded under. It is retained so a later consumer can
+			// prove a token.Pos still resolves to THIS file (an fset rebuild
+			// reassigns position ranges; a retained AST left behind by one
+			// would otherwise resolve into a different file's offsets).
+			tokenName := filepath.Clean(filename)
+			path := tokenName
+			if logical, ok := logicalProjectPath(path, moduleRoot, physicalRoot); ok {
+				path = logical
+			}
+			if excludedFiles[path] {
+				continue
+			}
+			retained := retainedGoSource{file: result.file, tokenName: tokenName}
+			if sum, ok := hashes.lookup(tokenName); ok {
+				retained.hash = sum
+			}
+			syntaxByFile[path] = retained
+		}
+		var invariantErrors []string
+		if len(metadataErrors) == 0 {
+			for _, path := range source.compiledGoFiles {
+				if syntaxByFile[path].file == nil {
+					invariantErrors = append(invariantErrors, "loaded syntax is missing for "+path)
+				}
+			}
+		}
+		out[dir] = projectSourcePackage{
+			pkgPath:         source.pkgPath,
+			name:            source.name,
+			compiledGoFiles: source.compiledGoFiles,
+			syntaxByFile:    syntaxByFile,
+			metadataErrors:  metadataErrors,
+			invariantErrors: invariantErrors,
+			sizes:           g.sizes,
+			goVersion:       source.goVersion,
+		}
+	}
+	return out
+}
+
+// parseErrors converts a parse or read error to go/packages' errors.
+func parseErrors(err error) []packages.Error {
+	switch err := err.(type) {
+	case *os.PathError:
+		return []packages.Error{{Pos: err.Path + ":1", Msg: err.Err.Error(), Kind: packages.ParseError}}
+	case scanner.ErrorList:
+		out := make([]packages.Error, 0, len(err))
+		for _, e := range err {
+			out = append(out, packages.Error{Pos: e.Pos.String(), Msg: e.Msg, Kind: packages.ParseError})
+		}
+		return out
+	default:
+		return []packages.Error{{Pos: "-", Msg: err.Error(), Kind: packages.UnknownError}}
+	}
 }
 
 // compiledGoFiles is go/packages' Package.CompiledGoFiles for pkg (golist.go,
@@ -275,8 +405,8 @@ func listErrors(pkg *sourceview.PackageMetadata) []packages.Error {
 	return out
 }
 
-// isExternalChecked reports whether path is an external package a typed load
-// checks from source: not a main-module package, not a rejected back-edge,
+// isExternalChecked reports whether path is an external package the external
+// world types from source: not a main-module package, not a rejected back-edge,
 // and not unsafe (go/types supplies it) or the cgo pseudo-package C.
 func (g *metadataGraph) isExternalChecked(path string) bool {
 	if path == "unsafe" || path == "C" {
@@ -289,9 +419,22 @@ func (g *metadataGraph) isExternalChecked(path string) bool {
 	return !backedge
 }
 
+// externalName returns the package name of path when the external importer
+// serves it (unsafe included), else "".
+func (g *metadataGraph) externalName(path string) string {
+	if g == nil {
+		return ""
+	}
+	pkg := g.packages[path]
+	if pkg == nil || (path != "unsafe" && !g.isExternalChecked(path)) {
+		return ""
+	}
+	return pkg.Name
+}
+
 // metadataClosure accumulates the external import closure of a set of roots
-// over one metadataGraph: every external package a typed load would have to
-// check to serve the roots, through main-module packages too. Not safe for
+// over one metadataGraph: every external package the world has to type to
+// serve the roots, through main-module packages too. Not safe for
 // concurrent use; the Module guards it with m.mu.
 type metadataClosure struct {
 	graph    *metadataGraph
@@ -304,7 +447,7 @@ func newMetadataClosure(graph *metadataGraph) *metadataClosure {
 }
 
 // add extends the closure with root's import closure. Paths outside the graph
-// count as nothing: the typed load could not have checked them either.
+// count as nothing: no importer can serve them.
 func (c *metadataClosure) add(root string) {
 	if c == nil || c.visited[root] {
 		return
@@ -369,18 +512,12 @@ func (m *Module) noteTypeChecked(pkgPath string) {
 
 // ExternalClosureSize is the number of external packages (standard library
 // and third-party, unsafe excluded) in the import closure of the configured
-// packages plus every main-module package this Module has type-checked since
-// it last loaded its world: what a lazy world would have to check to serve the
-// same requests. 0 before the first load, in Bundle mode, or when the
-// metadata graph failed to load.
+// packages resolved and every main-module package this Module has
+// type-checked since it last loaded its world: what the external world has to
+// type to serve the same requests, computed from the graph. 0 before the
+// first load or in Bundle mode.
 func (m *Module) ExternalClosureSize() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.extClosure.size()
 }
-
-// worldPublished, when set by a test, runs after externalImporter publishes a
-// world, with the manifest it was loaded under. The metadata parity check
-// (metadata_parity_test.go) uses it to compare every Module's metadata graph
-// with its typed load.
-var worldPublished func(m *Module, manifest *sourceview.Manifest)

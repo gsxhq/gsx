@@ -37,9 +37,13 @@ type PackageMetadata struct {
 	ImportPath string
 	// Name is the package clause name. Empty in graphs listed without it
 	// (the generate graph query does not need it).
-	Name            string
-	Dir             string
-	Imports         []string
+	Name    string
+	Dir     string
+	Imports []string
+	// ImportMap maps an import path as written in source to the package it
+	// resolves to, where the two differ (a vendored standard-library
+	// dependency). Empty in graphs listed without it.
+	ImportMap       map[string]string `json:",omitempty"`
 	Deps            []string
 	GoFiles         []string
 	CgoFiles        []string

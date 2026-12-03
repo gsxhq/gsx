@@ -108,7 +108,7 @@ Exposed through one custom request (`gsx/stats`) and logged at shutdown. The fir
 ### Implementation
 
 - **`gsx/stats`** (`internal/lsp/stats.go`): `{Counters, Server, Memory, Latency, QueueWait}`; params `{"gc": true}` forces a collection before reading the heap. Logged to stderr at shutdown. Counters are monotonic, so callers read deltas. Names ending `Retained` are gauges.
-  - Process-wide, because no single Module owns the work: `ProjectLoadCalls`, `SharedWorldLoads`/`Hits`/`CoverageFallbacks` (`packages.Load` and the shared world), and the walks.
+  - Process-wide, because no single Module owns the work: `ProjectLoadCalls`, `ExternalWorldLoads`/`Hits` (`packages.Load` and the external world; `SharedWorld*` until lazy world step 2), and the walks.
   - Process-wide, for the lazy world (`2026-12-02-lazy-world-loading-design.md`, step 1): `MetadataLoads` (metadata-only graphs acquired beside the typed load) and `MetadataCacheHits` (the subset the graph cache served without `go list`); `TypedLoads` (`packages.Load` calls with `NeedTypes`); `ExternalPackagesChecked` (non-main-module packages those loads type-checked, summed); `GoFilesParsed` (`.go` files parsed by loads and in-place syntax swaps, not skeletons).
   - Per Module (`codegen.IndexCounters`), summed over every Module the server has held; a Module replaced by a `go.mod`, `go.work` or config change keeps its work in the totals:
     - `GSXPackagesAnalyzed` (every `analyze`: parse, skeleton, type-check, for any purpose) and `IndexedPackageAnalyses` (the subset that builds a retained index);

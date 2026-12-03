@@ -114,8 +114,8 @@ func (m *Module) loadedPackageName(importPath string) (string, bool) {
 			return source.name, true
 		}
 	}
-	if pkg := m.extPkgs[importPath]; pkg != nil && pkg.Name() != "" {
-		return pkg.Name(), true
+	if name := m.metadata.externalName(importPath); name != "" {
+		return name, true
 	}
 	return "", false
 }

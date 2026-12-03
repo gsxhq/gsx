@@ -2758,7 +2758,7 @@ func (r *devSpecRun) awaitWarmup(t *testing.T, ch chan struct{}, what string) {
 
 // devSpecWorldUses counts shared-world lookups: a startup restored entirely
 // from the cache uses none.
-func devSpecWorldUses() int64 { return codegen.SharedWorldLoads() + codegen.SharedWorldHits() }
+func devSpecWorldUses() int64 { return codegen.ExternalWorldLoads() + codegen.ExternalWorldHits() }
 
 func (r *devSpecRun) output() (string, string) {
 	r.mu.Lock()

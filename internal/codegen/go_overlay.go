@@ -35,6 +35,9 @@ type frozenGoEnvironment struct {
 	// goArch is the effective GOARCH, which with the gc compiler (the only one
 	// a context seals) selects the target type sizes.
 	goArch string
+	// sources says which source trees cannot change under a fixed toolchain
+	// and go.sum (see immutableSources).
+	sources immutableSources
 }
 
 // ErrUncacheableGoContext marks a valid Go command context whose semantic
@@ -58,6 +61,7 @@ type GoCommandContext struct {
 	cacheEnv    []byte
 	goMod       string
 	goArch      string
+	sources     immutableSources
 	vendorDir   bool
 }
 
@@ -88,6 +92,7 @@ func CaptureGoCommandContext(moduleRoot string) *GoCommandContext {
 		context.cacheEnv = frozen.cacheEnv
 		context.goMod = frozen.goMod
 		context.goArch = frozen.goArch
+		context.sources = frozen.sources
 		if context.buildEnvErr == nil {
 			context.goLauncher, context.buildEnvErr = snapshot.SealToolchain(context.moduleRoot, context.buildEnv, frozen.toolDir, frozen.hostOS)
 		}
@@ -395,6 +400,14 @@ func freezeGoCommandEnvironment(buildEnv []string, moduleRoot, packagesDriverPat
 		cacheEnv: canonicalEnvironment,
 		goMod:    goMod,
 		goArch:   environment["GOARCH"],
+		sources: immutableSources{
+			modCache:   environment["GOMODCACHE"],
+			buildCache: environment["GOCACHE"],
+			goRoot:     environment["GOROOT"],
+			// A development toolchain's GOROOT is a checkout its owner edits;
+			// the compiler identity does not cover its sources.
+			releaseGoRoot: !strings.HasPrefix(environment["GOVERSION"], "devel"),
+		},
 	}, nil
 }
 

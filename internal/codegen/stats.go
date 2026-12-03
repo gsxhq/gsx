@@ -9,10 +9,11 @@ import "sync/atomic"
 // is in IndexCounters. Tests that read these must not run in parallel with
 // other Module-backed tests in the same process.
 type AnalysisCounters struct {
-	ProjectLoadCalls             int64 // packages.Load calls (see ProjectLoadCalls)
-	SharedWorldLoads             int64
-	SharedWorldHits              int64
-	SharedWorldCoverageFallbacks int64
+	ProjectLoadCalls int64 // packages.Load calls (see ProjectLoadCalls)
+	// ExternalWorldLoads counts external worlds created; ExternalWorldHits
+	// counts metadata loads that reused a fresh one (external_world.go).
+	ExternalWorldLoads int64
+	ExternalWorldHits  int64
 	// MetadataLoads counts metadata-only package graph acquisitions (the
 	// lazy-world graph, ListMetadataGraph or a MetadataGraphSource), cache
 	// hits included; MetadataCacheHits counts those served without go list.
@@ -20,9 +21,10 @@ type AnalysisCounters struct {
 	MetadataCacheHits int64
 	// TypedLoads counts packages.Load calls that type-check (NeedTypes).
 	TypedLoads int64
-	// ExternalPackagesChecked counts the non-main-module packages those
-	// loads type-checked from source (not from export data), summed over
-	// loads.
+	// ExternalPackagesChecked counts the non-main-module packages
+	// type-checked from source (not from export data): by typed loads, and
+	// by the external world, once per package it types (an errors-only
+	// re-check of a configured package with bodies is not a new package).
 	ExternalPackagesChecked int64
 	// GoFilesParsed counts whole .go files parsed from disk or a buffer: by
 	// loads, in-place syntax swaps, and direct declaration reads. Skeletons,
@@ -33,15 +35,14 @@ type AnalysisCounters struct {
 // Counters returns the current process-wide analysis counters.
 func Counters() AnalysisCounters {
 	return AnalysisCounters{
-		ProjectLoadCalls:             int64(ProjectLoadCalls()),
-		SharedWorldLoads:             SharedWorldLoads(),
-		SharedWorldHits:              SharedWorldHits(),
-		SharedWorldCoverageFallbacks: SharedWorldCoverageFallbacks(),
-		MetadataLoads:                metadataLoads.Load(),
-		MetadataCacheHits:            metadataCacheHits.Load(),
-		TypedLoads:                   typedLoads.Load(),
-		ExternalPackagesChecked:      externalPackagesChecked.Load(),
-		GoFilesParsed:                goFilesParsed.Load(),
+		ProjectLoadCalls:        int64(ProjectLoadCalls()),
+		ExternalWorldLoads:      ExternalWorldLoads(),
+		ExternalWorldHits:       ExternalWorldHits(),
+		MetadataLoads:           metadataLoads.Load(),
+		MetadataCacheHits:       metadataCacheHits.Load(),
+		TypedLoads:              typedLoads.Load(),
+		ExternalPackagesChecked: externalPackagesChecked.Load(),
+		GoFilesParsed:           goFilesParsed.Load(),
 	}
 }
 
@@ -77,7 +78,7 @@ type RetainedCounts struct {
 	PackageResults   int // full gsx analyses (Package)
 	GoAnalyses       int // Go-only package analyses
 	TypesPackages    int // shipping-universe *types.Package entries, gsx and Go-only
-	ExternalPackages int // packages in the external importer (stdlib, third-party, shared world)
+	ExternalPackages int // external packages the Module's importer has typed (stdlib, third-party)
 }
 
 // Retained reports the Module's retained package counts. It takes only m.mu,
@@ -89,7 +90,7 @@ func (m *Module) Retained() RetainedCounts {
 		PackageResults:   len(m.pkgResults),
 		GoAnalyses:       len(m.goPkgAnalyses),
 		TypesPackages:    len(m.pkgTypes),
-		ExternalPackages: len(m.extPkgs),
+		ExternalPackages: m.extView.typed(),
 	}
 }
 

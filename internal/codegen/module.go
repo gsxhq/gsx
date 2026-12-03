@@ -12,9 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
-
-	"golang.org/x/tools/go/packages"
 
 	"github.com/gsxhq/gsx/internal/attrclass"
 	"github.com/gsxhq/gsx/internal/diag"
@@ -126,8 +123,8 @@ type Options struct {
 	// promotes them to errors in every diagnostic list the Module returns.
 	Lint diag.LintPolicy
 	// MetadataGraph, when non-nil, supplies the metadata-only package graph
-	// built beside the typed load (gen serves it from the graph cache); nil
-	// lists it with ListMetadataGraph. Unused in Bundle mode.
+	// the Module loads (gen serves it from the graph cache); nil lists it with
+	// ListMetadataGraph. Unused in Bundle mode.
 	MetadataGraph MetadataGraphSource
 }
 
@@ -174,23 +171,25 @@ type Options struct {
 // public entry point for callers that only need to evict a directory without
 // changing the source snapshot.
 //
-// FileSet: the Module uses ONE *token.FileSet (m.fset) for its whole lifetime,
-// covering BOTH the external packages.Load AND every project analyze() call. So
-// every type-object position — package A, sibling B, external dep — resolves
-// unambiguously against the single fset, exactly like the Module's own
-// packages.Load fset. This is what makes cross-package go-to-def (the expression
-// path) resolve a sibling's obj.Pos() to the sibling's source rather than a
-// random spot in the importing package.
+// FileSets: every project position lives in the Module-lifetime m.fset and
+// every external one in the external world's FileSet (m.worldFset), which
+// reserves the range above sharedWorldBase and is never rebuilt. The two
+// ranges are disjoint, so positionResolver routes a Pos numerically and
+// cross-package go-to-def resolves a sibling's or a dependency's obj.Pos() to
+// its own source.
 //
-// Growth bounding: because the fset is Module-lifetime, re-analyzing a project
-// package each edit (applyDirty clears pkgTypes → re-parse into the same fset)
-// accumulates fset entries (token.FileSet is append-only). maybeRebuildFset (called
-// at the start of Package/Generate) bounds this: when project re-parse growth
-// (fset.Base() - fsetBaseline) exceeds fsetRebuildBytes, rebuildFset replaces the
-// fset AND drops ext+pkgTypes+targetDeclTypes+pkgResults TOGETHER, so nothing live holds positions
-// into the discarded fset. The import graph, dirty set, and overrides survive
-// (path/content-based). Do NOT rebuild the fset per edit, and never reset the fset
-// while keeping ext, pkgTypes, targetDeclTypes, or pkgResults: that would orphan their positions.
+// Growth bounding: re-analyzing a project package each edit (applyDirty clears
+// pkgTypes → re-parse into the same fset) accumulates fset entries
+// (token.FileSet is append-only). maybeRebuildFset (called at the start of
+// Package/Generate) bounds this: when project re-parse growth
+// (fset.Base() - fsetBaseline) exceeds fsetRebuildBytes, rebuildFset replaces
+// the fset AND drops every project cache holding positions into it TOGETHER,
+// so nothing live holds positions into the discarded fset. It is a
+// project-only reset: the external world and its types survive. The import
+// graph, dirty set, and overrides survive (path/content-based). Do NOT rebuild
+// the fset per edit, and never reset the fset while keeping pkgTypes,
+// targetDeclTypes, pkgResults or project syntax: that would orphan their
+// positions.
 type Module struct {
 	opts                      Options
 	buildEnv                  []string                            // immutable process environment used by the Module's authoritative Go build selection
@@ -199,15 +198,13 @@ type Module struct {
 	bundleProjectImportChecks map[string]bundleProjectImportCheck // Bundle local-Go transitive GSX guard, versioned by source membership epoch
 	overrides                 map[string][]byte                   // abs .gsx path -> in-memory source
 	ephemeral                 map[string][]byte                   // one-shot source overlay for AnalyzeEphemeral; non-nil only while it runs (under analysisMu)
-	ext                       types.Importer                      // lazily built external importer (stdlib + third-party)
-	extPkgs                   map[string]*types.Package           // the types behind ext, kept for subprocess-free filter-table harvests
-	externalImportPaths       map[string]bool                     // exact path set published by ext; safe retained superset for later GSX import edits
-	extErrs                   map[string][]packages.Error         // per-package load/type errors from the ext load (filter packages must not be silently partial)
+	ext                       types.Importer                      // lazily built external importer: extView behind the back-edge guard
+	extView                   *externalView                       // external packages typed on demand over metadata, into the external world
+	externalImportPaths       map[string]bool                     // exact path set of the metadata graph; safe retained superset for later GSX import edits
 	externalBackedges         map[string][]string                 // external path -> transitive main-module imports; rejected semantic boundary
-	metadata                  *metadataGraph                      // metadata-only graph listed beside the typed load; published and dropped with ext; nil when its load failed
-	metadataErr               error                               // why metadata is nil after a load (observability; analysis never reads it)
-	extClosure                *metadataClosure                    // external closure of the configured packages and every package type-checked since ext was published; guarded by mu
-	sourcePackages            map[string]projectSourcePackage     // abs dir -> authoritative active compiled Go files from the ext load
+	metadata                  *metadataGraph                      // the metadata graph ext serves; published and dropped with ext
+	extClosure                *metadataClosure                    // external closure of the configured packages resolved and every package type-checked since ext was published; guarded by mu
+	sourcePackages            map[string]projectSourcePackage     // abs dir -> authoritative active compiled Go files from the metadata graph
 	sourcePackageDirs         map[string]string                   // exact module-local import path -> clean abs dir, built once with sourcePackages
 	sourceGsxDirs             map[string]bool                     // authoritative module-owned dirs containing GSX source; public watch output filter
 	savedSourceManifest       *sourceview.Manifest                // immutable explicitly-refreshed saved bytes/membership beneath overrides
@@ -224,7 +221,7 @@ type Module struct {
 	goSourceReload            bool                                // an authored-Go transition changed what cmd/go reads; the authoritative cold overlay must reload
 	goOverridesPending        map[string]bool                     // abs .go paths whose override transition is not yet reflected in helperGoSourceManifest or retained syntax; settled by settleGoOverridesLocked before the next analysis
 	reloadAttribution         reloadAttribution                   // persisted cause of a pending Go-source reload; goSourceReload has no per-path memory of its own. Cleared alongside goSourceReload (module.go landing sites)
-	extLoads                  int                                 // count of external packages.Load calls (observability; test hook)
+	extLoads                  int                                 // count of world (metadata) loads by externalImporter (observability; test hook)
 	funcTbl                   funcTables                          // lazily built filter-only fmt table (see cachedFuncTables)
 	funcTblErr                error                               // error from the func-tables load (cached alongside funcTbl)
 	funcTblDone               bool                                // true once the func tables have been loaded (success or error)
@@ -256,32 +253,24 @@ type Module struct {
 	sourceDeclImports         map[string][]string                 // configured declaration-source graph forward edges
 	sourceDeclImportedBy      map[string]map[string]bool          // configured declaration-source graph reverse edges
 	dirty                     map[string]bool                     // dirs with a pending content change (consumed by applyDirty)
-	sharedFset                *token.FileSet                      // external world FileSet when the shared path was used (positions above sharedWorldBase)
-	// sharedWorldUnservable latches once this Module has been found unservable
-	// by the shared world (a load path or a project reference outside the
-	// configured closure, or a back-edging config package). Reaching that
-	// verdict costs the project-half and world loads; a dev loop re-runs
-	// externalImporter on every .go edit, so remembering it keeps an ineligible
-	// module at the pre-shared-world cost of one load per cycle. See
-	// loadExternalGraph.
-	sharedWorldUnservable bool
-	fsetBaseline          int                        // m.fset.Base() captured after the last packages.Load (growth measured since here)
-	fsetRebuildBytes      int                        // rebuild fset when fset.Base()-fsetBaseline exceeds this; 0 disables
-	rebuildCount          int                        // count of fset rebuilds performed (observability; exposed via rebuilds())
-	sourceIndexBuildCount int                        // count of retained semantic index builds (observability; test hook)
-	goPackageAnalyses     int                        // count of Go-only package analyses actually performed (observability; test hook)
-	shardBuilds           int                        // count of package symbol-graph shards built (observability; IndexCounters)
-	refGraph              *referenceGraph            // reverse import graph for ReferenceScope; nil once any package's edges may have changed; guarded by mu
-	refGraphBuilds        int                        // count of refGraph builds (observability; IndexCounters)
-	gsxParses             int                        // count of .gsx parse-cache misses (observability; IndexCounters)
-	work                  moduleWorkCounters         // atomics; IndexCounters
-	factDirs              map[string]int             // dir -> number of sourceInventoryFacts entries in it, so isGsxPackage is a lookup; written only through setInventoryFactLocked, deleteInventoryFactLocked and replaceInventoryFactsLocked; guarded by mu
-	importDirs            map[string]importDirsEntry // dir -> its module-local import dirs (referenceImportDirs), evicted with the dir's analysis; guarded by mu
-	shardMu               sync.Mutex                 // serializes PackageShard's lazy build so a shard is built once per analysis
-	companionIndexSkips   int                        // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
-	gcImporter            types.Importer             // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
-	mu                    sync.Mutex                 // guards overrides, ext, both type caches/results/facts, both import graphs, dirty, and gcImporter publication
-	analysisMu            sync.Mutex                 // serializes Package/Generate/typesPackage (see concurrency contract)
+	worldFset                 *token.FileSet                      // the external world's FileSet (positions above sharedWorldBase); set with ext, never reset by rebuildFset
+	fsetBaseline              int                                 // m.fset.Base() captured after the last world load (growth measured since here)
+	fsetRebuildBytes          int                                 // rebuild fset when fset.Base()-fsetBaseline exceeds this; 0 disables
+	rebuildCount              int                                 // count of fset rebuilds performed (observability; exposed via rebuilds())
+	sourceIndexBuildCount     int                                 // count of retained semantic index builds (observability; test hook)
+	goPackageAnalyses         int                                 // count of Go-only package analyses actually performed (observability; test hook)
+	shardBuilds               int                                 // count of package symbol-graph shards built (observability; IndexCounters)
+	refGraph                  *referenceGraph                     // reverse import graph for ReferenceScope; nil once any package's edges may have changed; guarded by mu
+	refGraphBuilds            int                                 // count of refGraph builds (observability; IndexCounters)
+	gsxParses                 int                                 // count of .gsx parse-cache misses (observability; IndexCounters)
+	work                      moduleWorkCounters                  // atomics; IndexCounters
+	factDirs                  map[string]int                      // dir -> number of sourceInventoryFacts entries in it, so isGsxPackage is a lookup; written only through setInventoryFactLocked, deleteInventoryFactLocked and replaceInventoryFactsLocked; guarded by mu
+	importDirs                map[string]importDirsEntry          // dir -> its module-local import dirs (referenceImportDirs), evicted with the dir's analysis; guarded by mu
+	shardMu                   sync.Mutex                          // serializes PackageShard's lazy build so a shard is built once per analysis
+	companionIndexSkips       int                                 // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
+	gcImporter                types.Importer                      // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
+	mu                        sync.Mutex                          // guards overrides, ext, both type caches/results/facts, both import graphs, dirty, and gcImporter publication
+	analysisMu                sync.Mutex                          // serializes Package/Generate/typesPackage (see concurrency contract)
 }
 
 // defaultFsetRebuildBytes bounds the module-lifetime FileSet's project re-parse
@@ -669,14 +658,16 @@ func (m *Module) dirtyDirs() []string {
 	return out
 }
 
-// externalImporter lazily loads dependency types and the authoritative project
-// source inventory once. Semantic importers never retain its module-local type
-// packages: they re-check every local directory from retained source in their
-// own declaration universe and use this importer only outside the module.
+// externalImporter lazily loads the Module's metadata graph and the
+// authoritative project source inventory once, and returns the importer of
+// external types over that graph (externalView): each external package is
+// typed on first use, into the process-wide external world. Semantic
+// importers never use it for module-local packages: they re-check every local
+// directory from retained source in their own declaration universe.
 func (m *Module) externalImporter() (types.Importer, error) {
 	if m.opts.Bundle != nil {
-		// Bundle mode: the importer is prebuilt; no packages.Load. Returned
-		// directly (not cached into m.ext) so rebuildFset's reset is harmless.
+		// Bundle mode: the importer is prebuilt; no load. Returned directly
+		// (not cached into m.ext) so rebuildFset's reset is harmless.
 		return m.opts.Bundle.importer(), nil
 	}
 	m.mu.Lock()
@@ -689,7 +680,6 @@ func (m *Module) externalImporter() (types.Importer, error) {
 	if m.buildEnvErr != nil {
 		return nil, m.buildEnvErr
 	}
-	buildEnv := m.buildEnv
 	for {
 		m.mu.Lock()
 		if m.ext != nil {
@@ -709,86 +699,10 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		if err != nil {
 			return nil, fmt.Errorf("codegen: project source overlay: %w", err)
 		}
-		// Use the Module-wide shared FileSet for packages.Load so that every imported
-		// dependency's type-object positions live in the SAME fset as the project
-		// packages analyze() type-checks. One fset for the whole Module means an
-		// object from any package — project A, sibling B, or external dep — resolves
-		// unambiguously via m.fset.Position(obj.Pos()).
-		// parsedSourceHashes observes the exact bytes go/packages parses each
-		// main-module file from; retainedSourcePackage keeps the hash next to the
-		// syntax so the per-package source index can prove the two agree. The hook
-		// reproduces go/packages' default parse mode exactly, so nothing else about
-		// the load changes.
-		parsedHashes := newParsedSourceHashes(manifest.ModuleRoot(), manifest.PhysicalRoot())
-		cfg := &packages.Config{
-			Mode:      packages.NeedName | packages.NeedCompiledGoFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesSizes | packages.NeedImports | packages.NeedDeps | packages.NeedModule,
-			Fset:      fset,
-			Dir:       m.opts.ModuleRoot,
-			Env:       buildEnv,
-			Overlay:   packagesOverlay,
-			ParseFile: parsedHashes.parseFile,
-		}
-		// Always load the gsx runtime ("github.com/gsxhq/gsx") so that skeleton
-		// type-checking can resolve gsx.Node / gsx.Attrs / etc. The skeleton file
-		// every buildSkeleton emits always begins with
-		//   import _gsxrt "github.com/gsxhq/gsx"
-		// so the importer must carry that package. This mirrors newCachedResolver
-		// (resolver.go) which lists "github.com/gsxhq/gsx" first for the same reason.
-		loadPaths := append([]string{gsxRuntimeImportPath, stdImportPath}, m.opts.FilterPkgs...)
-		loadPaths = append(loadPaths, m.opts.LoadPkgs...)
-		// Explicit WithFilter aliases name packages that need not appear anywhere
-		// else. They must be in the load set for configured filter resolution to classify their
-		// target func's signature without a second packages.Load.
-		for _, a := range m.opts.Aliases {
-			loadPaths = append(loadPaths, a.PkgPath)
-		}
-		// [renderers]/WithRenderer registrations name packages the same way an
-		// explicit alias does: they must be in this ONE load set so
-		// rendererPackagesFromExt can classify their target func's signature without
-		// a second packages.Load.
-		for _, r := range finalRendererAliases(m.opts.Renderers) {
-			loadPaths = append(loadPaths, r.PkgPath)
-		}
-		if m.opts.ClassMerger != nil {
-			loadPaths = append(loadPaths, m.opts.ClassMerger.PkgPath)
-		}
-		for _, options := range m.opts.PerDir {
-			loadPaths = append(loadPaths, options.FilterPkgs...)
-			if options.ClassMerger != nil {
-				loadPaths = append(loadPaths, options.ClassMerger.PkgPath)
-			}
-		}
-		// The configured packages are checked whatever is analyzed, so they
-		// seed the external closure (ExternalClosureSize).
-		closureSeeds := append([]string(nil), loadPaths...)
-		loadPaths = append(loadPaths, manifest.LoadRoots()...)
-		loadPaths = append(loadPaths, "./...")
-		seenLoadPath := make(map[string]bool, len(loadPaths))
-		uniqueLoadPaths := loadPaths[:0]
-		for _, path := range loadPaths {
-			if path != "" && !seenLoadPath[path] {
-				seenLoadPath[path] = true
-				uniqueLoadPaths = append(uniqueLoadPaths, path)
-			}
-		}
-		loadPaths = uniqueLoadPaths
 		if err := m.validateGoCommandContext(); err != nil {
 			return nil, err
 		}
-		// The metadata graph is listed beside the typed load, concurrently so
-		// a cold load waits for the slower of the two rather than their sum.
-		// Its outcome never changes the typed load's.
-		type metadataResult struct {
-			graph *metadataGraph
-			err   error
-		}
-		metadataDone := make(chan metadataResult, 1)
-		go func() {
-			graph, err := m.loadMetadataGraph(manifest, loadPaths)
-			metadataDone <- metadataResult{graph, err}
-		}()
-		pkgs, loadErr := m.loadExternalGraph(cfg, loadPaths)
-		metadata := <-metadataDone
+		graph, loadErr := m.loadMetadataGraph(manifest, m.metadataLoadPaths(manifest))
 		contextErr := m.validateGoCommandContext()
 		m.mu.Lock()
 		m.extLoads++
@@ -804,51 +718,28 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		allTypes := map[string]*types.Package{}
-		errs := map[string][]packages.Error{}
-		packages.Visit(pkgs, nil, func(p *packages.Package) {
-			if p.Types != nil {
-				allTypes[p.PkgPath] = p.Types
-			}
-			if len(p.Errors) > 0 {
-				errs[p.PkgPath] = p.Errors
-			}
-		})
-		externalImportPaths := make(map[string]bool, len(allTypes))
-		for importPath := range allTypes {
-			externalImportPaths[importPath] = true
-		}
+		// Main-module syntax is parsed into the Module FileSet, so every
+		// project position lives in m.fset and every external one in the
+		// world's (positionResolver).
+		parsedHashes := newParsedSourceHashes(manifest.ModuleRoot(), manifest.PhysicalRoot())
 		sentinelFiles := make(map[string]bool)
 		for _, path := range manifest.SentinelFiles() {
 			sentinelFiles[path] = true
 		}
-		sourcePackages := projectSourcePackages(pkgs, manifest.ModuleRoot(), manifest.PhysicalRoot(), m.opts.ModulePath, sentinelFiles, parsedHashes)
+		sourcePackages := graph.parseSourcePackages(fset, packagesOverlay, sentinelFiles, manifest.ModuleRoot(), manifest.PhysicalRoot(), m.opts.ModuleRoot, parsedHashes)
 		sourcePackageDirs := make(map[string]string, len(sourcePackages))
 		for dir, sourcePackage := range sourcePackages {
 			sourcePackageDirs[sourcePackage.pkgPath] = dir
 		}
-		externalBackedges := externalBackedgePackages(pkgs, sourcePackageDirs)
-		// Cold main-module packages are rebuilt from authoritative source. External
-		// packages whose dependency graph re-enters the main module cross the
-		// explicit one-way boundary and are rejected rather than published or
-		// reconstructed in a phase-local universe.
-		mp := make(map[string]*types.Package, len(allTypes))
-		for path, pkg := range allTypes {
-			if _, local := sourcePackageDirs[path]; local {
-				continue
-			}
-			if _, boundary := externalBackedges[path]; boundary {
-				continue
-			}
-			mp[path] = pkg
+		externalImportPaths := make(map[string]bool, len(graph.packages))
+		for importPath := range graph.packages {
+			externalImportPaths[importPath] = true
 		}
-		for path := range sourcePackageDirs {
-			delete(errs, path)
-		}
-		for path := range externalBackedges {
-			delete(errs, path)
-		}
-		ext := externalBackedgeImporter{packages: mapImporter(mp), backedges: externalBackedges}
+		world := acquireExternalWorld(m.externalWorldKey())
+		view := newExternalView(world, graph, m.opts.ModuleRoot, m.goContext.sources)
+		// External packages whose dependency graph re-enters the main module
+		// cross the explicit one-way boundary: rejected, never typed.
+		ext := externalBackedgeImporter{packages: view, backedges: graph.backedges}
 		m.mu.Lock()
 		if m.sourceManifestEpoch != epoch || m.sourceSnapshotEpoch != snapshotEpoch || m.fset != fset {
 			m.mu.Unlock()
@@ -856,18 +747,12 @@ func (m *Module) externalImporter() (types.Importer, error) {
 			continue
 		}
 		m.ext = ext
-		m.extPkgs = mp
+		m.extView = view
+		m.worldFset = world.fset
 		m.externalImportPaths = externalImportPaths
-		m.extErrs = errs
-		m.externalBackedges = externalBackedges
-		m.metadata, m.metadataErr = metadata.graph, metadata.err
-		m.extClosure = nil
-		if metadata.graph != nil {
-			m.extClosure = newMetadataClosure(metadata.graph)
-			for _, path := range closureSeeds {
-				m.extClosure.add(path)
-			}
-		}
+		m.externalBackedges = graph.backedges
+		m.metadata = graph
+		m.extClosure = newMetadataClosure(graph)
 		m.sourcePackages = sourcePackages
 		m.sourcePackageDirs = sourcePackageDirs
 		m.savedSourceManifest = savedManifest
@@ -885,9 +770,6 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		m.reloadAttribution = reloadAttribution{}
 		m.fsetBaseline = fset.Base()
 		m.mu.Unlock()
-		if worldPublished != nil {
-			worldPublished(m, manifest)
-		}
 		// Return the local, not m.ext: a concurrent rebuildFset (which nils m.ext
 		// under m.mu) could otherwise be interleaved between the Unlock above and
 		// an unguarded re-read of the field, racing with that write. ext is a
@@ -896,15 +778,46 @@ func (m *Module) externalImporter() (types.Importer, error) {
 	}
 }
 
-// externalClosureLoads counts loads of the gsx-runtime dependency closure across
-// the whole process. Today that is one per Module; the shared external world
-// makes it one per distinct closure. Tests assert against it.
-var externalClosureLoads atomic.Int64
+// metadataLoadPaths is the metadata query's pattern set: the gsx runtime
+// (every skeleton imports it), gsx/std, every configured package, the
+// manifest's load roots and ./..., deduplicated in that order.
+func (m *Module) metadataLoadPaths(manifest *sourceview.Manifest) []string {
+	loadPaths := append(m.configuredLoadPaths(), manifest.LoadRoots()...)
+	loadPaths = append(loadPaths, "./...")
+	seen := make(map[string]bool, len(loadPaths))
+	unique := loadPaths[:0]
+	for _, path := range loadPaths {
+		if path != "" && !seen[path] {
+			seen[path] = true
+			unique = append(unique, path)
+		}
+	}
+	return unique
+}
 
-// sharedClosureLoads reports externalClosureLoads for tests. Delegates to the
-// exported SharedWorldLoads (sharedworld.go) so internal/codegen's own tests
-// and gen's cross-package tests read the identical counter.
-func sharedClosureLoads() int64 { return SharedWorldLoads() }
+// configuredLoadPaths lists the gsx runtime, gsx/std and every package the
+// configuration names: filters, LoadPkgs, aliases, renderers and class
+// mergers, including per-directory ones.
+func (m *Module) configuredLoadPaths() []string {
+	loadPaths := append([]string{gsxRuntimeImportPath, stdImportPath}, m.opts.FilterPkgs...)
+	loadPaths = append(loadPaths, m.opts.LoadPkgs...)
+	for _, a := range m.opts.Aliases {
+		loadPaths = append(loadPaths, a.PkgPath)
+	}
+	for _, r := range finalRendererAliases(m.opts.Renderers) {
+		loadPaths = append(loadPaths, r.PkgPath)
+	}
+	if m.opts.ClassMerger != nil {
+		loadPaths = append(loadPaths, m.opts.ClassMerger.PkgPath)
+	}
+	for _, options := range m.opts.PerDir {
+		loadPaths = append(loadPaths, options.FilterPkgs...)
+		if options.ClassMerger != nil {
+			loadPaths = append(loadPaths, options.ClassMerger.PkgPath)
+		}
+	}
+	return loadPaths
+}
 
 // externalLoads returns the number of external packages.Load calls performed
 // (test hook). Together with filterTableLoads it guards the warm-regen perf
@@ -1311,10 +1224,12 @@ func (m *Module) maybeRebuildFset() {
 	}
 }
 
-// rebuildFset discards the grown FileSet and the caches that hold positions into it
-// — ext, pkgTypes, targetDeclTypes, and pkgResults — together, so nothing live references the old fset (no orphaned
-// positions). The next externalImporter reloads ext into the fresh fset and recaptures
-// fsetBaseline; analyze re-parses into it. The import graph, dirty set, and overrides
+// rebuildFset discards the grown project FileSet and the caches that hold positions
+// into it — project syntax, pkgTypes, targetDeclTypes, and pkgResults — together, so
+// nothing live references the old fset (no orphaned positions). The next
+// externalImporter reloads the metadata graph and project syntax into the fresh fset
+// and recaptures fsetBaseline; analyze re-parses into it. External types are not
+// dropped: they live in the external world, whose FileSet is never rebuilt. The import graph, dirty set, and overrides
 // survive (path/content-based), so reverse-dependency invalidation keeps working.
 // Assumes analysisMu held by the caller (Package/Generate); takes m.mu for the writes.
 func (m *Module) rebuildFset() {
@@ -1322,17 +1237,14 @@ func (m *Module) rebuildFset() {
 	defer m.mu.Unlock()
 	m.recordInvalidation(m.retainedDirsLocked())
 	m.fset = token.NewFileSet()
+	// The view goes with the project syntax its metadata selected; the world
+	// it typed into, and worldFset, stay. Retained PackageResults are
+	// unaffected (their resolvers captured the pair at construction).
 	m.ext = nil
+	m.extView = nil
 	m.metadata = nil
-	m.metadataErr = nil
 	m.extClosure = nil
-	// sharedFset is re-set by the next externalImporter run that takes the fast
-	// path; retained PackageResults are unaffected (their resolvers captured
-	// the pair at construction).
-	m.sharedFset = nil
-	m.extPkgs = nil
 	m.externalImportPaths = map[string]bool{}
-	m.extErrs = nil
 	m.externalBackedges = map[string][]string{}
 	m.sourcePackages = map[string]projectSourcePackage{}
 	m.sourcePackageDirs = map[string]string{}

@@ -2,8 +2,6 @@ package codegen
 
 import (
 	"go/types"
-
-	"golang.org/x/tools/go/packages"
 )
 
 type configuredPackageRequest struct {
@@ -62,10 +60,12 @@ func (m *Module) configuredSourcePackages(requests []configuredPackageRequest) (
 				Err: &externalMainModuleBackedgeError{path: request.path, localDeps: localDeps}}
 		}
 
+		// A configured package is checked with bodies: its errors gate the
+		// configuration, which must not be silently partial.
 		m.mu.Lock()
-		errs := append([]packages.Error(nil), m.extErrs[request.path]...)
+		m.extClosure.add(request.path)
 		m.mu.Unlock()
-		if len(errs) != 0 {
+		if _, errs, err := externalViewOf(external).configured(request.path); err == nil && len(errs) != 0 {
 			return nil, nil, &ConfiguredPackageError{Where: request.where, Path: request.path, Reason: "type resolution failed", Err: errs[0]}
 		}
 		pkg, importErr := resolver.Import(request.path)

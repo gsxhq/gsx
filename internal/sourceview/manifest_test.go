@@ -640,8 +640,8 @@ func TestBuildRecordsDirListings(t *testing.T) {
 			t.Fatalf("skipped dir %s has a listing", key)
 		}
 	}
-	if !manifest.Witnessable() {
-		t.Fatal("Build manifest is not witnessable")
+	if _, err := manifest.GraphWitness(GraphWitnessInput{Dirs: []string{"."}}); err != nil {
+		t.Fatalf("Build manifest witness: %v", err)
 	}
 }
 
@@ -673,42 +673,81 @@ func TestRefreshDirsUpdatesListings(t *testing.T) {
 	if got := manifest.dirListings["a"].files; len(got) != 1 {
 		t.Fatalf("previous manifest listing mutated: %v", got)
 	}
-	if !refreshed.Witnessable() {
-		t.Fatal("refreshed manifest is not witnessable")
+	if _, err := refreshed.GraphWitness(GraphWitnessInput{Dirs: []string{"a"}}); err != nil {
+		t.Fatalf("refreshed manifest witness: %v", err)
 	}
 }
 
-func TestOverridesAreNotWitnessable(t *testing.T) {
+// TestOverridesAreWitnessed pins how a graph witness reads an editor buffer:
+// go list reads a Go file's header and embed lines from the overlay, so a
+// buffer that changes only a body witnesses as its saved file does, and one
+// that changes the header, adds a file or hides one witnesses differently. A
+// buffer in a directory no listing describes cannot be witnessed.
+func TestOverridesAreWitnessed(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "go.mod", "module example.com/app\n\ngo 1.26.1\n")
-	writeTestFile(t, root, "a/x.go", "package a\n")
+	writeTestFile(t, root, "a/x.go", "package a\n\nfunc X() int { return 1 }\n")
 	manifest, err := Build(BuildOptions{ModuleRoot: root, ModulePath: "example.com/app"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	derived, err := manifest.WithOverrides(map[string][]byte{filepath.Join(root, "a", "new.go"): []byte("package a\n")})
+	input := GraphWitnessInput{Dirs: []string{"a"}, Tree: true}
+	saved, err := manifest.GraphWitness(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if derived.Witnessable() {
-		t.Fatal("override-derived manifest is witnessable")
+	witness := func(snapshots map[string]FileSnapshot) (string, error) {
+		t.Helper()
+		derived, err := manifest.WithFileSnapshots(snapshots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return derived.GraphWitness(input)
+	}
+	x := filepath.Join(root, "a", "x.go")
+	for _, tc := range []struct {
+		name      string
+		snapshots map[string]FileSnapshot
+		same      bool
+	}{
+		{"body edit", map[string]FileSnapshot{x: PresentFile([]byte("package a\n\nfunc X() int { return 2 }\n"))}, true},
+		{"import edit", map[string]FileSnapshot{x: PresentFile([]byte("package a\n\nimport _ \"fmt\"\n\nfunc X() int { return 1 }\n"))}, false},
+		{"new file", map[string]FileSnapshot{filepath.Join(root, "a", "new.go"): PresentFile([]byte("package a\n"))}, false},
+		{"absent file", map[string]FileSnapshot{x: AbsentFile()}, false},
+	} {
+		got, err := witness(tc.snapshots)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if (got == saved) != tc.same {
+			t.Errorf("%s: witness equal to the saved one = %v, want %v", tc.name, got == saved, tc.same)
+		}
+	}
+	if _, err := witness(map[string]FileSnapshot{filepath.Join(root, "b", "new.go"): PresentFile([]byte("package b\n"))}); !errors.Is(err, ErrWitnessUnavailable) {
+		t.Fatalf("buffer in an unlisted directory: err = %v, want ErrWitnessUnavailable", err)
 	}
 }
 
-func TestBuildWithOverridesIsNotWitnessable(t *testing.T) {
+// TestGraphKeyOverlayOmitsGoBuffers: a graph key holds the overlay GSX
+// derives, never an authored Go buffer's bytes, which the witness covers.
+func TestGraphKeyOverlayOmitsGoBuffers(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "go.mod", "module example.com/app\n\ngo 1.26.1\n")
 	writeTestFile(t, root, "a/x.go", "package a\n")
-	manifest, err := Build(BuildOptions{
-		ModuleRoot: root,
-		ModulePath: "example.com/app",
-		Overrides:  map[string][]byte{filepath.Join(root, "a", "new.go"): []byte("package a\n")},
-	})
+	writeTestFile(t, root, "a/c.gsx", "package a\n\ncomponent C() {\n\t<p/>\n}\n")
+	manifest, err := Build(BuildOptions{ModuleRoot: root, ModulePath: "example.com/app"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.Witnessable() {
-		t.Fatal("Build with overrides is witnessable")
+	derived, err := manifest.WithOverrides(map[string][]byte{filepath.Join(root, "a", "x.go"): []byte("package a\n\nvar V = 1\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(derived.GraphKeyOverlay(), manifest.GraphKeyOverlay()) {
+		t.Fatalf("graph key overlay with a Go buffer = %v, want the saved one %v", derived.GraphKeyOverlay(), manifest.GraphKeyOverlay())
+	}
+	if _, ok := derived.Overlay()[filepath.Join(root, "a", "x.go")]; !ok {
+		t.Fatal("the Go buffer is missing from the go list overlay")
 	}
 }
 

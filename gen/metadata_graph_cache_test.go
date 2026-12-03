@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gsxhq/gsx/internal/codegen"
@@ -74,8 +75,8 @@ func TestMetadataGraphCache(t *testing.T) {
 }
 
 // TestModuleMetadataGraphSource pins the Module side of the metadata graph:
-// one acquisition per world load, through the Options source with the typed
-// load's patterns, a cache hit counted as one, and the closure gauge fed from
+// one acquisition per world load, through the Options source with the load's
+// patterns, no typed load beside it, a cache hit counted as one, and the closure gauge fed from
 // the graph. A test module requires gsx through a directory replacement,
 // which no graph witness covers, so a real cache hit is pinned by
 // TestMetadataGraphCache instead; here the source reports one. Not parallel:
@@ -104,17 +105,64 @@ func TestModuleMetadataGraphSource(t *testing.T) {
 	}
 	after := codegen.Counters()
 	if len(calls) != 1 || !slices.Contains(calls[0], "./...") {
-		t.Fatalf("source calls %v, want one with the typed load's ./... pattern", calls)
+		t.Fatalf("source calls %v, want one with the ./... pattern", calls)
 	}
 	if loads, hits := after.MetadataLoads-before.MetadataLoads, after.MetadataCacheHits-before.MetadataCacheHits; loads != 1 || hits != 1 {
 		t.Fatalf("%d metadata loads, %d cache hits; want 1 and 1", loads, hits)
 	}
-	if typed := after.TypedLoads - before.TypedLoads; typed < 1 {
-		t.Fatalf("%d typed loads; the metadata graph replaces none yet", typed)
+	if typed := after.TypedLoads - before.TypedLoads; typed != 0 {
+		t.Fatalf("%d typed loads; the metadata graph is the only load", typed)
 	}
 	// The gsx runtime and a's closure (b's strings and unicode/utf8, e's
 	// embed) are external.
 	if got := m.ExternalClosureSize(); got == 0 {
 		t.Fatal("ExternalClosureSize is 0 after analyzing a")
+	}
+}
+
+// TestMetadataGraphCacheServesOpenBuffers pins decision 2 of the lazy world
+// design: the editor reuses generate's graph cache. A language server's source
+// view carries every open buffer in its overlay. go list reads only a Go
+// file's header and embed lines, which the witness covers, so a buffer that
+// changes a body hits the graph its saved state stored, and one that changes
+// an import misses.
+func TestMetadataGraphCacheServesOpenBuffers(t *testing.T) {
+	t.Setenv("GSXCACHE", t.TempDir())
+	root := t.TempDir()
+	writeGraphDiffModule(t, root)
+	patterns := []string{"./..."}
+	prep := graphPrep(t, root)
+	if _, outcome, err := cachedGraph(prep.cacheDir, prep.goContext, prep.manifest, patterns, metadataGraphQuery); err != nil || !outcome.Stored {
+		t.Fatalf("saved state: outcome %+v, err %v; want stored", outcome, err)
+	}
+	withBuffer := func(t *testing.T, src string) graphCacheOutcome {
+		t.Helper()
+		prep := graphPrep(t, root)
+		manifest, err := prep.manifest.WithOverrides(map[string][]byte{filepath.Join(root, "a", "a.go"): []byte(src)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		graph, outcome, err := cachedGraph(prep.cacheDir, prep.goContext, manifest, patterns, metadataGraphQuery)
+		if err != nil {
+			t.Fatal(err)
+		}
+		live, err := codegen.ListMetadataGraph(prep.goContext, manifest, patterns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff, ok := graphReadFieldsEqual(graph, live); !ok {
+			t.Fatalf("cached graph differs from a live listing under the buffer (outcome %+v): %s", outcome, diff)
+		}
+		return outcome
+	}
+	saved := graphDiffModule["a/a.go"]
+	if outcome := withBuffer(t, saved); !outcome.Hit() {
+		t.Fatalf("unchanged buffer: outcome %+v, want a hit", outcome)
+	}
+	if outcome := withBuffer(t, strings.Replace(saved, "return 1", "return 2", 1)); !outcome.Hit() {
+		t.Fatalf("body edit: outcome %+v, want a hit", outcome)
+	}
+	if outcome := withBuffer(t, strings.Replace(saved, "import (", "import (\n\t_ \"fmt\"", 1)); outcome.Hit() {
+		t.Fatalf("import edit: outcome %+v, want a miss", outcome)
 	}
 }
