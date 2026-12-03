@@ -216,6 +216,9 @@ func (a lspAnalyzer) module(root, modPath string, merged config) (*codegen.Modul
 		ClassMerger: merged.classMerger,
 		URLPresets:  merged.urlPresets,
 		Lint:        merged.lint,
+		// Decision 2 of the lazy-world design: the editor reads the graph
+		// cache generate fills.
+		MetadataGraph: moduleMetadataGraphSource(),
 	})
 	if err != nil {
 		return nil, nil, err

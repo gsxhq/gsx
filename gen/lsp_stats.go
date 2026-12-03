@@ -21,8 +21,9 @@ var gsxDirWalks atomic.Int64
 // Stats implements lsp.StatsProvider: the process-wide load counters, the
 // whole-module walk counters, the work counters of every Module the server has
 // held (codegen.IndexCounters), and what the warm Modules retain right now.
-// Names ending in "Retained" are gauges and PackagesInvalidatedMax is a
-// high-water mark; the rest are monotonic counters.
+// Names ending in "Retained" and ExternalClosureSize (summed over the warm
+// Modules) are gauges and PackagesInvalidatedMax is a high-water mark; the
+// rest are monotonic counters.
 func (a lspAnalyzer) Stats() map[string]int64 {
 	c := codegen.Counters()
 	w := a.mods.workCounters()
@@ -31,6 +32,11 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 		"SharedWorldLoads":             c.SharedWorldLoads,
 		"SharedWorldHits":              c.SharedWorldHits,
 		"SharedWorldCoverageFallbacks": c.SharedWorldCoverageFallbacks,
+		"MetadataLoads":                c.MetadataLoads,
+		"MetadataCacheHits":            c.MetadataCacheHits,
+		"TypedLoads":                   c.TypedLoads,
+		"ExternalPackagesChecked":      c.ExternalPackagesChecked,
+		"GoFilesParsed":                c.GoFilesParsed,
 		"GSXPackagesAnalyzed":          int64(w.GSXAnalyses),
 		"IndexedPackageAnalyses":       int64(w.PackageAnalyses),
 		"GoPackagesChecked":            int64(w.GoPackageAnalyses),
@@ -48,7 +54,9 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 	out["ModuleWalks"] = out["ManifestWalks"] + out["GSXDirWalks"]
 	_, modules := a.mods.snapshot()
 	var retained codegen.RetainedCounts
+	var closure int
 	for _, m := range modules {
+		closure += m.ExternalClosureSize()
 		r := m.Retained()
 		retained.PackageResults += r.PackageResults
 		retained.GoAnalyses += r.GoAnalyses
@@ -60,6 +68,7 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 	out["GoAnalysesRetained"] = int64(retained.GoAnalyses)
 	out["TypesPackagesRetained"] = int64(retained.TypesPackages)
 	out["ExternalPackagesRetained"] = int64(retained.ExternalPackages)
+	out["ExternalClosureSize"] = int64(closure)
 	return out
 }
 

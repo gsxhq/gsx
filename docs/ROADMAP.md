@@ -549,7 +549,12 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   answering empty; the module loads in the background on the first open, with
   work-done progress, a 200 ms answer budget for `.go` during the load, and one
   `showMessage` per failed load (C7, U1–U6; transcript gates in
-  `internal/lsp/server_concurrency_test.go`). Open: cold first query
+  `internal/lsp/server_concurrency_test.go`). Lazy world step 1
+  (`2026-12-02-lazy-world-loading-design.md`): a metadata-only package graph
+  is listed beside the typed load, through the graph cache, and makes the
+  external closure measurable (`ExternalClosureSize`, `MetadataLoads`,
+  `TypedLoads`, `ExternalPackagesChecked`, `GoFilesParsed`); it changes no
+  analysis yet. Open: cold first query
   (module-wide load), a `.go` edit through a parse error still reloads, cold
   workspace/symbol, RSS, analysis that cannot be interrupted once running
   (codegen takes no context), and analyzer state that requests share rather

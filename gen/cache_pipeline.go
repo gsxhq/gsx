@@ -167,6 +167,33 @@ func prepareCache(g moduleGroup, config moduleGenerateConfig) (prep cachePrepara
 // just after go list on a graph cache miss.
 var beforeListGraph, afterListGraph func()
 
+// graphQuery is one go list query the graph cache serves: the generate
+// closure query (listGraph) or the Module's metadata query
+// (codegen.ListMetadataGraph).
+type graphQuery struct {
+	// identity is hashed into the key, so two queries never share an entry.
+	identity string
+	list     func(*codegen.GoCommandContext, *sourceview.Manifest, []string) (sourceview.Graph, error)
+	// underModuleRoot: the query runs with PWD at the module root, as
+	// go/packages runs go list, so main-module paths are spelled under the
+	// manifest's module root rather than under filepath.Dir(GOMOD), which go
+	// env reports through resolved symlinks.
+	underModuleRoot bool
+}
+
+// generateGraphQuery is the generate closure query. Its identity is empty,
+// which keeps its keys those of the single-query cache.
+var generateGraphQuery = graphQuery{list: listGraph}
+
+// metadataGraphQuery is the Module's metadata-only query
+// (codegen.MetadataGraphSource): run with -e, so it lists packages with
+// errors, which are never stored (see storeListedGraph).
+var metadataGraphQuery = graphQuery{
+	identity:        codegen.MetadataGraphQueryIdentity(),
+	list:            codegen.ListMetadataGraph,
+	underModuleRoot: true,
+}
+
 // loadGraphCached returns the go list graph for prep's selected closure plus
 // roots, reusing a stored graph whose witness matches the manifest. On a miss
 // it runs go list and stores the result only when the witnessed files still
@@ -179,12 +206,39 @@ func loadGraphCached(prep cachePreparation, roots []string) (sourceview.Graph, g
 		// No graph query ran; the module reports graph-query-failed.
 		return nil, graphCacheOutcome{}, err
 	}
-	key, goModDir, err := graphCacheKey(prep, patterns)
+	return cachedGraph(prep.cacheDir, prep.goContext, prep.manifest, patterns, generateGraphQuery)
+}
+
+// metadataGraphSource returns the Module metadata graph source backed by the
+// graph cache in cacheDir: a codegen.Module opened with it lists its
+// metadata-only graph once per witnessed source state, and a session after a
+// generate with the same configuration lists nothing.
+func metadataGraphSource(cacheDir string) codegen.MetadataGraphSource {
+	return func(context *codegen.GoCommandContext, manifest *sourceview.Manifest, patterns []string) (sourceview.Graph, bool, error) {
+		graph, outcome, err := cachedGraph(cacheDir, context, manifest, patterns, metadataGraphQuery)
+		return graph, outcome.Hit(), err
+	}
+}
+
+// moduleMetadataGraphSource is metadataGraphSource for the persistent cache
+// directory, or nil (codegen lists the graph uncached) when the cache is
+// disabled.
+func moduleMetadataGraphSource() codegen.MetadataGraphSource {
+	dir, ok := cacheDir()
+	if !ok {
+		return nil
+	}
+	return metadataGraphSource(dir)
+}
+
+// cachedGraph is loadGraphCached for any query and explicit patterns.
+func cachedGraph(cacheDirPath string, goContext *codegen.GoCommandContext, manifest *sourceview.Manifest, patterns []string, query graphQuery) (sourceview.Graph, graphCacheOutcome, error) {
+	key, goModDir, err := graphCacheKey(cacheDirPath, goContext, manifest, patterns, query)
 	if err != nil {
-		graph, listErr := listGraph(prep.goContext, prep.manifest, patterns)
+		graph, listErr := query.list(goContext, manifest, patterns)
 		return graph, graphCacheOutcome{Reason: graphUncacheable, Detail: err.Error()}, listErr
 	}
-	graph, outcome := lookupGraph(prep.cacheDir, key, prep.manifest, goModDir)
+	graph, outcome := lookupGraph(cacheDirPath, key, manifest, goModDir)
 	if outcome.Hit() {
 		return graph, outcome, nil
 	}
@@ -193,13 +247,13 @@ func loadGraphCached(prep cachePreparation, roots []string) (sourceview.Graph, g
 	// The manifest holds no listing of the unwalked directories embed
 	// patterns reach, so theirs are captured here and stored as go list
 	// read them.
-	unwalked := prep.manifest.CaptureUnwalkedListings()
-	statPaths := slices.Concat(prep.manifest.GraphStatPaths(), unwalked.Paths())
+	unwalked := manifest.CaptureUnwalkedListings()
+	statPaths := slices.Concat(manifest.GraphStatPaths(), unwalked.Paths())
 	statsBefore, statErr := statSnapshot(statPaths)
 	if beforeListGraph != nil {
 		beforeListGraph()
 	}
-	graph, err = listGraph(prep.goContext, prep.manifest, patterns)
+	graph, err = query.list(goContext, manifest, patterns)
 	if err != nil {
 		return nil, outcome, err
 	}
@@ -208,7 +262,7 @@ func loadGraphCached(prep cachePreparation, roots []string) (sourceview.Graph, g
 	}
 	// go list re-reads go.mod and go.sum: a graph listed after they changed
 	// must not be stored under the key of their earlier bytes.
-	if after, _, err := graphCacheKey(prep, patterns); err != nil {
+	if after, _, err := graphCacheKey(cacheDirPath, goContext, manifest, patterns, query); err != nil {
 		return graph, graphCacheOutcome{Reason: graphUncacheable, Detail: err.Error()}, nil
 	} else if after != key {
 		return graph, graphCacheOutcome{Reason: graphStoreSkipped, Detail: "graph key inputs changed while go list ran"}, nil
@@ -223,10 +277,10 @@ func loadGraphCached(prep cachePreparation, roots []string) (sourceview.Graph, g
 	if changed, ok := firstChanged(statPaths, statsBefore, statsAfter); ok {
 		return graph, graphCacheOutcome{Reason: graphStoreSkipped, Detail: changed + " changed while go list ran"}, nil
 	}
-	if changed, ok := unwalked.FirstDifference(prep.manifest.CaptureUnwalkedListings()); ok {
+	if changed, ok := unwalked.FirstDifference(manifest.CaptureUnwalkedListings()); ok {
 		return graph, graphCacheOutcome{Reason: graphStoreSkipped, Detail: "embedded directory " + changed + " changed while go list ran"}, nil
 	}
-	if stored := storeListedGraph(prep, key, goModDir, graph, unwalked); stored.Reason != "" {
+	if stored := storeListedGraph(cacheDirPath, manifest, patterns, key, goModDir, graph, unwalked); stored.Reason != "" {
 		outcome = stored
 	} else {
 		outcome.Stored = true
@@ -234,24 +288,28 @@ func loadGraphCached(prep cachePreparation, roots []string) (sourceview.Graph, g
 	return graph, outcome, nil
 }
 
-// graphCacheKey returns the graph key for patterns and the directory that
-// main-module paths are stored relative to: filepath.Dir of this run's GOMOD,
-// the root go list spells them from.
-func graphCacheKey(prep cachePreparation, patterns []string) (string, string, error) {
-	if prep.cacheDir == "" {
+// graphCacheKey returns the graph key for query over patterns and the
+// directory that main-module paths are stored relative to: the root go list
+// spells them from, filepath.Dir of this run's GOMOD or, for a query run
+// under the module root, the manifest's module root.
+func graphCacheKey(cacheDirPath string, goContext *codegen.GoCommandContext, manifest *sourceview.Manifest, patterns []string, query graphQuery) (string, string, error) {
+	if cacheDirPath == "" {
 		return "", "", errors.New("cache disabled")
 	}
-	goMod, err := prep.goContext.GoMod()
+	goMod, err := goContext.GoMod()
 	if err != nil {
 		return "", "", err
 	}
-	fingerprint, err := prep.goContext.CacheFingerprint()
+	fingerprint, err := goContext.CacheFingerprint()
 	if err != nil {
 		return "", "", err
 	}
-	key, err := graphKey(fingerprint, codegenIdentity(), prep.manifest, patterns)
+	key, err := graphKey(fingerprint, codegenIdentity(), query.identity, manifest, patterns)
 	if err != nil {
 		return "", "", err
+	}
+	if query.underModuleRoot {
+		return key, manifest.ModuleRoot(), nil
 	}
 	return key, filepath.Dir(goMod), nil
 }
@@ -259,16 +317,22 @@ func graphCacheKey(prep cachePreparation, patterns []string) (string, string, er
 // storeListedGraph stores a freshly listed graph under the manifest's witness,
 // with unwalked embedded directories as captured before go list, when a
 // re-read of the witnessed files still matches it. It returns the zero
-// outcome when the graph was stored.
-func storeListedGraph(prep cachePreparation, key, goModDir string, graph sourceview.Graph, unwalked *sourceview.UnwalkedListings) graphCacheOutcome {
+// outcome when the graph was stored. A graph with package errors is not
+// stored: an error can come from state no witness covers (a module missing
+// from the module cache, a network failure).
+func storeListedGraph(cacheDirPath string, manifest *sourceview.Manifest, patterns []string, key, goModDir string, graph sourceview.Graph, unwalked *sourceview.UnwalkedListings) graphCacheOutcome {
 	uncacheable := func(err error) graphCacheOutcome {
 		return graphCacheOutcome{Reason: graphUncacheable, Detail: err.Error()}
 	}
-	input, err := witnessInputForGraph(graph, prep.manifest)
+	if graph.HasErrors() {
+		return uncacheable(errors.New("graph lists package errors"))
+	}
+	input, err := witnessInputForGraph(graph, manifest)
 	if err != nil {
 		return uncacheable(err)
 	}
-	digest, err := prep.manifest.GraphWitnessFrom(input, unwalked)
+	input.Tree = slices.Contains(patterns, "./...")
+	digest, err := manifest.GraphWitnessFrom(input, unwalked)
 	if errors.Is(err, sourceview.ErrListingNotCaptured) {
 		// go list embedded from a directory the manifest's patterns did not
 		// reach before it ran.
@@ -281,14 +345,14 @@ func storeListedGraph(prep cachePreparation, key, goModDir string, graph sourcev
 	if err != nil {
 		return uncacheable(err)
 	}
-	disk, err := prep.manifest.DiskGraphWitness(input)
+	disk, err := manifest.DiskGraphWitness(input)
 	if err != nil {
 		return uncacheable(err)
 	}
 	if disk != digest {
 		return graphCacheOutcome{Reason: graphStoreSkipped, Detail: "witnessed files changed while go list ran"}
 	}
-	if err := storeGraph(prep.cacheDir, key, graphVariant{Witness: input, Digest: digest, Graph: stored}); err != nil {
+	if err := storeGraph(cacheDirPath, key, graphVariant{Witness: input, Digest: digest, Graph: stored}); err != nil {
 		return graphCacheOutcome{Reason: graphStoreFailed, Detail: err.Error()}
 	}
 	return graphCacheOutcome{}

@@ -3,7 +3,7 @@
 // subprocess. See docs/superpowers/specs/2026-12-02-lsp-performance-criteria.md
 // section 3 and `make bench-lsp`.
 //
-//	gsx-lspbench gen -preset M -out DIR
+//	gsx-lspbench gen -preset M -out DIR [-third-party-modules N -third-party-packages K]
 //	gsx-lspbench run -preset S,M -count 20 [-scenarios definition,hover] [-o bench.txt] [-summary summary.md]
 //	gsx-lspbench run -module /path/to/eos -probes eos-probes.json -count 20
 //
@@ -60,6 +60,8 @@ func gen(args []string) error {
 	out := fs.String("out", "", "output directory (must not exist or be empty)")
 	gsxRoot := fs.String("gsx-root", ".", "gsx repository the module's go.mod replaces github.com/gsxhq/gsx with")
 	gsxBin := fs.String("gsx", "", "gsx binary used to run `gsx generate` in the new module (built from -gsx-root when empty)")
+	thirdParty := fs.Int("third-party-modules", -1, "third-party modules, only the first in the .go probes' closure (default: the preset's)")
+	thirdPartyPackages := fs.Int("third-party-packages", -1, "packages per third-party module (default: the preset's)")
 	_ = fs.Parse(args)
 	if *out == "" {
 		return errors.New("gen: -out is required")
@@ -77,14 +79,20 @@ func gen(args []string) error {
 	if bin, err = filepath.Abs(bin); err != nil {
 		return err
 	}
-	return generate(*preset, *out, root, bin)
+	params, ok := lspbench.Presets[*preset]
+	if !ok {
+		return fmt.Errorf("unknown preset %q (have %s)", *preset, strings.Join(lspbench.PresetNames, ", "))
+	}
+	if *thirdParty >= 0 {
+		params.ThirdPartyModules = *thirdParty
+	}
+	if *thirdPartyPackages >= 0 {
+		params.ThirdPartyPackages = *thirdPartyPackages
+	}
+	return generate(*preset, params, *out, root, bin)
 }
 
-func generate(preset, out, gsxRoot, gsxBin string) error {
-	params, ok := lspbench.Presets[preset]
-	if !ok {
-		return fmt.Errorf("unknown preset %q (have %s)", preset, strings.Join(lspbench.PresetNames, ", "))
-	}
+func generate(preset string, params lspbench.Params, out, gsxRoot, gsxBin string) error {
 	start := time.Now()
 	if _, err := lspbench.Generate(out, gsxRoot, params); err != nil {
 		return err
@@ -267,7 +275,7 @@ func presetModule(preset, gsxRoot, gsxBin, work string) (string, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return "", err
 	}
-	if err := generate(preset, dir, gsxRoot, gsxBin); err != nil {
+	if err := generate(preset, params, dir, gsxRoot, gsxBin); err != nil {
 		return "", err
 	}
 	return dir, os.WriteFile(filepath.Join(dir, ".complete"), nil, 0o644)

@@ -22,6 +22,11 @@ import (
 type GraphWitnessInput struct {
 	Dirs       []string
 	EmbedFiles []string
+	// Tree witnesses the whole main-module directory tree as well, for a
+	// graph listed with the ./... pattern: a directory gaining its first Go
+	// file, or a new directory, changes what ./... matches without touching
+	// any directory in Dirs.
+	Tree bool `json:",omitempty"`
 }
 
 // ErrWitnessUnavailable reports that the manifest cannot prove what go list
@@ -252,6 +257,12 @@ func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSour
 			return "", err
 		}
 	}
+	if input.Tree {
+		w.field("tree")
+		if err := manifest.writeTreeWitness(&w, src, overlayNames); err != nil {
+			return "", err
+		}
+	}
 	w.count(len(embeds))
 	for _, embed := range embeds {
 		w.field(embed)
@@ -329,6 +340,65 @@ func witnessPrefixes(dir string) []string {
 		}
 	}
 	return prefixes
+}
+
+// writeTreeWitness writes every directory the ./... pattern can reach, as
+// cmd/go walks it from the module root: each listed directory's witness and
+// its subdirectory names, recursing into each subdirectory; a directory with
+// no Go file contributes only that fact. A nested module,
+// an unimportable name, or an entry the walk does not enter (a symlink, or
+// one created after the walk) ends that branch, as it ends cmd/go's.
+func (manifest *Manifest) writeTreeWitness(w *witnessWriter, src witnessSource, overlayNames map[string][]string) error {
+	queue := []string{"."}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		w.field(dir)
+		node, err := src.node(dir)
+		if err != nil {
+			return err
+		}
+		switch node.kind {
+		case witnessListed:
+			if node.goMod && dir != "." {
+				w.field("nested-module")
+				continue
+			}
+			// ./... matches only a directory holding Go files, so for one
+			// without, what can change the match is a Go file appearing.
+			if hasGoFile(node.files) || hasGoFile(overlayNames[dir]) {
+				w.field("package")
+				if err := manifest.writePresentDir(w, dir, node, overlayNames, src); err != nil {
+					return err
+				}
+			} else {
+				w.field("no-go")
+			}
+			subdirs := slices.Clone(node.subdirs)
+			slices.Sort(subdirs)
+			w.count(len(subdirs))
+			for _, name := range subdirs {
+				w.field(name)
+				queue = append(queue, path.Join(dir, name))
+			}
+		case witnessNestedModule:
+			w.field("nested-module")
+		case witnessUnimportable:
+			w.field("unimportable")
+		case witnessUnrecorded:
+			if dir == "." {
+				return witnessUnavailable("module root is not listed")
+			}
+			w.field("unrecorded")
+		default:
+			return witnessUnavailable("directory %s did not resolve", dir)
+		}
+	}
+	return nil
+}
+
+func hasGoFile(names []string) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return strings.HasSuffix(name, ".go") })
 }
 
 // writeDirWitness writes the state of every directory from the root down to

@@ -58,19 +58,24 @@ func (c config) moduleGenerateConfig(useCache bool) moduleGenerateConfig {
 // codegenOptions is the codegen.Options projection of the module's knobs; the
 // caller adds the module identity (root, path) and any load context.
 func (c moduleGenerateConfig) codegenOptions() codegen.Options {
+	var metadataGraph codegen.MetadataGraphSource
+	if c.useCache {
+		metadataGraph = moduleMetadataGraphSource()
+	}
 	return codegen.Options{
-		FilterPkgs:   c.filterPkgs,
-		Aliases:      c.aliases,
-		Renderers:    c.renderers,
-		Classifier:   c.classifier,
-		CSSMin:       c.cssMin,
-		JSMin:        c.jsMin,
-		JSONMin:      c.jsonMin,
-		CSSMinify:    c.cssMinify,
-		JSMinify:     c.jsMinify,
-		VerbatimTags: c.verbatimTags,
-		ClassMerger:  c.classMerger,
-		Lint:         c.lint,
+		MetadataGraph: metadataGraph,
+		FilterPkgs:    c.filterPkgs,
+		Aliases:       c.aliases,
+		Renderers:     c.renderers,
+		Classifier:    c.classifier,
+		CSSMin:        c.cssMin,
+		JSMin:         c.jsMin,
+		JSONMin:       c.jsonMin,
+		CSSMinify:     c.cssMinify,
+		JSMinify:      c.jsMinify,
+		VerbatimTags:  c.verbatimTags,
+		ClassMerger:   c.classMerger,
+		Lint:          c.lint,
 	}
 }
 

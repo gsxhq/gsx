@@ -385,6 +385,9 @@ func analyzeUnusedImports(files []string, overlay map[string][]byte, opts fmtOpt
 		o := opts(g.root)
 		o.ModuleRoot = g.root
 		o.ModulePath = g.modPath
+		if o.MetadataGraph == nil {
+			o.MetadataGraph = moduleMetadataGraphSource()
+		}
 		m, err := codegen.Open(o)
 		if err != nil {
 			continue // not loadable → syntactic-only fallback (no removal, no diagnostics)

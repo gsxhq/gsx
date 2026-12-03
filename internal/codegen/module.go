@@ -125,6 +125,10 @@ type Options struct {
 	// Lint is the module's [lint] policy: it switches lint diagnostics off or
 	// promotes them to errors in every diagnostic list the Module returns.
 	Lint diag.LintPolicy
+	// MetadataGraph, when non-nil, supplies the metadata-only package graph
+	// built beside the typed load (gen serves it from the graph cache); nil
+	// lists it with ListMetadataGraph. Unused in Bundle mode.
+	MetadataGraph MetadataGraphSource
 }
 
 // Module is a warm, in-process analysis graph for one module root. It is the
@@ -200,6 +204,9 @@ type Module struct {
 	externalImportPaths       map[string]bool                     // exact path set published by ext; safe retained superset for later GSX import edits
 	extErrs                   map[string][]packages.Error         // per-package load/type errors from the ext load (filter packages must not be silently partial)
 	externalBackedges         map[string][]string                 // external path -> transitive main-module imports; rejected semantic boundary
+	metadata                  *metadataGraph                      // metadata-only graph listed beside the typed load; published and dropped with ext; nil when its load failed
+	metadataErr               error                               // why metadata is nil after a load (observability; analysis never reads it)
+	extClosure                *metadataClosure                    // external closure of the configured packages and every package type-checked since ext was published; guarded by mu
 	sourcePackages            map[string]projectSourcePackage     // abs dir -> authoritative active compiled Go files from the ext load
 	sourcePackageDirs         map[string]string                   // exact module-local import path -> clean abs dir, built once with sourcePackages
 	sourceGsxDirs             map[string]bool                     // authoritative module-owned dirs containing GSX source; public watch output filter
@@ -751,6 +758,9 @@ func (m *Module) externalImporter() (types.Importer, error) {
 				loadPaths = append(loadPaths, options.ClassMerger.PkgPath)
 			}
 		}
+		// The configured packages are checked whatever is analyzed, so they
+		// seed the external closure (ExternalClosureSize).
+		closureSeeds := append([]string(nil), loadPaths...)
 		loadPaths = append(loadPaths, manifest.LoadRoots()...)
 		loadPaths = append(loadPaths, "./...")
 		seenLoadPath := make(map[string]bool, len(loadPaths))
@@ -765,7 +775,20 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		if err := m.validateGoCommandContext(); err != nil {
 			return nil, err
 		}
+		// The metadata graph is listed beside the typed load, concurrently so
+		// a cold load waits for the slower of the two rather than their sum.
+		// Its outcome never changes the typed load's.
+		type metadataResult struct {
+			graph *metadataGraph
+			err   error
+		}
+		metadataDone := make(chan metadataResult, 1)
+		go func() {
+			graph, err := m.loadMetadataGraph(manifest, loadPaths)
+			metadataDone <- metadataResult{graph, err}
+		}()
 		pkgs, loadErr := m.loadExternalGraph(cfg, loadPaths)
+		metadata := <-metadataDone
 		contextErr := m.validateGoCommandContext()
 		m.mu.Lock()
 		m.extLoads++
@@ -837,6 +860,14 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		m.externalImportPaths = externalImportPaths
 		m.extErrs = errs
 		m.externalBackedges = externalBackedges
+		m.metadata, m.metadataErr = metadata.graph, metadata.err
+		m.extClosure = nil
+		if metadata.graph != nil {
+			m.extClosure = newMetadataClosure(metadata.graph)
+			for _, path := range closureSeeds {
+				m.extClosure.add(path)
+			}
+		}
 		m.sourcePackages = sourcePackages
 		m.sourcePackageDirs = sourcePackageDirs
 		m.savedSourceManifest = savedManifest
@@ -854,6 +885,9 @@ func (m *Module) externalImporter() (types.Importer, error) {
 		m.reloadAttribution = reloadAttribution{}
 		m.fsetBaseline = fset.Base()
 		m.mu.Unlock()
+		if worldPublished != nil {
+			worldPublished(m, manifest)
+		}
 		// Return the local, not m.ext: a concurrent rebuildFset (which nils m.ext
 		// under m.mu) could otherwise be interleaved between the Unlock above and
 		// an unguarded re-read of the field, racing with that write. ext is a
@@ -1289,6 +1323,9 @@ func (m *Module) rebuildFset() {
 	m.recordInvalidation(m.retainedDirsLocked())
 	m.fset = token.NewFileSet()
 	m.ext = nil
+	m.metadata = nil
+	m.metadataErr = nil
+	m.extClosure = nil
 	// sharedFset is re-set by the next externalImporter run that takes the fast
 	// path; retained PackageResults are unaffected (their resolvers captured
 	// the pair at construction).
