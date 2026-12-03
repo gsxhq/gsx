@@ -119,6 +119,9 @@ type watchedFilesAnalyzer struct {
 	refreshCalls [][]string
 	affected     []string
 	analyses     []string
+	// analyzed, when set, is closed by the first Analyze; RefreshDisk waits
+	// for it, so a test can order a refresh after an analysis that has finished.
+	analyzed     chan struct{}
 	refreshErr   error
 	refreshErrs  []error
 	refreshIndex int
@@ -142,6 +145,13 @@ func dynamicRenameInitializeFrame(prepareSupport bool) string {
 }
 
 func (a *watchedFilesAnalyzer) RefreshDisk(paths []string) ([]string, error) {
+	if a.analyzed != nil {
+		select {
+		case <-a.analyzed:
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("RefreshDisk: no analysis finished before the refresh")
+		}
+	}
 	a.refreshCalls = append(a.refreshCalls, append([]string(nil), paths...))
 	err := a.refreshErr
 	if a.refreshIndex < len(a.refreshErrs) {
@@ -153,6 +163,9 @@ func (a *watchedFilesAnalyzer) RefreshDisk(paths []string) ([]string, error) {
 
 func (a *watchedFilesAnalyzer) Analyze(dir string, _ map[string][]byte) (*Package, error) {
 	a.analyses = append(a.analyses, filepath.Clean(dir))
+	if a.analyzed != nil && len(a.analyses) == 1 {
+		close(a.analyzed)
+	}
 	return &Package{}, nil
 }
 
@@ -421,7 +434,9 @@ func TestDidChangeWatchedFilesRefreshesAllEventKindsAndOpenAffectedPackages(t *t
 	changed := filepath.Join(closedDir, "changed.gsx")
 	created := filepath.Join(closedDir, "created.gsx")
 	deleted := filepath.Join(closedDir, "deleted.gsx")
-	analyzer := &watchedFilesAnalyzer{affected: []string{openDir, closedDir}}
+	// The didOpen analysis finishes before the watched refresh runs, so the
+	// refresh does not supersede it and both analyses are observed.
+	analyzer := &watchedFilesAnalyzer{affected: []string{openDir, closedDir}, analyzed: make(chan struct{})}
 	frames := initFrame() + didOpenFrame(pathToURI(openPath), "package page\ncomponent Page() { <p/> }\n")
 	frames += jsonFrame(map[string]any{
 		"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
