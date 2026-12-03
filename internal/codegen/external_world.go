@@ -266,6 +266,9 @@ func (v *externalView) Import(path string) (*types.Package, error) {
 // configured types path as a configured package and returns its types with
 // the errors of a check with bodies, in go/packages order.
 func (v *externalView) configured(path string) (*types.Package, []packages.Error, error) {
+	if v == nil {
+		return nil, nil, fmt.Errorf("cached importer: %q not loaded", path)
+	}
 	if v.graph.packages[path] == nil || !v.graph.isExternalChecked(path) {
 		return nil, nil, fmt.Errorf("cached importer: %q not loaded", path)
 	}
@@ -592,10 +595,15 @@ func (v *externalView) check(meta *sourceview.PackageMetadata, e *viewEntry, dep
 	return externalPackage{pkg: pkg, errs: errs, healthy: healthy, full: full}
 }
 
-// externalViewOf returns the view behind a non-Bundle Module's external
-// importer.
+// externalViewOf returns the view behind a Module's external importer; nil
+// for a Bundle's prebuilt importer.
 func externalViewOf(imp types.Importer) *externalView {
-	return imp.(externalBackedgeImporter).packages.(*externalView)
+	guarded, ok := imp.(externalBackedgeImporter)
+	if !ok {
+		return nil
+	}
+	view, _ := guarded.packages.(*externalView)
+	return view
 }
 
 // importerFunc adapts a function to types.Importer.

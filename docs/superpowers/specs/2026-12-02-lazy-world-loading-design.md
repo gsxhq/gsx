@@ -1,6 +1,6 @@
 # Lazy world loading
 
-Status: accepted 2026-12-03 (decisions in section 6); step 1 is next. Step 3 of the LSP performance plan (`2026-12-02-lsp-performance-criteria.md`, lesson 1). No number below is measured unless it cites section 8 of that spec; the rest are estimates that step 1 replaces with counters.
+Status: accepted 2026-12-03 (decisions in section 6); steps 1 and 2 landed (step 2 notes at the end of section 5), step 3 is next. Step 3 of the LSP performance plan (`2026-12-02-lsp-performance-criteria.md`, lesson 1). No number below is measured unless it cites section 8 of that spec; the rest are estimates that step 1 replaces with counters.
 
 ## 1. Goal and non-goals
 
@@ -143,6 +143,10 @@ Each step ships alone. Byte-identity for every step: `go test ./internal/corpus 
 | 5 | Package keys, index tier, LRU, streamed shard builds | C8, C5 warm after eviction | references after evicting a typed package: 0 analyses when keys match; `HeapInuse` after forced GC within 15% of budget; retained-package gauge bounded at 2N as at N |
 
 **Step 2 probe (throwaway, by the adversarial reviewer).** For every external package reachable from the corpus, the examples and eos, compare the full-load and body-less `types.Package`: every package-level object's `types.ObjectString`, method sets, and adjusted and physical positions. Any difference blocks the step.
+
+**Step 2 as built.** Two choices go beyond the text above; neither changes a decision.
+- World entries are keyed by a recursive package key (3.6's shape: metadata, compiled files, Go version, dependencies' keys) rather than by import path alone. The world's own identity is as in 3.5; the key makes an entry impossible to bind to dependencies of other content, which a path key would only avoid by the origin hash. Contents under the module cache, the build cache and a release GOROOT are fixed by the key; other files are stamped.
+- Decision 2 needed the graph cache check itself to accept open buffers: a manifest with overrides stays witnessable (the witness already reads overlaid headers and embed lines; an overlay entry in a directory no listing describes is unwitnessable), and the graph key leaves authored Go buffers' bytes to the witness.
 
 ## 6. Risks and open decisions
 
