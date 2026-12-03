@@ -103,7 +103,6 @@ func newMetadataGraph(graph sourceview.Graph, goArch, moduleRoot, physicalRoot, 
 	}
 	imports := make(map[string][]string, len(graph))
 	for path, metadata := range graph {
-		metadata := metadata
 		g.packages[path] = &metadata
 		imports[path] = metadata.Imports
 		if dir, ok := metadataProjectDir(&metadata, moduleRoot, physicalRoot, modulePath); ok {
