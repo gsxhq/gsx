@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -178,4 +179,47 @@ func formatErrors(errs []packages.Error) string {
 		out += fmt.Sprintf("\n  %d %s: %s", err.Kind, err.Pos, err.Msg)
 	}
 	return out
+}
+
+// TestLazyProjectSyntaxReadsCgoOutputsAtLoad pins that a main-module cgo
+// package's compiled files, which cmd/go writes to the build cache, are read
+// at load as the eager load read them: a cache trim before the package is
+// first parsed must not turn into read errors.
+func TestLazyProjectSyntaxReadsCgoOutputsAtLoad(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping module-load test in -short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	cache := t.TempDir()
+	t.Setenv("GOCACHE", cache)
+	t.Setenv("CGO_ENABLED", "1")
+	root := t.TempDir()
+	writeFile(t, root, "go.mod", "module example.com/app\n\ngo 1.26.1\n\nrequire github.com/gsxhq/gsx v0.0.0\n\nreplace github.com/gsxhq/gsx => "+repoRoot(t)+"\n")
+	writeFile(t, root, "cg/cg.go", "package cg\n\n// static int one(void) { return 1; }\nimport \"C\"\n\nfunc One() int { return int(C.one()) }\n")
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.externalImporter(); err != nil {
+		t.Fatal(err)
+	}
+	pkg, found, _ := m.targetSourcePackage(filepath.Join(root, "cg"))
+	if !found {
+		t.Fatal("no cg package")
+	}
+	if len(pkg.syntax.outside) == 0 {
+		t.Fatalf("cg's compiled files %v include no cgo output from the build cache", pkg.syntax.filenames)
+	}
+	if err := os.RemoveAll(cache); err != nil {
+		t.Fatal(err)
+	}
+	syntax := pkg.syntax.parsed()
+	if len(syntax.metadataErrors) != 0 || len(syntax.invariantErrors) != 0 {
+		t.Fatalf("cg parsed after a cache trim: %s %v", formatErrors(syntax.metadataErrors), syntax.invariantErrors)
+	}
+	if len(syntax.syntaxByFile) != len(pkg.syntax.filenames) {
+		t.Fatalf("cg retained %d files of %d", len(syntax.syntaxByFile), len(pkg.syntax.filenames))
+	}
 }

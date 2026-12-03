@@ -67,6 +67,11 @@ type projectSyntaxStore struct {
 	// invariant check reads.
 	compiledGoFiles []string
 	listErrors      []packages.Error
+	// outside holds, read at load, the compiled files outside the module
+	// that the overlay does not supply: cmd/go's cgo outputs in the build
+	// cache. The manifest holds no bytes for them and a cache trim may
+	// remove them before the package is first parsed.
+	outside map[string]loadRead
 
 	mu     sync.Mutex
 	done   bool
@@ -92,14 +97,41 @@ func (s *projectSyntaxStore) parsed() projectSyntax {
 	return s.result
 }
 
+// loadRead is one file's content, or the error reading it, at load.
+type loadRead struct {
+	content []byte
+	err     error
+}
+
+// readOutside reads filenames' compiled files that lie outside the module
+// and are not in the overlay (projectSyntaxStore.outside); nil when none do.
+func (src *projectSyntaxSource) readOutside(filenames []string) map[string]loadRead {
+	var out map[string]loadRead
+	for _, filename := range filenames {
+		if _, owned := logicalProjectPath(filepath.Clean(filename), src.moduleRoot, src.physicalRoot); owned {
+			continue
+		}
+		if _, ok := src.overlay[filename]; ok {
+			continue
+		}
+		if out == nil {
+			out = map[string]loadRead{}
+		}
+		content, err := os.ReadFile(filename)
+		out[filename] = loadRead{content: content, err: err}
+	}
+	return out
+}
+
 // parseLocked parses the compiled files concurrently into the load's
 // FileSet. Content is a swap's pending bytes, else the overlay entry, else the
 // load manifest's snapshot of the file, else the disk: the manifest holds the
 // bytes of every authored Go file as the load saw them, so a file written
 // after the load (a generated .x.go, an unrefreshed edit) cannot enter a
-// package cmd/go described from other bytes. A file the manifest does not hold
-// readable (a cgo output in the build cache, a file that became unreadable) is
-// read from disk, which reproduces go/packages' read error exactly.
+// package cmd/go described from other bytes. A file outside the module (a cgo
+// output in the build cache) was read at load (outside). A module file the
+// manifest does not hold readable (one that became unreadable) is read from
+// disk, which reproduces go/packages' read error exactly.
 func (s *projectSyntaxStore) parseLocked() projectSyntax {
 	src := s.source
 	type result struct {
@@ -185,6 +217,9 @@ func (s *projectSyntaxStore) contentLocked(filename string) ([]byte, error) {
 	}
 	if content, ok := src.overlay[filename]; ok {
 		return content, nil
+	}
+	if read, ok := s.outside[filename]; ok {
+		return read.content, read.err
 	}
 	if src.manifest != nil {
 		if snapshot, ok := src.manifest.FileSnapshot(path); ok {

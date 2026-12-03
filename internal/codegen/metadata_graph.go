@@ -198,15 +198,17 @@ func (g *metadataGraph) projectSourcePackages(src *projectSyntaxSource, loadDir 
 	metadata := g.sourcePackages(src.excludedFiles, src.moduleRoot, src.physicalRoot, loadDir)
 	out := make(map[string]projectSourcePackage, len(metadata))
 	for dir, source := range metadata {
+		filenames := compiledGoFiles(g.packages[source.pkgPath], loadDir)
 		out[dir] = projectSourcePackage{
 			pkgPath:         source.pkgPath,
 			name:            source.name,
 			compiledGoFiles: source.compiledGoFiles,
 			syntax: &projectSyntaxStore{
 				source:          src,
-				filenames:       compiledGoFiles(g.packages[source.pkgPath], loadDir),
+				filenames:       filenames,
 				compiledGoFiles: source.compiledGoFiles,
 				listErrors:      source.listErrors,
+				outside:         src.readOutside(filenames),
 			},
 			sizes:     g.sizes,
 			goVersion: source.goVersion,
