@@ -312,15 +312,11 @@ func (m *Module) ResolveImportCandidates(dir, name, symbol string) []string {
 	return cands // nothing eliminated it; let the caller offer them all
 }
 
-// importCandidatePackageNames combines the safe external type graph with the
-// authoritative main-module identities partitioned out of it. External
-// dependencies that re-enter the main module are absent: they are unsupported
-// imports, not code-action candidates.
-func (m *Module) importCandidatePackageNames(graph map[string]*types.Package) map[string]string {
-	names := make(map[string]string, len(graph))
-	for path, pkg := range graph {
-		names[path] = pkg.Name()
-	}
+// importCandidatePackageNames combines the external dependency graph's names
+// with the authoritative module-local source package names.
+func (m *Module) importCandidatePackageNames(graph depGraph) map[string]string {
+	names := make(map[string]string, len(graph.names))
+	maps.Copy(names, graph.names)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, source := range m.sourcePackages {
@@ -331,36 +327,57 @@ func (m *Module) importCandidatePackageNames(graph map[string]*types.Package) ma
 	return names
 }
 
-// depGraphPackages returns path -> *types.Package for every COMPLETE package
-// the module's external importer loaded, keyed by import path (see
-// completeDepGraphPackages, which does the actual Complete() gating and is
-// exercised directly by TestDepGraphPackagesSkipsIncomplete since a real
-// mapImporter here always comes from a live packages.Load).
+// depGraph is the module's external dependency graph for import candidates:
+// every package the external importer serves, by import path, with its
+// declared name, and the types of one on request.
+type depGraph struct {
+	names map[string]string
+	// load returns path's complete types, nil when the importer cannot
+	// serve them. A normal Module types path on first request.
+	load func(path string) *types.Package
+}
+
+// depGraphPackages returns the external dependency graph: in a normal Module
+// the metadata graph's external packages, named by cmd/go and typed only on
+// request; in Bundle mode every COMPLETE package of the prebuilt importer (see
+// completeDepGraphPackages, exercised directly by
+// TestDepGraphPackagesSkipsIncomplete).
 //
-// packages.Load's NeedDeps hands back the FULL transitive closure, not just
-// the packages a caller explicitly requested, so this graph always contains
-// std-internal packages incidentally reached through something else in the
-// graph (e.g. the gsx runtime imports "encoding/json", which imports
-// "encoding/json/internal": that package is in every Module's dep graph, and
-// is named "internal", making it a false candidate for an undefined `internal`
-// qualifier). It also contains a legitimate same-tree project-local `internal`
-// package the same way. Neither is filtered HERE: this function has no
-// per-call knowledge of which .gsx package is asking, so it cannot apply Go's
-// "importer must be rooted at the parent of internal" rule. Its caller,
-// ResolveImportCandidates, has that context (the dir argument) and applies
-// stdpath.InternalVisible to every candidate from this graph (and from
-// stdlibIndex) before returning.
-func (m *Module) depGraphPackages() map[string]*types.Package {
+// The graph is the load's full transitive closure, not just the packages a
+// caller explicitly requested, so it always contains std-internal packages
+// incidentally reached through something else in the graph (e.g. the gsx
+// runtime imports "encoding/json", which imports "encoding/json/internal":
+// that package is in every Module's dep graph, and is named "internal",
+// making it a false candidate for an undefined `internal` qualifier). Neither
+// that nor a project-local `internal` package is filtered HERE: this function
+// has no per-call knowledge of which .gsx package is asking, so it cannot
+// apply Go's "importer must be rooted at the parent of internal" rule. Its
+// callers have that context (the dir argument) and apply
+// stdpath.InternalVisible to every candidate.
+func (m *Module) depGraphPackages() depGraph {
+	empty := depGraph{names: map[string]string{}, load: func(string) *types.Package { return nil }}
 	ext, err := m.externalImporter()
 	if err != nil {
-		return map[string]*types.Package{}
+		return empty
 	}
 	if m.opts.Bundle == nil {
-		m.mu.Lock()
-		packages := make(mapImporter, len(m.extPkgs))
-		maps.Copy(packages, m.extPkgs)
-		m.mu.Unlock()
-		return completeDepGraphPackages(packages)
+		view := externalViewOf(ext)
+		names := map[string]string{}
+		for path := range view.graph.packages {
+			if name := view.graph.externalName(path); name != "" {
+				names[path] = name
+			}
+		}
+		return depGraph{names: names, load: func(path string) *types.Package {
+			if names[path] == "" {
+				return nil
+			}
+			pkg, err := ext.Import(path)
+			if err != nil {
+				return nil
+			}
+			return pkg
+		}}
 	}
 	mi, ok := ext.(mapImporter)
 	if !ok {
@@ -369,9 +386,14 @@ func (m *Module) depGraphPackages() map[string]*types.Package {
 		// so this assertion succeeds in bundle mode too and the graph IS
 		// enumerable there. A future importer.Importer that is not a mapImporter
 		// would land here and yield an empty (not panicking) graph instead.
-		return map[string]*types.Package{}
+		return empty
 	}
-	return completeDepGraphPackages(mi)
+	complete := completeDepGraphPackages(mi)
+	names := make(map[string]string, len(complete))
+	for path, pkg := range complete {
+		names[path] = pkg.Name()
+	}
+	return depGraph{names: names, load: func(path string) *types.Package { return complete[path] }}
 }
 
 // completeDepGraphPackages filters mi down to path -> *types.Package for every
@@ -396,9 +418,10 @@ func completeDepGraphPackages(mi mapImporter) map[string]*types.Package {
 // main-module source is rebuilt through resolver; remaining stdlib-table
 // candidates use cached gc export data. A load failure reports false: better to
 // offer one fewer candidate than add a wrong import.
-func (m *Module) packageExports(graph map[string]*types.Package, resolver *sourceDeclResolver, path, symbol string) bool {
-	if pkg, ok := graph[path]; ok {
-		return pkg.Scope().Lookup(symbol) != nil
+func (m *Module) packageExports(graph depGraph, resolver *sourceDeclResolver, path, symbol string) bool {
+	if _, ok := graph.names[path]; ok {
+		pkg := graph.load(path)
+		return pkg != nil && pkg.Scope().Lookup(symbol) != nil
 	}
 	if resolver != nil {
 		m.mu.Lock()

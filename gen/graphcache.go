@@ -90,7 +90,7 @@ func graphKey(fingerprint, identity, query string, manifest *sourceview.Manifest
 	for _, pattern := range patterns {
 		field([]byte(pattern))
 	}
-	overlay, err := overlayByRel(manifest.Overlay(), manifest.PhysicalRoot(), manifest.ModuleRoot())
+	overlay, err := overlayByRel(manifest.GraphKeyOverlay(), manifest.PhysicalRoot(), manifest.ModuleRoot())
 	if err != nil {
 		return "", fmt.Errorf("graph key: %w", err)
 	}

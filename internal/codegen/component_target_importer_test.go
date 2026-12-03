@@ -844,7 +844,7 @@ var _ = nested.View
 		t.Fatal(err)
 	}
 	if pkg.Scope().Lookup("View") == nil {
-		t.Fatalf("parent module overlay hid nested generated output; root load errors=%v", module.extErrs["example.com/app"])
+		t.Fatalf("parent module overlay hid nested generated output; root list errors=%v", listErrors(module.metadata.packages["example.com/app"]))
 	}
 }
 

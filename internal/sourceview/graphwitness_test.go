@@ -393,18 +393,9 @@ func TestGraphWitnessUnavailable(t *testing.T) {
 			}
 			return refreshed
 		}},
-		{name: "build overrides", input: GraphWitnessInput{Dirs: []string{"a"}}, manifest: func(t *testing.T, root string) *Manifest {
-			manifest, err := Build(BuildOptions{ModuleRoot: root, ModulePath: "example.com/app", Overrides: map[string][]byte{
-				filepath.Join(root, "a", "page.gsx"): []byte("package a\ncomponent Page() { <p>edited</p> }\n"),
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return manifest
-		}},
-		{name: "derived overrides", input: GraphWitnessInput{Dirs: []string{"a"}}, manifest: func(t *testing.T, root string) *Manifest {
+		{name: "override in unlisted dir", input: GraphWitnessInput{Dirs: []string{"a"}}, manifest: func(t *testing.T, root string) *Manifest {
 			manifest, err := buildWitnessManifest(t, root).WithOverrides(map[string][]byte{
-				filepath.Join(root, "a", "x.go"): []byte("package a\n\nimport \"os\"\n"),
+				filepath.Join(root, "fresh", "f.go"): []byte("package fresh\n"),
 			})
 			if err != nil {
 				t.Fatal(err)

@@ -114,8 +114,8 @@ func (m *Module) PackageExportedSymbols(importPath string) []ExportedSymbol {
 // analysisMu.
 func (m *Module) exportSymbolPackage(importPath string) *types.Package {
 	graph := m.depGraphPackages()
-	if pkg, ok := graph[importPath]; ok {
-		return pkg
+	if _, ok := graph.names[importPath]; ok {
+		return graph.load(importPath)
 	}
 	external, err := m.externalImporter()
 	if err == nil {

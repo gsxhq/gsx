@@ -11,11 +11,10 @@ import (
 )
 
 // loadPackages is this package's ONLY entry to golang.org/x/tools/go/packages.
-// Every go-list load — loadExternalGraph's project half and its
-// ineligible/fallback full loads, loadSharedWorld's closure load, filters.go's
-// harvestFilters, resolver.go's cached-resolver bootstrap,
-// unused_imports_syntactic.go's resolvePackageNames — runs through it so
-// projectLoads counts them all.
+// Every packages.Load — filters.go's harvestFilters, resolver.go's
+// cached-resolver bootstrap, unused_imports_syntactic.go's resolvePackageNames
+// — runs through it so projectLoads counts them all. The Module's own load is
+// the metadata graph (metadata_graph.go), which is not a packages.Load.
 //
 // The counter is what pins the warm edit cycle's load budget
 // (TestWatchSession_EditLoadBudget), and an uninstrumented call site would

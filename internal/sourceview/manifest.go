@@ -243,10 +243,6 @@ type Manifest struct {
 	// skippedDirs records directories the walk did not enter and why, keyed
 	// like dirListings.
 	skippedDirs map[string]skipKind
-	// witnessable is true only while dirListings describes the disk: overrides
-	// change the file set without a disk listing, so manifests derived through
-	// WithOverrides/WithFileSnapshots are not witnessable.
-	witnessable bool
 }
 
 // dirListing is the walk's view of one entered directory.
@@ -271,10 +267,6 @@ const (
 	skipNestedModule skipKind = iota + 1
 	skipUnimportable
 )
-
-// Witnessable reports whether the manifest's directory listings describe the
-// disk, i.e. no override has changed the file set since the listing.
-func (manifest *Manifest) Witnessable() bool { return manifest.witnessable }
 
 // relDirKey returns the module-relative slash key for dir, "." for the root.
 func relDirKey(root, dir string) (string, error) {
@@ -480,7 +472,7 @@ func Build(options BuildOptions) (*Manifest, error) {
 	for key, names := range listedNames {
 		dirListings[key] = freezeListing(key, names, listedSubdirs[key], listedIrregular[key])
 	}
-	return newManifest(nil, root, physicalRoot, options.ModulePath, sources, pairedPresent, nil, trackedFiles, helperGoFiles, dirListings, skippedDirs, len(overrides) == 0)
+	return newManifest(nil, root, physicalRoot, options.ModulePath, sources, pairedPresent, nil, trackedFiles, helperGoFiles, dirListings, skippedDirs)
 }
 
 // newManifest takes ownership of the sources, trackedFiles, and helperGoFiles
@@ -492,7 +484,7 @@ func Build(options BuildOptions) (*Manifest, error) {
 // whose source bytes are unchanged from prev reuses prev's FileFact instead of
 // re-running Inspect, so derivation parse work is proportional to the changed
 // file set rather than the module.
-func newManifest(prev *Manifest, moduleRoot, physicalRoot, modulePath string, sources map[string][]byte, pairedPresent map[string]bool, preferredSentinels map[string]string, trackedFiles, helperGoFiles map[string]FileSnapshot, dirListings map[string]dirListing, skippedDirs map[string]skipKind, witnessable bool) (*Manifest, error) {
+func newManifest(prev *Manifest, moduleRoot, physicalRoot, modulePath string, sources map[string][]byte, pairedPresent map[string]bool, preferredSentinels map[string]string, trackedFiles, helperGoFiles map[string]FileSnapshot, dirListings map[string]dirListing, skippedDirs map[string]skipKind) (*Manifest, error) {
 	manifest := &Manifest{
 		moduleRoot:    moduleRoot,
 		physicalRoot:  physicalRoot,
@@ -509,7 +501,6 @@ func newManifest(prev *Manifest, moduleRoot, physicalRoot, modulePath string, so
 		helperGoFiles: helperGoFiles,
 		dirListings:   dirListings,
 		skippedDirs:   skippedDirs,
-		witnessable:   witnessable,
 	}
 	if manifest.dirListings == nil {
 		manifest.dirListings = map[string]dirListing{}
@@ -753,7 +744,7 @@ func (manifest *Manifest) WithFileSnapshots(snapshots map[string]FileSnapshot) (
 			return nil, fmt.Errorf("sourceview: invalid saved file state %d for %s", snapshot.state, absPath)
 		}
 	}
-	return newManifest(manifest, manifest.moduleRoot, manifest.physicalRoot, manifest.modulePath, sources, pairedPresent, preferredSentinels, trackedFiles, helperGoFiles, manifest.dirListings, manifest.skippedDirs, false)
+	return newManifest(manifest, manifest.moduleRoot, manifest.physicalRoot, manifest.modulePath, sources, pairedPresent, preferredSentinels, trackedFiles, helperGoFiles, manifest.dirListings, manifest.skippedDirs)
 }
 
 // RefreshDirs replaces the saved GSX membership, bytes, paired-output state,
@@ -870,7 +861,7 @@ func (manifest *Manifest) RefreshDirs(dirs []string) (*Manifest, error) {
 			pairedPresent[paired] = present
 		}
 	}
-	return newManifest(manifest, manifest.moduleRoot, manifest.physicalRoot, manifest.modulePath, sources, pairedPresent, preferredSentinels, trackedFiles, helperGoFiles, dirListings, manifest.skippedDirs, manifest.witnessable)
+	return newManifest(manifest, manifest.moduleRoot, manifest.physicalRoot, manifest.modulePath, sources, pairedPresent, preferredSentinels, trackedFiles, helperGoFiles, dirListings, manifest.skippedDirs)
 }
 
 // sameSourceBytes reports whether two immutable source slices hold identical
@@ -1178,6 +1169,23 @@ func (manifest *Manifest) Overlay() map[string][]byte {
 			continue
 		}
 		out[path] = bytes.Clone(source)
+	}
+	return out
+}
+
+// GraphKeyOverlay is Overlay without the authored Go sources an editor
+// buffer or a saved-state snapshot supplies (present or absent). A go list
+// graph depends on such a file only through what GraphWitness reads from it,
+// its listing membership, header and embed lines, so a graph key need not
+// hold its bytes: an open buffer whose header matches the saved file then
+// keys the graph its saved state lists. Every other overlay entry is derived
+// from GSX source and stays.
+func (manifest *Manifest) GraphKeyOverlay() map[string][]byte {
+	out := manifest.Overlay()
+	for path, snapshot := range manifest.trackedFiles {
+		if strings.HasSuffix(path, ".go") && snapshot.state != FileUnreadable {
+			delete(out, path)
+		}
 	}
 	return out
 }

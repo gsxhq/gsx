@@ -102,17 +102,6 @@ type typeCheckEnvironment struct {
 	goVersion string
 }
 
-// packageLanguageVersion converts cmd/go's module metadata to the form
-// go/types.Config expects. A module without a go directive has the cmd/go
-// specified default language version go1.16; the empty metadata value is not
-// an unknown version when module provenance is present.
-func packageLanguageVersion(pkg *packages.Package) (string, bool) {
-	if pkg == nil || pkg.Module == nil {
-		return "", false
-	}
-	return goDirectiveLanguageVersion(pkg.Module.GoVersion), true
-}
-
 // goDirectiveLanguageVersion is the types.Config.GoVersion for a package of
 // a module whose go directive is version (go1.16 when the module has none).
 func goDirectiveLanguageVersion(version string) string {
@@ -1061,104 +1050,6 @@ func moduleOwnsPath(root, path string) (bool, error) { return sourceview.OwnsPat
 
 func pathWithin(root, path string) bool { return sourceview.PathWithin(root, path) }
 
-func projectSourcePackages(loaded []*packages.Package, moduleRoot, physicalRoot, modulePath string, sentinelFiles map[string]bool, hashes *parsedSourceHashes) map[string]projectSourcePackage {
-	byDir := map[string]projectSourcePackage{}
-	packages.Visit(loaded, nil, func(pkg *packages.Package) {
-		if pkg == nil || pkg.Dir == "" {
-			return
-		}
-		if pkg.Module == nil || !pkg.Module.Main || pkg.Module.Path != modulePath {
-			return
-		}
-		moduleDir, ok := logicalProjectPath(pkg.Module.Dir, moduleRoot, physicalRoot)
-		if !ok || moduleDir != filepath.Clean(moduleRoot) {
-			return
-		}
-		dir, ok := logicalProjectPath(pkg.Dir, moduleRoot, physicalRoot)
-		if !ok {
-			return
-		}
-		expectedPath, ok := importPathForDir(moduleRoot, modulePath, dir)
-		if !ok || expectedPath != pkg.PkgPath {
-			return
-		}
-		byDir[dir] = retainedSourcePackage(pkg, sentinelFiles, moduleRoot, physicalRoot, hashes)
-	})
-	return byDir
-}
-
-func retainedSourcePackage(pkg *packages.Package, excludedFiles map[string]bool, moduleRoot, physicalRoot string, hashes *parsedSourceHashes) projectSourcePackage {
-	files := make([]string, 0, len(pkg.CompiledGoFiles))
-	for _, path := range pkg.CompiledGoFiles {
-		logical, ok := logicalProjectPath(path, moduleRoot, physicalRoot)
-		if ok {
-			path = logical
-		} else {
-			path = filepath.Clean(path)
-		}
-		if !excludedFiles[path] {
-			files = append(files, path)
-		}
-	}
-	sort.Strings(files)
-	metadataErrors := make([]packages.Error, 0, len(pkg.Errors))
-	for _, loadErr := range pkg.Errors {
-		if loadErr.Kind != packages.TypeError {
-			metadataErrors = append(metadataErrors, loadErr)
-		}
-	}
-	syntaxByFile := make(map[string]retainedGoSource, len(pkg.Syntax))
-	for _, file := range pkg.Syntax {
-		if file == nil || pkg.Fset == nil || pkg.Fset.File(file.Pos()) == nil {
-			continue
-		}
-		// tokenName is the name the parser stamped on this file's token.File —
-		// the physical path cmd/go handed ParseFile, and the key the parse-time
-		// hash was recorded under. It is retained so a later consumer can prove
-		// a token.Pos still resolves to THIS file (an fset rebuild reassigns
-		// position ranges; a retained AST left behind by one would otherwise
-		// resolve into a different file's offsets).
-		tokenName := filepath.Clean(pkg.Fset.File(file.Pos()).Name())
-		path := tokenName
-		if logical, ok := logicalProjectPath(path, moduleRoot, physicalRoot); ok {
-			path = logical
-		}
-		if excludedFiles[path] {
-			continue
-		}
-		source := retainedGoSource{file: file, tokenName: tokenName}
-		if sum, ok := hashes.lookup(tokenName); ok {
-			source.hash = sum
-		}
-		syntaxByFile[path] = source
-	}
-	var invariantErrors []string
-	if len(metadataErrors) == 0 {
-		if pkg.TypesSizes == nil {
-			invariantErrors = append(invariantErrors, "loaded target type sizes are missing")
-		}
-		if _, ok := packageLanguageVersion(pkg); !ok {
-			invariantErrors = append(invariantErrors, "loaded module language-version provenance is missing")
-		}
-		for _, path := range files {
-			if syntaxByFile[path].file == nil {
-				invariantErrors = append(invariantErrors, "loaded syntax is missing for "+path)
-			}
-		}
-	}
-	goVersion, _ := packageLanguageVersion(pkg)
-	return projectSourcePackage{
-		pkgPath:         pkg.PkgPath,
-		name:            pkg.Name,
-		compiledGoFiles: files,
-		syntaxByFile:    syntaxByFile,
-		metadataErrors:  metadataErrors,
-		invariantErrors: invariantErrors,
-		sizes:           pkg.TypesSizes,
-		goVersion:       goVersion,
-	}
-}
-
 func logicalProjectPath(path, moduleRoot, physicalRoot string) (string, bool) {
 	path = filepath.Clean(path)
 	moduleRoot = filepath.Clean(moduleRoot)
@@ -1176,28 +1067,9 @@ func logicalProjectPath(path, moduleRoot, physicalRoot string) (string, bool) {
 	return filepath.Clean(filepath.Join(moduleRoot, rel)), true
 }
 
-// externalBackedgePackages finds non-main packages whose dependency graph
-// transitively imports a main-module package. Those paths cross gsx's explicit
-// one-way external boundary and are rejected; they are never published through
-// the cold importer or reconstructed from source in a phase-local universe.
-func externalBackedgePackages(loaded []*packages.Package, localPaths map[string]string) map[string][]string {
-	imports := map[string][]string{}
-	packages.Visit(loaded, nil, func(pkg *packages.Package) {
-		if pkg == nil || pkg.PkgPath == "" {
-			return
-		}
-		keys := make([]string, 0, len(pkg.Imports))
-		for importedPath := range pkg.Imports {
-			keys = append(keys, importedPath)
-		}
-		imports[pkg.PkgPath] = keys
-	})
-	return backedgesFromImports(imports, localPaths)
-}
-
-// backedgesFromImports is externalBackedgePackages over a bare import graph
-// (package path -> imported paths), shared with the metadata graph so both
-// reject the same packages.
+// backedgesFromImports finds, over an import graph (package path -> imported
+// paths), the non-main packages whose dependency graph re-enters a main-module
+// package of localPaths, each with the main-module packages it reaches.
 func backedgesFromImports(imports map[string][]string, localPaths map[string]string) map[string][]string {
 	memo := map[string]map[string]bool{}
 	visiting := map[string]bool{}

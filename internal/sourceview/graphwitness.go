@@ -340,9 +340,6 @@ func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSour
 // witnessPrelude checks that the manifest's listings describe one walk of
 // this root and indexes its overlay names by directory.
 func (manifest *Manifest) witnessPrelude() (map[string][]string, error) {
-	if !manifest.witnessable {
-		return nil, witnessUnavailable("manifest listings do not describe the disk")
-	}
 	// A listing outside the root, or a directory both listed and skipped, means
 	// the listings no longer describe one walk of this root.
 	for key := range manifest.dirListings {
@@ -358,7 +355,18 @@ func (manifest *Manifest) witnessPrelude() (map[string][]string, error) {
 			return nil, witnessUnavailable("skipped directory %q is outside the module root", key)
 		}
 	}
-	return manifest.overlayNamesByDir()
+	names, err := manifest.overlayNamesByDir()
+	if err != nil {
+		return nil, err
+	}
+	// The listings describe the disk; the overlay adds to it. go list also
+	// sees a directory only the overlay creates, which no listing describes.
+	for key := range names {
+		if _, listed := manifest.dirListings[key]; !listed {
+			return nil, witnessUnavailable("overlay creates unlisted directory %s", key)
+		}
+	}
+	return names, nil
 }
 
 // sortedWitnessKeys validates keys and returns them sorted and deduplicated.

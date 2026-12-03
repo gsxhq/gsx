@@ -75,7 +75,7 @@ func runSharedWorldRender(t *testing.T, root string) string {
 // program's rendered output reflects the merger's new join separator — WITHOUT
 // touching the shared world at all.
 //
-// The pin used to be the opposite ("SharedWorldLoads increases"), because a
+// The pin used to be the opposite (world loads increase), because a
 // main-module class merger was composed into the world and its file stamps
 // invalidated it. That cost two world rebuilds per merger edit and measured
 // +16% against main on gsxui's merger cycle, for types the world never served:
@@ -91,7 +91,7 @@ func runSharedWorldRender(t *testing.T, root string) string {
 // body is invisible to a bytes-of-card.x.go comparison regardless of
 // staleness. Two assertions pin the new contract:
 //
-//   - SharedWorldLoads does NOT move: the world holds nothing belonging to the
+//   - ExternalWorldLoads does NOT move: the world holds nothing belonging to the
 //     merger, so nothing about it can go stale. This is an exact zero, which is
 //     a strictly stronger statement than the old ">= 1";
 //   - the rendered class attribute changes, proving the merger's new behavior
@@ -99,7 +99,7 @@ func runSharedWorldRender(t *testing.T, root string) string {
 //     the round-trip a developer observes under `gsx dev`. This check remains
 //     valid and is now the whole freshness story for config behavior.
 //
-// Deliberately NOT t.Parallel(): codegen.SharedWorldLoads is a process-wide
+// Deliberately NOT t.Parallel(): codegen.ExternalWorldLoads is a process-wide
 // counter, and a zero-delta bound is exactly what a sibling test's own cold
 // world load would falsely trip (same discipline as
 // TestWatchSession_EditLoadBudget and
@@ -140,7 +140,7 @@ func TestWatchSharedWorld_MergerEditProducesFreshBehavior(t *testing.T) {
 	dirty := newWatchDirtySet()
 	dirty.goDirs[mrgDir] = true
 	dirty.goDirty = true
-	beforeWorld := codegen.SharedWorldLoads()
+	beforeWorld := codegen.ExternalWorldLoads()
 	results, rebuild, err := dirty.regenerate(sess.regenPending)
 	if err != nil {
 		t.Fatalf("regenerate after merger edit: %v", err)
@@ -154,7 +154,7 @@ func TestWatchSharedWorld_MergerEditProducesFreshBehavior(t *testing.T) {
 	if !results[0].OK {
 		t.Fatalf("views regen after merger edit not OK: err=%v diags=%v", results[0].Err, results[0].Diags)
 	}
-	if got := codegen.SharedWorldLoads() - beforeWorld; got != 0 {
+	if got := codegen.ExternalWorldLoads() - beforeWorld; got != 0 {
 		t.Fatalf("editing the class merger rebuilt %d shared worlds, want 0: main-module code must not be stamped into any world tier", got)
 	}
 
@@ -165,14 +165,12 @@ func TestWatchSharedWorld_MergerEditProducesFreshBehavior(t *testing.T) {
 }
 
 // TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold pins behaviors (b) and
-// (c): a .go edit OUTSIDE the world's composed closure still forces the
-// ordinary project-half reload (any authored .go change nils the Module's
-// cached external importer), but must NOT re-load the shared world itself —
-// the world's own stamps never covered dep.go, so loadSharedWorld's freshness
-// check finds it unchanged and serves the cached closure — and a pure .gsx
-// body edit must not touch either loader at all, staying fully warm.
+// (c): a .go edit in a main-module package must NOT create an external world
+// — the world never stamps main-module files, so its freshness check finds
+// nothing changed — and a pure .gsx body edit must not load anything at all,
+// staying fully warm.
 //
-// Deliberately NOT t.Parallel(): both codegen.SharedWorldLoads and
+// Deliberately NOT t.Parallel(): both codegen.ExternalWorldLoads and
 // codegen.ProjectLoadCalls are process-wide counters (same discipline as
 // TestWatchSession_EditLoadBudget), so a non-parallel test has the package's
 // only running slot for the zero-delta assertions below, which — unlike a
@@ -201,13 +199,12 @@ func TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold(t *testing.T) {
 		}
 
 		// (b) an unrelated .go edit: dep is an ordinary project dependency,
-		// never part of sharedWorldComposition's {runtime, std, merger} path
-		// set.
+		// main-module code no world holds.
 		writeFileT(t, filepath.Join(depDir, "dep.go"), "package dep\n\nfunc Value() string { return \"extra2\" }\n")
 		dirty := newWatchDirtySet()
 		dirty.goDirs[depDir] = true
 		dirty.goDirty = true
-		beforeWorld := codegen.SharedWorldLoads()
+		beforeWorld := codegen.ExternalWorldLoads()
 		results, rebuild, err := dirty.regenerate(sess.regenPending)
 		if err != nil {
 			t.Fatalf("regenerate after dep edit: %v", err)
@@ -220,7 +217,7 @@ func TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold(t *testing.T) {
 				t.Fatalf("dep-edit regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		depWorldDelta = uint64(codegen.SharedWorldLoads() - beforeWorld)
+		depWorldDelta = uint64(codegen.ExternalWorldLoads() - beforeWorld)
 
 		// (c) a pure .gsx body edit touches no Go source at all, so the
 		// externalImporter cache is never invalidated: neither the project
@@ -229,7 +226,7 @@ func TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold(t *testing.T) {
 			"package views\n\nimport \""+modPath+"/dep\"\n\ncomponent Card() {\n\t<div class={ \"card\", dep.Value() }>hi again</div>\n}\n")
 		dirty = newWatchDirtySet()
 		dirty.dirs[viewsDir] = true
-		beforeWorld = codegen.SharedWorldLoads()
+		beforeWorld = codegen.ExternalWorldLoads()
 		beforeProj := codegen.ProjectLoadCalls()
 		results, _, err = dirty.regenerate(sess.regenPending)
 		if err != nil {
@@ -240,7 +237,7 @@ func TestWatchSharedWorld_UnrelatedEditsLeaveWorldCold(t *testing.T) {
 				t.Fatalf("gsx-edit regen not OK: dir=%s err=%v diags=%v", r.Dir, r.Err, r.Diags)
 			}
 		}
-		gsxWorldDelta = uint64(codegen.SharedWorldLoads() - beforeWorld)
+		gsxWorldDelta = uint64(codegen.ExternalWorldLoads() - beforeWorld)
 		gsxProjDelta = codegen.ProjectLoadCalls() - beforeProj
 		return depWorldDelta, gsxWorldDelta, gsxProjDelta
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,8 +22,11 @@ import (
 // in-process over the synthetic modules S and 2S and reads gsx/stats counter
 // deltas, never wall-clock time:
 //
-//   - U3: the first open in a module, a .go file in a Go-only package, starts
-//     the module load in the background: exactly one packages.Load.
+//   - U3 / lazy world step 2: the first open in a module, a .go file in a
+//     Go-only package, starts the module load in the background: one
+//     metadata load, no packages.Load and no typed load, and it type-checks
+//     exactly the external import closure of what it analyzes, which the test
+//     computes from its own go list of the probe package.
 //   - C1: opening another .go file in a Go-only package performs no
 //     packages.Load, no type-check and no module walk.
 //   - C3: definition after a .gsx edit re-analyzes exactly the edited package,
@@ -35,25 +39,117 @@ import (
 // the warm-up run concurrently, so each window ends with a settling gsx/stats
 // barrier that waits for the work its messages started.
 //
-// Not parallel: the load, shared-world and walk counters are process-wide
-// (the work counters are per Module), and Go runs every parallel test after
-// the sequential ones finish. Each size opens one Module.
+// Each size runs in a fresh process: the load, external-world and walk
+// counters are process-wide (the work counters are per Module), and the
+// external world is too, so a second size in one process would inherit the
+// first one's typed packages.
 func TestLSPCounterGates(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping module-load test in -short mode")
 	}
+	if preset := os.Getenv(lspGatePresetEnv); preset != "" {
+		measured := measureLSPCounterGates(t, preset)
+		data, err := json.Marshal(measured)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv(lspGateOutEnv), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	measureFresh := func(preset string) lspGateMeasure {
+		out := filepath.Join(t.TempDir(), "counters.json")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLSPCounterGates$", "-test.count=1")
+		cmd.Env = append(os.Environ(), lspGatePresetEnv+"="+preset, lspGateOutEnv+"="+out)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: measuring in a fresh process: %v\n%s", preset, err, output)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var measured lspGateMeasure
+		if err := json.Unmarshal(data, &measured); err != nil {
+			t.Fatal(err)
+		}
+		return measured
+	}
+	small := measureFresh("S")
+	double := measureFresh("2S")
+
+	want := map[string]map[string]int64{
+		// ExternalPackagesChecked: the closure, checked below.
+		"U3 first open warms the module": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 1, "MetadataLoads": 1, "TypedLoads": 0, "ExternalPackagesChecked": -1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 2},
+		"C1 open Go-only .go":            {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		"C3 definition after .gsx edit":  {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
+		"C3 definition after .go edit":   {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 0, "TypedLoads": 0, "ExternalPackagesChecked": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
+		// Not a budget to meet but behavior to keep: the reload is the
+		// authoritative answer to a changed import. What it re-analyzes is
+		// the probe's import closure, which the generator draws differently
+		// at S and 2S, so only the load is gated (-1: not gated). The world
+		// survives it; only the newly imported package can need typing.
+		"definition after .go import edit": {"ProjectLoadCalls": 0, "ExternalWorldLoads": 0, "MetadataLoads": 1, "TypedLoads": 0, "ExternalPackagesChecked": -1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 0},
+	}
+	// Lazy world step 2: the cold load checks exactly the external closure
+	// of what it analyzed, as the Module counts it and as go list of the
+	// probe package does, and that closure does not grow with the module.
+	for preset, measured := range map[string]lspGateMeasure{"S": small, "2S": double} {
+		checked := measured.Scenarios["U3 first open warms the module"]["ExternalPackagesChecked"]
+		if checked == 0 || checked != measured.ListedClosure || checked != measured.Closure {
+			t.Errorf("%s: the cold load checked %d external packages; want the probe's listed closure %d (the Module counts %d)", preset, checked, measured.ListedClosure, measured.Closure)
+		}
+		if measured.World <= measured.ListedClosure {
+			t.Errorf("%s: the metadata graph holds %d external packages, the closure %d; want externals outside the closure", preset, measured.World, measured.ListedClosure)
+		}
+	}
+	t.Logf("cold-definition external closure / external packages listed: S %d/%d, 2S %d/%d", small.ListedClosure, small.World, double.ListedClosure, double.World)
+	if small.ListedClosure != double.ListedClosure {
+		t.Errorf("cold-definition external closure = %d at S, %d at 2S; want equal", small.ListedClosure, double.ListedClosure)
+	}
+	if double.World-double.ListedClosure <= small.World-small.ListedClosure {
+		t.Errorf("externals outside the closure: %d at S, %d at 2S; want more at 2S", small.World-small.ListedClosure, double.World-double.ListedClosure)
+	}
+	for scenario, budget := range want {
+		for k, b := range budget {
+			got, other := small.Scenarios[scenario][k], double.Scenarios[scenario][k]
+			if b >= 0 && got != b {
+				t.Errorf("%s at S: %s = %d, want %d", scenario, k, got, b)
+			}
+			if b >= 0 || k == "ExternalPackagesChecked" && scenario == "U3 first open warms the module" {
+				if other != got {
+					t.Errorf("%s: %s = %d at 2S but %d at S; it must not scale with the module", scenario, k, other, got)
+				}
+			}
+		}
+	}
+}
+
+const (
+	lspGatePresetEnv = "GSX_LSP_GATE_PRESET"
+	lspGateOutEnv    = "GSX_LSP_GATE_OUT"
+)
+
+// lspGateMeasure is one size's measurement, made in its own process.
+type lspGateMeasure struct {
+	Scenarios map[string]map[string]int64
+	// Closure is the Module's ExternalClosureSize after the cold load;
+	// ListedClosure the external closure of the probe package as go list
+	// reports it; World the external packages in the metadata graph.
+	Closure, ListedClosure, World int64
+}
+
+// lspGateCounters are the counters the gate reads per window.
+var lspGateCounters = []string{"ProjectLoadCalls", "ExternalWorldLoads", "MetadataLoads", "TypedLoads", "ExternalPackagesChecked", "GSXPackagesAnalyzed", "GoPackagesChecked", "DeclarationPackagesChecked", "ModuleWalks"}
+
+func measureLSPCounterGates(t *testing.T, preset string) lspGateMeasure {
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	gated := []string{"ProjectLoadCalls", "SharedWorldLoads", "MetadataLoads", "GSXPackagesAnalyzed", "GoPackagesChecked", "DeclarationPackagesChecked", "ModuleWalks"}
-	type scenarioCounters map[string]map[string]int64
-	// closures records, per preset, the cold-definition probe's external
-	// closure and the external world the typed load holds (lazy-world
-	// step 1: the closure is measured, not yet acted on).
-	type closureMeasure struct{ closure, world int64 }
-	closures := map[string]closureMeasure{}
-	measure := func(t *testing.T, preset string) scenarioCounters {
+	gated := lspGateCounters
+	type scenarioCounters = map[string]map[string]int64
+	{
 		root := t.TempDir()
 		probes, err := lspbench.Generate(root, repoRoot, lspbench.Presets[preset])
 		if err != nil {
@@ -171,7 +267,7 @@ func TestLSPCounterGates(t *testing.T) {
 		}
 		// The warm-up between the windows must really load and analyze, or
 		// the zero budgets above would hold vacuously.
-		if loaded, analyzed := delta(2, 6)["ProjectLoadCalls"], delta(4, 6)["GSXPackagesAnalyzed"]; loaded == 0 || analyzed == 0 {
+		if loaded, analyzed := delta(2, 6)["MetadataLoads"], delta(4, 6)["GSXPackagesAnalyzed"]; loaded == 0 || analyzed == 0 {
 			t.Fatalf("%s: the warm-up loaded %d times and analyzed %d gsx packages; want both > 0", preset, loaded, analyzed)
 		}
 		// Work counters are monotonic across a Module's replacement (a go.mod,
@@ -195,71 +291,50 @@ func TestLSPCounterGates(t *testing.T) {
 		}
 		// The warm-up checked the .go probe's package, so the closure at
 		// #3 is the cold-definition closure of that probe.
-		closures[preset] = closureMeasure{
-			closure: counters(3)["ExternalClosureSize"],
-			world:   counters(3)["ExternalPackagesRetained"],
-		}
-		return scenarioCounters{
-			"U3 first open warms the module":   delta(2, 3),
-			"C1 open Go-only .go":              delta(3, 4),
-			"C3 definition after .gsx edit":    delta(6, 8),
-			"C3 definition after .go edit":     delta(10, 12),
-			"definition after .go import edit": delta(12, 14),
+		listed, world := listedExternalClosure(t, root, filepath.Dir(filepath.Join(root, filepath.FromSlash(probes.GoOnlyFile))))
+		return lspGateMeasure{
+			Scenarios: scenarioCounters{
+				"U3 first open warms the module":   delta(2, 3),
+				"C1 open Go-only .go":              delta(3, 4),
+				"C3 definition after .gsx edit":    delta(6, 8),
+				"C3 definition after .go edit":     delta(10, 12),
+				"definition after .go import edit": delta(12, 14),
+			},
+			Closure:       counters(3)["ExternalClosureSize"],
+			ListedClosure: listed,
+			World:         world,
 		}
 	}
+}
 
-	small := measure(t, "S")
-	double := measure(t, "2S")
-
-	want := scenarioCounters{
-		"U3 first open warms the module": nil, // budget: exactly one load, below
-		"C1 open Go-only .go":            {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "MetadataLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
-		"C3 definition after .gsx edit":  {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "MetadataLoads": 0, "GSXPackagesAnalyzed": 1, "GoPackagesChecked": 0, "DeclarationPackagesChecked": 1, "ModuleWalks": 0},
-		"C3 definition after .go edit":   {"ProjectLoadCalls": 0, "SharedWorldLoads": 0, "MetadataLoads": 0, "GSXPackagesAnalyzed": 0, "GoPackagesChecked": 1, "DeclarationPackagesChecked": 0, "ModuleWalks": 0},
-		// Not a budget to meet but behavior to keep: the reload is the
-		// authoritative answer to a changed import. What it re-analyzes is
-		// the probe's import closure, which the generator draws differently
-		// at S and 2S, so only the load is gated (-1: not gated).
-		"definition after .go import edit": {"ProjectLoadCalls": 1, "SharedWorldLoads": 0, "MetadataLoads": 1, "GSXPackagesAnalyzed": -1, "GoPackagesChecked": -1, "DeclarationPackagesChecked": -1, "ModuleWalks": 0},
+// listedExternalClosure lists, with go list, the external packages (outside
+// the main module, unsafe excluded) of dir's import closure, and of the
+// whole module, with the configured packages: the closure computed
+// independently of the Module. It
+// generates the module's .x.go first, so go list sees what each gsx package
+// imports.
+func listedExternalClosure(t *testing.T, root, dir string) (closure, world int64) {
+	t.Helper()
+	if _, err := Generate([]string{root}); err != nil {
+		t.Fatalf("generate %s: %v", root, err)
 	}
-	// The warm-up analyzes the opened package, so its type-check counters
-	// follow that package's closure, which differs between the two generated
-	// modules; its loads must not. The shared world is process-wide, so 2S
-	// inherits the one S loaded: count project loads alone. The modules import
-	// third-party code the configuration does not reach, so the shared world
-	// cannot serve them: the first load is its project half, then the full
-	// load it falls back to (sharedworld.go, loadExternalGraph), with one
-	// metadata graph beside it.
-	for preset, counters := range map[string]scenarioCounters{"S": small, "2S": double} {
-		warm := counters["U3 first open warms the module"]
-		if projectLoads := warm["ProjectLoadCalls"] - warm["SharedWorldLoads"]; projectLoads != 2 || warm["ModuleWalks"] != 2 || warm["MetadataLoads"] != 1 {
-			t.Errorf("U3 first open warms the module at %s: %d project loads, %d module walks, %d metadata loads; want 2 loads (project half, fallback), 2 walks (the .gsx presence check and the load's) and 1 metadata load (%v)", preset, projectLoads, warm["ModuleWalks"], warm["MetadataLoads"], warm)
+	count := func(patterns ...string) int64 {
+		args := append([]string{"list", "-deps", "-f", "{{if eq .ImportPath \"unsafe\"}}{{else if not .Module}}x{{else if not .Module.Main}}x{{end}}"}, patterns...)
+		cmd := exec.Command("go", args...)
+		cmd.Dir = root
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go list %v: %v", patterns, err)
 		}
+		return int64(strings.Count(string(out), "x\n"))
 	}
-	// Generator acceptance for the lazy world (step 1): S and 2S hold
-	// external packages outside the probe's closure, more of them at 2S, and
-	// the probe's closure does not grow with the module.
-	s, d := closures["S"], closures["2S"]
-	t.Logf("cold-definition external closure / external world: S %d/%d, 2S %d/%d", s.closure, s.world, d.closure, d.world)
-	if s.closure == 0 || s.closure != d.closure {
-		t.Errorf("cold-definition external closure = %d at S, %d at 2S; want equal and non-zero", s.closure, d.closure)
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s.world <= s.closure || d.world-d.closure <= s.world-s.closure {
-		t.Errorf("external world of the cold load: %d packages at S, %d at 2S, closure %d and %d; want externals outside the closure at both sizes, more at 2S", s.world, d.world, s.closure, d.closure)
-	}
-	for scenario, budget := range want {
-		for _, k := range gated {
-			if budget == nil || budget[k] < 0 {
-				continue
-			}
-			if small[scenario][k] != budget[k] {
-				t.Errorf("%s at S: %s = %d, want %d", scenario, k, small[scenario][k], budget[k])
-			}
-			if double[scenario][k] != small[scenario][k] {
-				t.Errorf("%s: %s = %d at 2S but %d at S; it must not scale with the module", scenario, k, double[scenario][k], small[scenario][k])
-			}
-		}
-	}
+	// The probe's gsx dependencies resolve the configured filter package,
+	// gsx/std, the default configuration's only one.
+	return count("./"+filepath.ToSlash(rel), "github.com/gsxhq/gsx/std"), count("./...", "github.com/gsxhq/gsx", "github.com/gsxhq/gsx/std")
 }
 
 // otherGoOnlyFile returns a .go file, other than skip, in a directory of the
