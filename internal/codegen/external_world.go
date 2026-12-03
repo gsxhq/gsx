@@ -136,6 +136,7 @@ func (w *externalWorld) acquire(key string) (*externalSlot, bool) {
 
 // fill publishes slot's typing. An unhealthy package leaves the world (see
 // the identity note above); its waiters still receive it.
+// stamps are the mutable files result was read from, stamped before reading.
 func (w *externalWorld) fill(key string, slot *externalSlot, result externalPackage, stamps []fileStamp) {
 	w.mu.Lock()
 	slot.result = result
@@ -478,11 +479,10 @@ func (v *externalView) fill(path string, e *viewEntry, bodies bool) {
 		return
 	}
 	externalPackagesChecked.Add(1)
+	// Stamped before the files are read: an edit while they are read then
+	// leaves a stamp that no longer matches, and the world goes stale.
+	stamps := v.stamps(meta)
 	result := v.check(meta, e, deps, bodies)
-	var stamps []fileStamp
-	if result.healthy {
-		stamps = v.stamps(meta)
-	}
 	v.world.fill(key, slot, result, stamps)
 	e.result = result
 }
