@@ -1,6 +1,6 @@
 # Lazy world loading
 
-Status: draft for maintainer review, 2026-12-02. Step 3 of the LSP performance plan (`2026-12-02-lsp-performance-criteria.md`, lesson 1). No number below is measured unless it cites section 8 of that spec; the rest are estimates that step 1 replaces with counters.
+Status: accepted 2026-12-03 (decisions in section 6); step 1 is next. Step 3 of the LSP performance plan (`2026-12-02-lsp-performance-criteria.md`, lesson 1). No number below is measured unless it cites section 8 of that spec; the rest are estimates that step 1 replaces with counters.
 
 ## 1. Goal and non-goals
 
@@ -18,7 +18,7 @@ Status: draft for maintainer review, 2026-12-02. Step 3 of the LSP performance p
 
 The C4 estimate assumes the queried closure reaches a minority of the 1,292 externals. The checker imports every import spec even with bodies ignored, so one hub importing a large SDK pulls that SDK's whole import closure. Step 1 reports the real closure size before any typing change ships.
 
-**Non-goals.** On-disk caches of typed data (decision 2); concurrent snapshots and cancellation (lesson 4); body-less checks of *project* dependencies (open decision 3); `typerefs` pruning; Bundle mode.
+**Non-goals.** On-disk caches of typed data (criteria spec, decision 2); concurrent snapshots and cancellation (lesson 4); body-less checks of *project* dependencies (decision 3, deferred); `typerefs` pruning; Bundle mode.
 
 ## 2. Current design
 
@@ -57,10 +57,10 @@ Project packages are already checked on demand. Their syntax is now also parsed 
 **Recommendation: body-less source checks, and only that.**
 
 1. It is the only option that keeps the position invariant without new machinery. `objectSourceLocation` (`internal/lsp/definition.go:520–537`) needs both the `//line`-adjusted position (authored `.gsx` beside a dependency's `.x.go`) and the physical one. Compiler export data cannot give the second.
-2. Export data is only faster than a body-less check when it is already on disk, and decision 2 defers that. gopls itself uses exactly this path on a cache miss: `checkPackageForImport` sets `IgnoreFuncBodies`, parses with `SkipObjectResolution`, and "type-check[s] as fast as possible" [L3].
+2. Export data is only faster than a body-less check when it is already on disk, and the criteria spec's decision 2 defers that. gopls itself uses exactly this path on a cache miss: `checkPackageForImport` sets `IgnoreFuncBodies`, parses with `SkipObjectResolution`, and "type-check[s] as fast as possible" [L3].
 3. `go list -export` moves the cost into a compile the user did not ask for and ties gsx to a reader x/tools is deprecating. gopls never consumes it: its decoder "cannot import data from cmd/compile" [L4].
 
-If decision 2 later adds a disk cache, it caches this path's output. It is not a second way of typing.
+If the deferred on-disk cache (criteria spec, decision 2) lands later, it caches this path's output. It is not a second way of typing.
 
 **Mechanics.** An external package is parsed (comments kept, object resolution skipped) and checked with `IgnoreFuncBodies` the first time `moduleImporter` delegates its path, dependencies first, from the metadata graph. The AST is dropped after the check; the `types.Package` and the FileSet entries stay. `go/types` skips the unused-import check when bodies are ignored, so declaration-level results match the full check.
 
@@ -152,12 +152,12 @@ Each step ships alone. Byte-identity for every step: `go test ./internal/corpus 
 - **C5 cold stays unmet.** It needs parallel analysis or persisted shards; both are outside this spec.
 - **World lifetime.** One world per resolution context, with no partial eviction.
 
-**Decisions for the maintainer.**
-1. Accept body-less source checks as the single typing mechanism, with full checks for configured packages?
-2. May the LSP read the `generate` graph cache at startup, given decision 2 defers on-disk caches? Without it C4's target should be restated as 2 s / 3 s.
-3. Body-less checks for project dependencies would cut most of the remaining cold cost (53 gsx analyses, 54 Go checks). It needs a ruling on identity: promoting a package to a full check either evicts its importers or creates a second `types.Package` for one path. Defer until step 2 is measured?
-4. LRU budget: a package count or a heap target, and its default.
-5. Should the C8 gate be set after step 2 or after step 5?
+**Decisions** (settled by the maintainer, 2026-12-03).
+1. **Typing: body-less source checks only.** External packages are typed from source with `IgnoreFuncBodies`; configured packages (filters, aliases, renderers, class merger, `LoadPkgs`) keep full checks (3.3). No export-data path.
+2. **The LSP reads the `generate` graph cache.** It holds metadata only and is exact, so it is not the deferred typed-data cache. C4 keeps its 1 s / 2 s target, met on a cache hit; a first-ever session pays the cold `go list`.
+3. **Body-less checks for project dependencies: deferred.** Revisit with step 2's measured cold cost; the identity ruling (evict importers or a second `types.Package`) is made then.
+4. **LRU budget: decided at step 5.** CI gates only counters, so the budget mechanism must be gateable as a count; step 5's `HeapInuse` gate conflicts with that and is settled with the budget.
+5. **C8 is set twice.** After step 2, the cold-session RSS on eos-shape becomes a ceiling; after step 5, the real target. Both stay per-release manual checks, not CI gates (criteria spec, decisions 1 and 4).
 
 ## Sources
 
