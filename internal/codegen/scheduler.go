@@ -106,7 +106,7 @@ func (m *Module) noteAnalysis(w *walk, dir string) {
 		return
 	}
 	// A cycle's error is not kept, so the tasks reaching a cycle enter it
-	// again, one at a time: that is planned, for every member.
+	// again: that is planned, for every member.
 	if i, ok := t.plan.byDir[dir]; ok && t.plan.nodes[i].cyclic {
 		return
 	}

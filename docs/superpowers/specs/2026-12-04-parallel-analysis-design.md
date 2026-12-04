@@ -1,6 +1,6 @@
 # Parallel package analysis
 
-Status: accepted 2026-12-04 (decisions in section 8); the serial fixes (decision 7) come first. The parallel-analysis half of the lazy world spec's open risk ("C5 cold stays unmet", `2026-12-02-lazy-world-loading-design.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
+Status: accepted 2026-12-04 (decisions in section 8); steps 1–3 landed. Step 3, the scheduler, halves the cold LSP walks at 8 workers with identical work (measured in the step 3 plan, "Measured"); steps 4 and 5 are next. The parallel-analysis half of the lazy world spec's open risk ("C5 cold stays unmet", `2026-12-02-lazy-world-loading-design.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
 
 ## 1. Goal, non-goals, verdict
 
@@ -165,7 +165,7 @@ codegen takes no context today, and a running `analyze` stays uninterruptible: a
 
 - Today's 2.2–2.8 GB cold peak is retention (2.1–2.4 GB of heap in use at exit), not concurrency. Lazy world step 5 owns it.
 - N workers add up to N in-flight transients (parsed `.gsx`, skeleton ASTs, `types.Info`). **Unmeasured.** The GC then shares cores with mutators, so the heap overshoots more than it does today.
-- C8's cold single-closure ceiling (564 MB) is re-measured at every step, per release, on the machine it was set on. Whether it binds this spec is decision 6.
+- C8's cold single-closure ceiling is re-measured at every step, per release, on the machine it was set on. Re-set at step 3 (decision 6) from 564 MB to **495 MB**. The cold walks peak at 2.06–2.46 GB at 8 workers, 0–8% below serial: the extra in-flight transients do not show.
 
 ### 4.10 gopls
 
@@ -241,7 +241,7 @@ CI cannot observe concurrency by timing. The gates use a **rendezvous hook**: a 
 3. **generate, watch, dev:** one release after the LSP runs on the scheduler.
 4. **Cancellation:** at package boundaries; `analyze` stays context-free.
 5. **Failed analyses:** not memoized, exactly as today.
-6. **C8:** measured at step 3 and re-set then, as after lazy world step 2.
+6. **C8:** measured at step 3 and re-set then, as after lazy world step 2. Done: 495 MB (step 3 plan, "Measured").
 7. **Serial fixes first:** `invalidSemanticTypeSeen`, the double Go checks and the declaration-universe re-check land before step 3. The graph-cache miss is fixed (#295: an excluded cgo file no longer disables the cache).
    Amended 2026-12-04: the declaration-universe re-check is inherent to the two universes and is revisited with step 3's profile instead (step 3 plan, decision 1).
 8. **Tests:** Module-backed tests default to one worker; concurrency tests opt in.

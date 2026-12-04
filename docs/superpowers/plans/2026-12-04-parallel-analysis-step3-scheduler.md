@@ -152,11 +152,42 @@ Every task compiles, passes its narrow tests and is reviewed before the next one
 
 T1–T8 landed as planned, with these departures, each found while building:
 
-1. **Cycles are not one task per SCC.** A cycle's error is not kept (`analyze`), so every analysis that reaches a cycle enters it again, and the member it enters first names the cycle. A per-SCC task fixes only the first entry: two importers running after it could still re-enter the cycle concurrently and race for the text. As built:
-   - A cycle member that is not a root is never a task (`planNode.inline`). The first analysis that imports it analyzes it inline, as serial order does.
-   - Every task whose analysis can reach a cycle (`planNode.serial`) waits on the serial task before it. These tasks run one at a time, in plan order, which is exactly serial order, so cycle text is unchanged at any worker count. Tasks that reach no cycle are unaffected.
+1. **Cycles are not one task per SCC, and their error is named canonically.** A cycle's error is not kept (`analyze`), so every analysis that reaches a cycle enters it again. It used to name the member it entered first, which across concurrent walks depends on their interleaving. As built:
+   - The error names the smallest dir of the cycle's strongly connected component in the source import graph (`importCycleMember`), in both universes. The name no longer depends on the entry point or on scheduling. It can differ from the name serial order gave before, for a walk that entered a cycle elsewhere than at its smallest member.
+   - A cycle member that is not a root is never a task (`planNode.inline`): its task would compute an error no one keeps, which its importers compute again. The first analysis that imports it analyzes it inline.
+   - A first build ran every task that reaches a cycle one at a time, in plan order, to reproduce the entry-order name within a walk. The adversarial review showed that did not cover concurrent walks, and the canonical name made it unnecessary, so it was removed.
 2. **A task keeps its token while it waits on a slot.** Releasing it is only deadlock-free if *every* wait releases. But the Module-wide once-cells (merger validation, the filter table, the reference graph, shards) wait on walks of their own, which hold no token. Keeping the token is provably deadlock-free: every token is held by a task that is running or waiting on a slot, and a chain of slot waits ends at a running owner that needs no new token. The cost is an idle worker per wait, which `DeclarationJoinWaits` measures.
 3. **The walk's planning prologue validates the mergers** when a root is a gsx package. Otherwise the first gsx task validates them as a mutation, which waits for every task already running. In production that stalls the walk's first tasks; the rendezvous test turned it into a deadlock.
 4. **`mutationPending` covers a running mutation too.** A mutation that has just entered no longer waits, so the scheduler could miss it, start a task that then blocks behind it, and count no yield.
 5. **Other once-cells:** the reference graph and each result's shard are once-cells, so concurrent scopes build them once. `GenerateDirs` validates its mergers through the gated `ValidateConfiguredMergers`, so the external load runs only in a mutation.
 6. **Tests:** `TestMain` pins one worker unless `GSX_ANALYSIS_WORKERS` is set, so the whole suite can be rerun at K. The rendezvous test is sequential, because it holds K pool tokens until all K tasks arrive. The two LSP tests that pinned `AnalysesInFlightMax == 1` now allow independent requests to overlap.
+
+The adversarial review (seeded random scheduler, `-race`, the `token.Pos` audit) found three more, fixed before merge:
+
+7. **`token.FileSet` bases were not atomic.** Every parse called `fset.AddFile(name, fset.Base(), size)`, and two concurrent parses could read the same base, so `AddFile` panicked. All 23 call sites (parser, printer, `goexprshape`, codegen) now pass `-1`, which takes the base atomically. `TestParseFileConcurrentFileSet` panics on the old code.
+8. **A plan made stale by a mutation was not noticed** when the mutation evicted nothing, for example an edit that adds an import between packages no one had analyzed yet. A plan records the gate's mutation count; a task that enters on a stale plan does not run, and the walk re-plans its unfinished roots.
+9. **`UnplannedImports` counted cycle members** re-entered by the tasks that reach them. That is planned work and no longer counted.
+
+## Measured (T9, 2026-12-04)
+
+On the 231-package module, on the machine every earlier step was measured on: step 2 (main `19f619af`) against this branch at 1 and 8 workers. Runs are interleaved per round, so drift hits all three alike. Medians, with benchstat's n=6 for the walks and n=9 for the single-closure scenarios.
+
+| Scenario | step 2 | step 3, 1 worker | step 3, 8 workers |
+|---|---|---|---|
+| references, cold | 7.34 s (±52%) | 7.49 s | **3.43 s** (−53%) |
+| rename, cold | 6.28 s | 6.41 s (+2%) | **3.18 s** (−49%) |
+| workspace/symbol, cold | 6.82 s | 6.86 s | **3.93 s** (−42%) |
+| references, warm | 9.7 ms | 10.8 ms (+11%) | 10.4 ms (+7%) |
+| rename, warm | 19.5 ms | 19.8 ms | 19.8 ms |
+| workspace/symbol, warm | 15.0 ms | 15.1 ms | 14.9 ms |
+| definition `.go` → `.gsx`, cold | 1.14 s | 1.16 s | 1.17 s |
+| definition `.gsx` → `.gsx`, cold | 1.90 s | 1.88 s | 1.91 s |
+| hover, completion, definition, warm | no change | no change | no change |
+
+- **Work is identical** at both worker counts: GSX packages analyzed, Go packages checked, declaration checks and shards match step 2 in every scenario. `UnplannedImports` is 0 and `SchedulerYields` 0 in every run. `DeclarationJoinWaits` is 20–26 per cold walk at 8 workers.
+- **CPU:** 662 s user for the whole 8-worker run against 652 s for step 2 (+1.5%), in half the wall time (96 s against 188 s).
+- **Peak RSS of the cold walks:** 2.06–2.46 GB at 8 workers, 0–8% below step 2. The extra in-flight transients (spec 4.9) do not show.
+- **C8 (spec decision 6):** the cold single-closure session (definition `.gsx` → `.gsx`) peaks at **495 MB** at 8 workers, and 494 MB in step 2. The ceiling is re-set from 564 MB to 495 MB. The drop came from steps 1 and 2: a single request runs no walk, so step 3 leaves it unchanged.
+- **C5 cold:** the walks are now 3.2–3.9 s, inside the 5 s p95 and still above the 2 s p50, as the spec predicted (section 6). Re-setting the target is spec decision 1, the maintainer's.
+- **Warm references costs 0.7 ms more** at both worker counts (p=0.002). A warm references walk runs about 288 tasks that each find their shard already built. 0.7 ms over 288 is about 2.5 µs per task, consistent with the goroutine, gate entry and channel hand-off each task now pays, but not profiled. Rename and workspace/symbol warm, with fewer roots, show no change. Recorded, not optimized: a fast path for cached roots would need its own measurement.
+- **`gsx generate`** over the module at 1 and 8 workers: output files and the diagnostics list are byte-identical to main.
