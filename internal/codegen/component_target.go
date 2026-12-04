@@ -846,11 +846,11 @@ func boundReceiverLen(marker *componentTargetMarker, selector *goast.SelectorExp
 	return n, nil
 }
 
-func incompleteComponentResult(sig *types.Signature) bool {
+func incompleteComponentResult(sig *types.Signature, valid *semanticTypeMemo) bool {
 	if sig == nil || sig.Results().Len() != 1 {
 		return false
 	}
-	return invalidSemanticTypeSeen(sig.Results().At(0).Type(), make(map[types.Type]bool))
+	return valid.invalid(sig.Results().At(0).Type())
 }
 
 func (r *callSiteRegistry) finalizeComponentIdentity(facts map[callSiteID]componentTargetFact, runtime runtimeContract, fset *token.FileSet, bag *diag.Bag) error {
@@ -904,7 +904,7 @@ func (r *callSiteRegistry) finalizeComponentIdentity(facts map[callSiteID]compon
 		signature := fact.effectiveSignature()
 		_, resultErr := componentResultType(signature, runtime)
 		if resultErr != nil {
-			if record.candidate == componentCandidateLowercasePackage && !incompleteComponentResult(signature) {
+			if record.candidate == componentCandidateLowercasePackage && !incompleteComponentResult(signature, runtime.valid) {
 				record.disposition = componentSiteLeaf
 				if record.element.TypeArgs != "" {
 					reportLeafTypeArgs(bag, record.element)
