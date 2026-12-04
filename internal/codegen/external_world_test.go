@@ -744,9 +744,23 @@ func TestDependencyOrderPrefetchesExternalClosure(t *testing.T) {
 	}
 	dirs := []string{filepath.Join(root, "p1"), filepath.Join(root, "p2")}
 	for _, dir := range m.DependencyOrder(dirs) {
-		if _, err := m.PackageShard(dir); err != nil {
-			t.Fatalf("PackageShard(%s): %v", dir, err)
+		if _, err := m.typesPackage(dir); err != nil {
+			t.Fatalf("typesPackage(%s): %v", dir, err)
 		}
+	}
+	// openTiny does not set IndexGoPackages, as generate and watch do not: the
+	// Go-only checks record no identifier maps, and the graph refuses rather
+	// than index a package without them.
+	m.mu.Lock()
+	for _, dir := range dirs {
+		if a := m.goPkgAnalyses[dir]; a == nil || a.info != nil {
+			m.mu.Unlock()
+			t.Fatalf("%s: analysis %+v, want one with no identifier maps", dir, a)
+		}
+	}
+	m.mu.Unlock()
+	if _, _, err := m.GoPackageIndex(dirs[0]); err == nil {
+		t.Fatal("GoPackageIndex indexed a Module opened without IndexGoPackages")
 	}
 	mu.Lock()
 	defer mu.Unlock()
