@@ -65,6 +65,24 @@ type moduleWorkCounters struct {
 	packagesInvalidated atomic.Int64 // retained packages evicted, summed
 	maxInvalidated      atomic.Int64 // largest single eviction
 	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
+	analysesInFlight    atomic.Int64 // walks running an analysis now
+	analysesInFlightMax atomic.Int64 // high-water mark of analysesInFlight
+}
+
+// enterAnalysis records that w runs an analysis until the returned func is
+// called. Only a walk's outermost analysis counts: one walk is one analysis in
+// flight however deep its inline dependency analyses nest.
+func (m *Module) enterAnalysis(w *walk) func() {
+	w.depth++
+	if w.depth == 1 {
+		raiseHighWater(&m.work.analysesInFlightMax, m.work.analysesInFlight.Add(1))
+	}
+	return func() {
+		w.depth--
+		if w.depth == 0 {
+			m.work.analysesInFlight.Add(-1)
+		}
+	}
 }
 
 // recordInvalidation accounts one eviction of n retained packages.

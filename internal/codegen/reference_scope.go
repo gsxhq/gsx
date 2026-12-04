@@ -44,6 +44,10 @@ type IndexCounters struct {
 	// EphemeralLockDeclines counts TryAnalyzeEphemeral calls that found an
 	// analysis running and declined.
 	EphemeralLockDeclines int
+	// AnalysesInFlightMax is the most walks that have run an analysis at once
+	// (a high-water mark): 1 while analysis is serial. A walk counts once
+	// however deep its inline dependency analyses nest.
+	AnalysesInFlightMax int
 }
 
 // Add returns the counters of c and o together: sums, and the larger
@@ -61,6 +65,7 @@ func (c IndexCounters) Add(o IndexCounters) IndexCounters {
 		PackagesInvalidated:    c.PackagesInvalidated + o.PackagesInvalidated,
 		MaxPackagesInvalidated: max(c.MaxPackagesInvalidated, o.MaxPackagesInvalidated),
 		EphemeralLockDeclines:  c.EphemeralLockDeclines + o.EphemeralLockDeclines,
+		AnalysesInFlightMax:    max(c.AnalysesInFlightMax, o.AnalysesInFlightMax),
 	}
 }
 
@@ -80,6 +85,7 @@ func (m *Module) IndexCounters() IndexCounters {
 		Invalidations:          int(m.work.invalidations.Load()),
 		PackagesInvalidated:    int(m.work.packagesInvalidated.Load()),
 		MaxPackagesInvalidated: int(m.work.maxInvalidated.Load()),
+		AnalysesInFlightMax:    int(m.work.analysesInFlightMax.Load()),
 		EphemeralLockDeclines:  int(m.work.ephemeralDeclines.Load()),
 	}
 }

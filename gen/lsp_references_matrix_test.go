@@ -674,6 +674,11 @@ func TestReferencesCounterGates(t *testing.T) {
 			s.open("kit.gsx", navKit+"\n")
 			fromGo(s)
 		})
+		// Analysis is serial (parallel analysis, step 2): one walk at a time,
+		// however its dependency analyses nest.
+		if got := nav.counters(t).AnalysesInFlightMax; got != 1 {
+			t.Fatalf("AnalysesInFlightMax = %d, want 1", got)
+		}
 		return steps
 	}
 

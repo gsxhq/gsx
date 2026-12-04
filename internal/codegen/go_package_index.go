@@ -60,6 +60,7 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPacka
 		return nil, fmt.Errorf("codegen: %s is a gsx package; use Package for its symbol index", dir)
 	}
 	mi = mi.child() // this check's own error frame
+	defer m.enterAnalysis(mi.walk)()
 	mi.walk.shipStack[dir] = true
 	defer delete(mi.walk.shipStack, dir)
 	sourcePackage, found, ready := m.targetSourcePackage(dir)

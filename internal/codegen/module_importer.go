@@ -1122,6 +1122,7 @@ func sortedGsxFilePaths(gsxFiles map[string]*gsxast.File) []string {
 func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose) (*analyzed, error) {
 	m.work.gsxAnalyses.Add(1)
 	mi = mi.child()
+	defer m.enterAnalysis(mi.walk)()
 	mi.walk.shipStack[dir] = true
 	defer delete(mi.walk.shipStack, dir)
 

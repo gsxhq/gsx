@@ -30,6 +30,9 @@ type walk struct {
 	waitingOn *slotHeader
 	// claims counts the slots this walk owns and has not finished.
 	claims int
+	// depth counts the analyses running on this walk, nested inline
+	// (Module.enterAnalysis).
+	depth int
 }
 
 // done asserts that the walk finished every slot it claimed. A leaked claim
