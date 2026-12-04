@@ -1,0 +1,188 @@
+package codegen
+
+import (
+	"fmt"
+	"sync"
+)
+
+// A slot memoizes one computation of one key in one analysis universe — a
+// package's shipping types, its declaration-universe types, a parsed .gsx
+// file — so that it is computed once and published once
+// (docs/superpowers/specs/2026-12-04-parallel-analysis-design.md, section
+// 4.1). Every slot table is guarded by the owning Module's mu; a slot's
+// computation runs without it.
+//
+// A caller joins a key (joinLocked): it finds the slot filled and reads it,
+// finds it in flight and waits for it, or finds it absent and claims it,
+// computing on its own goroutine and finishing the slot (finishLocked) on
+// every path. A result the table does not keep — a failure today's maps do
+// not cache — is handed to the slot's waiters, and the key reverts.
+
+// walk is one entry point's analysis on one goroutine: what it has claimed and
+// what it is blocked on, for cycle detection across joins. It is passed down
+// the call chain, never stored on the Module.
+type walk struct {
+	// waitingOn is the in-flight slot this walk is blocked on, nil when it is
+	// running. Guarded by the slot tables' mutex.
+	waitingOn *slotHeader
+	// claims counts the slots this walk owns and has not finished.
+	claims int
+}
+
+// done asserts that the walk finished every slot it claimed. A leaked claim
+// would block every later joiner of its key forever.
+func (w *walk) done() {
+	if w.claims != 0 {
+		panic(fmt.Sprintf("codegen: analysis walk ended holding %d unfinished slot(s)", w.claims))
+	}
+}
+
+type slotState uint8
+
+const (
+	slotInFlight slotState = iota
+	slotFilled             // finished and kept: the published result
+	slotDropped            // finished and not kept: its result went to its waiters only
+)
+
+// slotHeader is the part of a slot cycle detection reads, whatever its value
+// type.
+type slotHeader struct {
+	done  chan struct{} // closed when the computation finishes, kept or not
+	owner *walk         // the computing walk while in flight; nil once finished
+	state slotState
+}
+
+// slot is one key's computation and its result.
+type slot[V any] struct {
+	slotHeader
+	value V
+	err   error
+	// prev is the filled slot this one replaces while it is in flight
+	// (claimReplacingLocked): restored if this one is not kept.
+	prev *slot[V]
+}
+
+// slotTable maps keys to slots. It is guarded by the owning Module's mu and
+// created on first claim.
+type slotTable[V any] map[string]*slot[V]
+
+// filled returns key's filled value, if any. Assumes mu.
+func (t slotTable[V]) filled(key string) (V, bool) {
+	if s := t[key]; s != nil && s.state == slotFilled {
+		return s.value, true
+	}
+	var zero V
+	return zero, false
+}
+
+type joinResult uint8
+
+const (
+	// joinFilled: the slot holds a kept result.
+	joinFilled joinResult = iota
+	// joinClaimed: the caller owns the slot and must compute and finish it.
+	joinClaimed
+	// joinWaited: another walk computed the slot while the caller waited; its
+	// result (kept or not) is on the returned slot, which may have left the
+	// table.
+	joinWaited
+	// joinCycle: waiting would never end — the caller, or a walk the owner is
+	// (transitively) waiting on, owns the slot. Nothing was claimed.
+	joinCycle
+)
+
+// joinLocked joins key in *table for w. mu must be held on entry; it is held on
+// return, and released only while waiting.
+func joinLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, w *walk) (*slot[V], joinResult) {
+	s := (*table)[key]
+	if s == nil {
+		return claimLocked(table, key, w, nil), joinClaimed
+	}
+	if s.state == slotFilled {
+		return s, joinFilled
+	}
+	if waitCycle(w, &s.slotHeader) {
+		return s, joinCycle
+	}
+	w.waitingOn = &s.slotHeader
+	mu.Unlock()
+	<-s.done
+	mu.Lock()
+	w.waitingOn = nil
+	return s, joinWaited
+}
+
+// claimReplacingLocked claims key for w over a filled slot that no longer
+// answers the caller (a stale parse, say): the filled slot stays reachable as
+// prev until the new computation is kept. The caller has checked that the
+// current slot, if any, is filled. Assumes mu.
+func claimReplacingLocked[V any](table *slotTable[V], key string, w *walk) *slot[V] {
+	prev := (*table)[key]
+	if prev != nil && prev.state != slotFilled {
+		panic("codegen: claimReplacingLocked over an in-flight slot")
+	}
+	return claimLocked(table, key, w, prev)
+}
+
+func claimLocked[V any](table *slotTable[V], key string, w *walk, prev *slot[V]) *slot[V] {
+	if *table == nil {
+		*table = slotTable[V]{}
+	}
+	s := &slot[V]{slotHeader: slotHeader{done: make(chan struct{}), owner: w, state: slotInFlight}, prev: prev}
+	(*table)[key] = s
+	w.claims++
+	return s
+}
+
+// waitCycle reports whether w waiting on h would never end: h's owner is w, or
+// is waiting (transitively) on a slot w owns. Assumes mu.
+func waitCycle(w *walk, h *slotHeader) bool {
+	for h != nil {
+		owner := h.owner
+		if owner == nil {
+			return false
+		}
+		if owner == w {
+			return true
+		}
+		h = owner.waitingOn
+	}
+	return false
+}
+
+// finishLocked records s's result and releases its waiters. keep publishes it:
+// the slot becomes filled wherever it is — a slot that invalidation already
+// detached from *table stays detached. Otherwise the key reverts to s.prev, or
+// to absent, provided *table still holds s. table must be the Module's CURRENT
+// field, not one captured at claim time: invalidation may have replaced it.
+// Assumes mu.
+func finishLocked[V any](table *slotTable[V], key string, s *slot[V], value V, err error, keep bool) {
+	if s.state != slotInFlight || s.owner == nil {
+		panic("codegen: finishLocked on a finished slot")
+	}
+	s.value, s.err = value, err
+	s.owner.claims--
+	s.owner = nil
+	if keep {
+		s.state = slotFilled
+		s.prev = nil
+	} else {
+		s.state = slotDropped
+		if (*table)[key] == s {
+			if s.prev != nil {
+				(*table)[key] = s.prev
+			} else {
+				delete(*table, key)
+			}
+		}
+		s.prev = nil
+	}
+	close(s.done)
+}
+
+// importCycleError reports an import cycle through dir, in the text the
+// shipping importer has always used.
+type importCycleError struct{ dir string }
+
+func (e *importCycleError) Error() string { return "import cycle through " + e.dir }
