@@ -243,6 +243,7 @@ CI cannot observe concurrency by timing. The gates use a **rendezvous hook**: a 
 5. **Failed analyses:** not memoized, exactly as today.
 6. **C8:** measured at step 3 and re-set then, as after lazy world step 2.
 7. **Serial fixes first:** `invalidSemanticTypeSeen`, the double Go checks and the declaration-universe re-check land before step 3. The graph-cache miss is fixed (#295: an excluded cgo file no longer disables the cache).
+   Amended 2026-12-04: the declaration-universe re-check is inherent to the two universes and is revisited with step 3's profile instead (step 3 plan, decision 1).
 8. **Tests:** Module-backed tests default to one worker; concurrency tests opt in.
 9. **Intra-package parallelism:** not now; revisit if the largest package still dominates after step 3.
 
