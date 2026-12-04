@@ -251,7 +251,7 @@ type Module struct {
 	pkgTypes                  slotTable[*types.Package]           // abs dir -> shipping-universe package slot, including retained Go-only intermediaries
 	targetDeclTypes           slotTable[*types.Package]           // abs dir -> exact-signature declaration slot; never aliases the shipping Props cache
 	targetDeclProvenance      componentTargetProvenanceCache      // abs dir -> logical component key -> exact authored declarations
-	configuredDeclTypes       map[string]*types.Package           // abs dir -> configured declaration-universe package cache
+	configuredDeclTypes       slotTable[*types.Package]           // abs dir -> configured declaration-universe package slot
 	pkgResults                map[string]*PackageResult           // abs dir -> cached full analysis result (Package path only)
 	goPkgAnalyses             slotTable[*goPackageAnalysis]       // abs dir -> retained Go-only package analysis slot (types.Info + identity index + symbol-graph shard)
 	parseCache                map[string]parseCacheEntry          // abs .gsx path -> pristine per-file parse; served via ast.CloneFile so unchanged files skip re-parse. Flushed by rebuildFset (its token.Pos values live in m.fset).
@@ -367,7 +367,7 @@ func Open(opts Options) (*Module, error) {
 		configuredSourceDirs:      map[string]bool{},
 		targetDeclTypes:           slotTable[*types.Package]{},
 		targetDeclProvenance:      componentTargetProvenanceCache{},
-		configuredDeclTypes:       map[string]*types.Package{},
+		configuredDeclTypes:       slotTable[*types.Package]{},
 		sourcePackages:            map[string]projectSourcePackage{},
 		sourcePackageDirs:         map[string]string{},
 		sourceGsxDirs:             map[string]bool{},
@@ -1290,7 +1290,7 @@ func (m *Module) rebuildFset() {
 	m.pkgTypes = slotTable[*types.Package]{}
 	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
-	m.configuredDeclTypes = map[string]*types.Package{}
+	m.configuredDeclTypes = slotTable[*types.Package]{}
 	m.pkgResults = map[string]*PackageResult{}
 	m.goPkgAnalyses = slotTable[*goPackageAnalysis]{}
 	m.importDirs = nil

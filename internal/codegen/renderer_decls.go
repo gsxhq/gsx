@@ -22,52 +22,80 @@ import (
 //
 // Like moduleImporter, a resolver is one package's error frame: each
 // declaration check runs through its own child, which shares the universe
-// (pkgs) and the recursion stack (loading), so sourceErr is the first source
+// (table) and the recursion stack (loading), so sourceErr is the first source
 // error of that package's own imports (parallel analysis spec, section 4.6).
+//
+// A resolver runs on a walk of its own rather than its caller's: a declaration
+// check imports only declaration and external packages and never reads a
+// configured table, so a walk blocked in this universe owns no slot of any
+// other, and cycle detection within it is complete.
 type sourceDeclResolver struct {
-	m         *Module
-	external  types.Importer
-	pkgs      map[string]*types.Package
+	m        *Module
+	external types.Importer
+	// table is the universe: the Module's configuredDeclTypes FIELD (not the
+	// map it holds, which invalidation replaces), or a private table. Guarded
+	// by m.mu either way.
+	table     *slotTable[*types.Package]
 	loading   map[string]bool
+	walk      *walk
 	sourceErr error
 }
 
+// newSourceDeclResolver starts a resolver over a private universe.
 func newSourceDeclResolver(m *Module, external types.Importer) *sourceDeclResolver {
 	return &sourceDeclResolver{
 		m:        m,
 		external: external,
-		pkgs:     map[string]*types.Package{},
+		table:    &slotTable[*types.Package]{},
 		loading:  map[string]bool{},
+		walk:     &walk{},
 	}
 }
 
+// newConfiguredSourceDeclResolver starts a resolver over the Module's
+// configured declaration universe.
 func newConfiguredSourceDeclResolver(m *Module, external types.Importer) *sourceDeclResolver {
-	m.mu.Lock()
-	if m.configuredDeclTypes == nil {
-		m.configuredDeclTypes = map[string]*types.Package{}
-	}
-	packages := m.configuredDeclTypes
-	m.mu.Unlock()
 	return &sourceDeclResolver{
 		m:        m,
 		external: external,
-		pkgs:     packages,
+		table:    &m.configuredDeclTypes,
 		loading:  map[string]bool{},
+		walk:     &walk{},
 	}
 }
 
-// child returns a fresh frame on r's universe and recursion stack.
+// child returns a fresh frame on r's universe, recursion stack and walk.
 func (r *sourceDeclResolver) child() *sourceDeclResolver {
-	return &sourceDeclResolver{m: r.m, external: r.external, pkgs: r.pkgs, loading: r.loading}
+	return &sourceDeclResolver{m: r.m, external: r.external, table: r.table, loading: r.loading, walk: r.walk}
 }
 
-func (r *sourceDeclResolver) packageForDir(dir string) (*types.Package, error) {
-	if pkg, ok := r.pkgs[dir]; ok {
+// packageForDir joins dir's declaration slot, keeping only a successful check.
+func (r *sourceDeclResolver) packageForDir(dir string) (_ *types.Package, err error) {
+	r.m.mu.Lock()
+	if pkg, ok := r.table.filled(dir); ok {
+		r.m.mu.Unlock()
 		return pkg, nil
 	}
 	if r.loading[dir] {
+		r.m.mu.Unlock()
 		return nil, fmt.Errorf("import cycle through %s", dir)
 	}
+	claim, joined := joinLocked(&r.m.mu, r.table, dir, r.walk)
+	r.m.mu.Unlock()
+	switch joined {
+	case joinFilled, joinWaited:
+		return claim.value, claim.err
+	case joinCycle:
+		return nil, fmt.Errorf("import cycle through %s", dir)
+	}
+	defer func() {
+		if claim != nil {
+			r.m.mu.Lock()
+			finishLocked(r.table, dir, claim, nil, err, false)
+			r.m.mu.Unlock()
+		}
+	}()
+
 	r.loading[dir] = true
 	defer delete(r.loading, dir)
 	r = r.child() // this declaration check's own error frame
@@ -192,7 +220,10 @@ func (r *sourceDeclResolver) packageForDir(dir string) (*types.Package, error) {
 	if err := errors.Join(typeErrs...); err != nil {
 		return nil, err
 	}
-	r.pkgs[dir] = pkg
+	r.m.mu.Lock()
+	finishLocked(r.table, dir, claim, pkg, nil, true)
+	claim = nil
+	r.m.mu.Unlock()
 	return pkg, nil
 }
 

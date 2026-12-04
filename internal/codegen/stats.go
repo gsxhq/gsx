@@ -129,8 +129,7 @@ func (m *Module) retainedLocked(dir string) bool {
 	if _, ok := m.targetDeclProvenance[dir]; ok {
 		return true
 	}
-	_, ok := m.configuredDeclTypes[dir]
-	return ok
+	return m.configuredDeclTypes.has(dir)
 }
 
 // retainedInScopeLocked counts the dirs of scope that hold a retained
@@ -178,7 +177,7 @@ func (m *Module) retainedDirsLocked() int {
 		}
 	}
 	for dir := range m.configuredDeclTypes {
-		if m.targetDeclTypes.has(dir) {
+		if !m.configuredDeclTypes.has(dir) || m.targetDeclTypes.has(dir) {
 			continue
 		}
 		if _, ok := m.targetDeclProvenance[dir]; ok {
