@@ -32,7 +32,7 @@ func TestInvalidateDropsPkgResults(t *testing.T) {
 	}
 	m.mu.Lock()
 	for _, d := range []string{util, comp, pages, solo} {
-		m.pkgResults[d] = &PackageResult{}
+		m.pkgResults[d] = filledSlot(&PackageResult{})
 	}
 	m.mu.Unlock()
 	// Invalidate util's reverse closure {util, components, pages}; solo is unrelated.
@@ -50,7 +50,7 @@ func TestRebuildClearsPkgResults(t *testing.T) {
 	m, root := setupChainModule(t)
 	comp := filepath.Join(root, "components")
 	m.mu.Lock()
-	m.pkgResults[comp] = &PackageResult{}
+	m.pkgResults[comp] = filledSlot(&PackageResult{})
 	m.mu.Unlock()
 	m.rebuildFset()
 	if got := m.cachedResultDirs(); len(got) != 0 {

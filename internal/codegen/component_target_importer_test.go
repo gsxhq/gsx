@@ -1304,7 +1304,7 @@ func TestTargetInvalidationTraversesAlternatingAnalysisGraphs(t *testing.T) {
 	for _, dir := range []string{leaf, middle, top} {
 		module.pkgTypes[dir] = filledSlot(types.NewPackage("example.com/app/"+filepath.Base(dir), filepath.Base(dir)))
 		module.targetDeclTypes[dir] = filledSlot(types.NewPackage("example.com/app/target/"+filepath.Base(dir), filepath.Base(dir)))
-		module.pkgResults[dir] = &PackageResult{}
+		module.pkgResults[dir] = filledSlot(&PackageResult{})
 	}
 
 	dependents := module.Dependents(leaf)

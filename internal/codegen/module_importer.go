@@ -130,11 +130,13 @@ type moduleImporter struct {
 
 // newModuleImporter starts a walk: the frame of an entry point's root.
 func newModuleImporter(m *Module, external types.Importer) *moduleImporter {
-	return &moduleImporter{
-		m:        m,
-		external: external,
-		walk:     &walk{shipStack: map[string]bool{}},
-	}
+	return newModuleImporterOn(m, external, newWalk())
+}
+
+// newModuleImporterOn roots a frame on walk w, which an entry point started
+// (newWalk) and may already have claimed slots on.
+func newModuleImporterOn(m *Module, external types.Importer, w *walk) *moduleImporter {
+	return &moduleImporter{m: m, external: external, walk: w}
 }
 
 // child returns a fresh frame on mi's walk for one nested analysis.
@@ -387,7 +389,7 @@ func (m *Module) invalidateConfiguredSourceStateLocked() {
 	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
 	m.configuredDeclTypes = slotTable[*types.Package]{}
-	m.pkgResults = map[string]*PackageResult{}
+	m.pkgResults = slotTable[*PackageResult]{}
 	m.goPkgAnalyses = slotTable[*goPackageAnalysis]{}
 	m.importDirs = nil
 	m.refGraph = nil
@@ -510,7 +512,9 @@ func (m *Module) cachedResultDirs() []string {
 	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.pkgResults))
 	for d := range m.pkgResults {
-		out = append(out, d)
+		if m.pkgResults.has(d) {
+			out = append(out, d)
+		}
 	}
 	sort.Strings(out)
 	return out

@@ -180,7 +180,7 @@ func TestSlotJoinProtocol(t *testing.T) {
 		calls := 0
 		compute := func() (int, error) { calls++; return calls, errors.New("transient") }
 		for range 2 {
-			if _, err := onceLocked(&mu, &table, cellKey, compute, keepSuccess[int]); err == nil {
+			if _, err := onceLocked(&mu, &table, cellKey, &walk{}, compute, keepSuccess[int]); err == nil {
 				t.Fatal("want the transient error")
 			}
 		}
@@ -188,7 +188,7 @@ func TestSlotJoinProtocol(t *testing.T) {
 			t.Fatalf("dropped results: %d computations, table %v; want 2, empty", calls, table)
 		}
 		for range 2 {
-			if v, _ := onceLocked(&mu, &table, cellKey, compute, keepAlways[int]); v != 3 {
+			if v, _ := onceLocked(&mu, &table, cellKey, &walk{}, compute, keepAlways[int]); v != 3 {
 				t.Fatalf("kept result = %d, want 3", v)
 			}
 		}
@@ -206,7 +206,7 @@ func TestSlotJoinProtocol(t *testing.T) {
 					t.Fatal("the panic did not propagate")
 				}
 			}()
-			onceLocked(&mu, &table, cellKey, func() (int, error) { panic("boom") }, keepAlways[int])
+			onceLocked(&mu, &table, cellKey, &walk{}, func() (int, error) { panic("boom") }, keepAlways[int])
 		}()
 		defer lock()()
 		if len(table) != 0 {

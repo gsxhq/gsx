@@ -36,6 +36,9 @@ type walk struct {
 	depth int
 }
 
+// newWalk starts an entry point's walk.
+func newWalk() *walk { return &walk{shipStack: map[string]bool{}} }
+
 // done asserts that the walk finished every slot it claimed. A leaked claim
 // would block every later joiner of its key forever.
 func (w *walk) done() {
@@ -224,19 +227,21 @@ const cellKey = ""
 // waiters are released; the panic itself propagates to the claiming caller.
 var errComputationAbandoned = errors.New("codegen: memoized computation abandoned")
 
-// onceLocked returns key's kept result in *table, or computes it once: the
-// caller claims the slot on a walk of its own and runs compute without mu. keep
-// decides whether the result is published; a result that is not is handed to
-// the computation's waiters only, and a later caller computes again. compute
-// must not join a slot of a computation that waits on this one. mu must be
-// held on entry; it is held on return, panics included.
-func onceLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, compute func() (V, error), keep func(V, error) bool) (V, error) {
-	s, joined := joinLocked(mu, table, key, &walk{})
+// onceLocked returns key's kept result in *table, or computes it once: w
+// claims the slot and runs compute without mu. keep decides whether the result
+// is published; a result that is not is handed to the computation's waiters
+// only, and a later caller computes again. w must be the walk compute runs on,
+// so a waiter can see through this slot to what compute waits on; a Module-wide
+// cell, whose computation joins only cells below it, passes a walk of its own.
+// mu must be held on entry; it is held on return, panics included.
+func onceLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, w *walk, compute func() (V, error), keep func(V, error) bool) (V, error) {
+	s, joined := joinLocked(mu, table, key, w)
 	switch joined {
 	case joinFilled, joinWaited:
 		return s.value, s.err
 	case joinCycle:
-		panic("codegen: a fresh walk joined its own computation")
+		var zero V
+		return zero, fmt.Errorf("codegen: %q waits on itself", key)
 	}
 	return runClaimedLocked(mu, table, key, s, compute, keep)
 }

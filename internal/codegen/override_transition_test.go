@@ -80,7 +80,7 @@ func TestAffectedLockedOwnsWholeConfiguredSourceInvalidation(t *testing.T) {
 		pkgTypes:             slotTable[*types.Package]{goOnly: filledSlot[*types.Package](nil)},
 		targetDeclTypes:      slotTable[*types.Package]{},
 		configuredDeclTypes:  slotTable[*types.Package]{},
-		pkgResults:           map[string]*PackageResult{},
+		pkgResults:           slotTable[*PackageResult]{},
 		dirFuncTbls:          slotTable[funcTables]{},
 	}
 
