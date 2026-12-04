@@ -53,9 +53,10 @@ func (manifest *Manifest) GraphWitness(input GraphWitnessInput) (string, error) 
 // cgoSources are the witnessed non-test Go files that import "C", as
 // module-relative slash paths. The witness covers their headers but not what
 // cgo reads, so a store must not keep a graph whose go list ran cgo on any of
-// them. A file go list left out (a build constraint the key's build context
-// does not satisfy) is safe: a matching digest means the same header under
-// the same key, so go list leaves it out again.
+// them. A file go list left out (a build constraint the build context does not
+// satisfy, or cgo disabled by CGO_ENABLED=0) is safe: a matching digest means
+// the same name and header under the same key, so go list leaves it out
+// again.
 func (manifest *Manifest) GraphWitnessFrom(input GraphWitnessInput, listings *UnwalkedListings) (digest string, cgoSources []string, err error) {
 	return manifest.witnessDigest(input, manifestWitnessSource{manifest: manifest, unwalked: listings.replay})
 }
@@ -591,9 +592,10 @@ func (manifest *Manifest) writePresentDir(w *witnessWriter, dir string, node wit
 		if header.importsC && !strings.HasSuffix(name, "_test.go") {
 			// cgo reads the headers its preamble includes, from anywhere, so
 			// no witness covers a file go list runs cgo on. Whether it does is
-			// a function of this header, witnessed below, and of the build
-			// context, which the graph key pins; the store refuses a graph
-			// that compiled one of these (GraphWitnessFrom).
+			// a function of the file's name and this header, witnessed here,
+			// and of the build context (tags, GOOS, CGO_ENABLED), which the
+			// graph key pins; the store refuses a graph that built one of
+			// these (GraphWitnessFrom).
 			w.cgoSources = append(w.cgoSources, path.Join(dir, name))
 		}
 		w.field(name)

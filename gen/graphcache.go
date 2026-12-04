@@ -223,7 +223,9 @@ func witnessInputForGraph(graph sourceview.Graph, manifest *sourceview.Manifest)
 // checkCgoSourcesExcluded fails when go list built any of cgoSources, the
 // witnessed Go files that import "C" (module-relative slash paths), as one of
 // its package's files: cgo then read headers no witness covers. A file go list
-// left out of its package, or whose directory it did not list, ran no cgo.
+// left out of its package (a build constraint, CGO_ENABLED=0), or whose
+// directory it did not list, ran no cgo. Both queries list without tests, so
+// GoFiles and CgoFiles hold every file go list built.
 func checkCgoSourcesExcluded(graph sourceview.Graph, manifest *sourceview.Manifest, cgoSources []string) error {
 	if len(cgoSources) == 0 {
 		return nil
@@ -245,7 +247,7 @@ func checkCgoSourcesExcluded(graph sourceview.Graph, manifest *sourceview.Manife
 	}
 	for _, source := range cgoSources {
 		if built[source] {
-			return fmt.Errorf("%w: directory %s uses cgo in %s", sourceview.ErrWitnessUnavailable, path.Dir(source), path.Base(source))
+			return fmt.Errorf("graph store: go list built %s with cgo", source)
 		}
 	}
 	return nil
