@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"errors"
+	"go/types"
 	"sync"
 	"testing"
 	"time"
@@ -194,4 +195,21 @@ func waitFor(t *testing.T, mu *sync.Mutex, cond func() bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// filledSlot returns a finished, kept slot holding v, for seeding hand-built
+// tables.
+func filledSlot[V any](v V) *slot[V] {
+	done := make(chan struct{})
+	close(done)
+	return &slot[V]{slotHeader: slotHeader{done: done, state: slotFilled}, value: v}
+}
+
+// shippingTypes returns dir's published shipping package, nil when none is
+// filled.
+func (m *Module) shippingTypes(dir string) *types.Package {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, _ := m.pkgTypes.filled(dir)
+	return p
 }

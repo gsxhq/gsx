@@ -63,7 +63,7 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 		// dependencies: invalidating a dependency drops its importers too, so
 		// they are all cached.
 		m.mu.Lock()
-		_, cached := m.pkgTypes[dir]
+		cached := m.pkgTypes.has(dir)
 		m.mu.Unlock()
 		if !cached {
 			deps := m.shippingImports(dir, external)

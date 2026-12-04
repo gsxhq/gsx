@@ -223,18 +223,6 @@ func skeletonParseError(err error) error {
 
 func (mi *moduleImporter) Import(path string) (*types.Package, error) {
 	if dir, ok := mi.m.sourcePackageDir(path); ok {
-		if mi.walk.shipStack[dir] {
-			// cycle guard: return cached package if ready, else signal cycle error.
-			mi.m.mu.Lock()
-			pkg := mi.m.pkgTypes[dir]
-			mi.m.mu.Unlock()
-			if pkg != nil {
-				return pkg, nil
-			}
-			err := &importCycleError{dir: dir}
-			mi.cycleErr = err
-			return nil, err
-		}
 		pkg, err := mi.m.typesPackageWith(dir, mi)
 		if err != nil {
 			var cycle *importCycleError
@@ -344,7 +332,7 @@ func (m *Module) affectedLocked(seeds []string) invalidationScope {
 			scope.dirs[filepath.Dir(path)] = true
 		}
 	}
-	for dir := range m.pkgTypes {
+	for dir := range m.pkgTypes { // in-flight slots too: invalidation detaches them
 		scope.dirs[dir] = true
 	}
 	for dir := range m.targetDeclTypes {
@@ -399,7 +387,7 @@ func (m *Module) invalidateConfiguredSourceStateLocked() {
 	m.rendererTbl, m.rendererTblErr, m.rendererTblDone = nil, nil, false
 	m.dirFuncTbls = map[string]funcTables{}
 	m.classMergersErr, m.classMergersDone = nil, false
-	m.pkgTypes = map[string]*types.Package{}
+	m.pkgTypes = slotTable[*types.Package]{}
 	m.targetDeclTypes = map[string]*types.Package{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
 	m.configuredDeclTypes = map[string]*types.Package{}
@@ -506,13 +494,15 @@ func (m *Module) applyDirty() {
 	m.dirty = map[string]bool{}
 }
 
-// cachedDirs returns the sorted set of dirs currently in pkgTypes (test hook).
+// cachedDirs returns the sorted set of dirs filled in pkgTypes (test hook).
 func (m *Module) cachedDirs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.pkgTypes))
 	for d := range m.pkgTypes {
-		out = append(out, d)
+		if m.pkgTypes.has(d) {
+			out = append(out, d)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -890,48 +880,84 @@ func (m *Module) typesPackage(dir string) (*types.Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.typesPackageWith(dir, newModuleImporter(m, ext))
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	return m.typesPackageWith(dir, mi)
 }
 
-// typesPackageWith does the work, threading the recursive importer through one
-// shipping source graph. GSX directories use analyze's shipping skeletons;
-// Go-only directories use their retained compiled syntax. Both are cached in
-// pkgTypes for package identity, cycle handling, and warm invalidation.
+// typesPackageWith joins dir's shipping slot, threading the recursive importer
+// through one shipping source graph. GSX directories use analyze's shipping
+// skeletons; Go-only directories use their retained compiled syntax. Both are
+// published in pkgTypes for package identity, cycle handling, and warm
+// invalidation.
 func (m *Module) typesPackageWith(dir string, mi *moduleImporter) (*types.Package, error) {
 	dir = filepath.Clean(dir)
 	m.mu.Lock()
-	if p, ok := m.pkgTypes[dir]; ok {
+	if p, ok := m.pkgTypes.filled(dir); ok {
 		m.mu.Unlock()
 		return p, nil
+	}
+	if mi.walk.shipStack[dir] {
+		m.mu.Unlock()
+		return nil, &importCycleError{dir: dir}
 	}
 	ready := m.sourceInventoryReady
 	_, sourceFound := m.sourcePackages[dir]
 	gsxSource := m.sourceGsxDirs[dir]
-	m.mu.Unlock()
-	if ready {
-		if !sourceFound {
-			return nil, fmt.Errorf("codegen: shipping source inventory has no package for %s", dir)
-		}
-		if !gsxSource {
-			return m.shippingGoPackageWith(dir, mi)
-		}
+	if ready && !sourceFound {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("codegen: shipping source inventory has no package for %s", dir)
 	}
-	a, err := m.analyze(dir, mi, analysisTypeOnly)
+	s, joined := joinLocked(&m.mu, &m.pkgTypes, dir, mi.walk)
+	m.mu.Unlock()
+	switch joined {
+	case joinFilled, joinWaited:
+		return s.value, s.err
+	case joinCycle:
+		return nil, &importCycleError{dir: dir}
+	}
+	if ready && !gsxSource {
+		return m.shippingGoPackageWith(dir, mi, s)
+	}
+	a, err := m.analyze(dir, mi, analysisTypeOnly, s)
 	if err != nil {
 		return nil, err
 	}
 	return a.pkg, nil
 }
 
+// claimShippingRoot claims dir's shipping slot for an entry point's root
+// analysis when no analysis has published or claimed it; otherwise the root
+// analyzes privately and its package stays private to its result, so one
+// import path never has two *types.Package values (#242). The returned claim,
+// nil for a private root, is analyze's to finish.
+func (m *Module) claimShippingRoot(dir string, w *walk) *slot[*types.Package] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pkgTypes[dir] != nil {
+		return nil
+	}
+	return claimLocked(&m.pkgTypes, dir, w, nil)
+}
+
+// finishShipping finishes a shipping claim on the Module's current table.
+func (m *Module) finishShipping(dir string, s *slot[*types.Package], pkg *types.Package, err error, keep bool) {
+	m.mu.Lock()
+	finishLocked(&m.pkgTypes, dir, s, pkg, err, keep)
+	m.mu.Unlock()
+}
+
 // shippingGoPackageWith reconstructs one authoritative Go-only package inside
-// the shipping declaration universe. The retained ASTs are the Go command's
-// active CompiledGoFiles selection from the Module's frozen environment; no
-// generated output, disk reparse, or export-data package participates here.
+// the shipping declaration universe and finishes its claimed slot. The
+// retained ASTs are the Go command's active CompiledGoFiles selection from the
+// Module's frozen environment; no generated output, disk reparse, or
+// export-data package participates here.
 //
 // It is the importer contract's soundness-demanding view of the same analysis
 // GoPackageIndex reads: goPackageAnalysisWith retains a package that failed to
 // check, this publishes one only when it did not.
-func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter) (*types.Package, error) {
+func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter, claim *slot[*types.Package]) (pkg *types.Package, err error) {
+	defer func() { m.finishShipping(dir, claim, pkg, err, err == nil) }()
 	a, err := m.goPackageAnalysisWith(dir, mi)
 	if err != nil {
 		return nil, err
@@ -942,13 +968,6 @@ func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter) (*types.P
 	if err := typeErrorsAsSourceError(a.typeErrs); err != nil {
 		return nil, err
 	}
-
-	m.mu.Lock()
-	if m.pkgTypes == nil {
-		m.pkgTypes = map[string]*types.Package{}
-	}
-	m.pkgTypes[filepath.Clean(dir)] = a.pkg
-	m.mu.Unlock()
 	return a.pkg, nil
 }
 
@@ -1118,8 +1137,17 @@ func sortedGsxFilePaths(gsxFiles map[string]*gsxast.File) []string {
 // Task 4's cycle behaviour: a cycle detected during type-check is propagated
 // (without caching) via the analysis's own frame. mi is the importing frame;
 // the analysis checks through a child of it, so the errors it reads back are
-// its own imports'.
-func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose) (*analyzed, error) {
+// its own imports'. claim is dir's shipping slot when this analysis owns it
+// (typesPackageWith, claimShippingRoot), nil for a private root: the analysis
+// publishes its package into the claim and finishes it on every path.
+func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose, claim *slot[*types.Package]) (_ *analyzed, err error) {
+	if claim != nil {
+		defer func() {
+			if claim != nil {
+				m.finishShipping(dir, claim, nil, err, false)
+			}
+		}()
+	}
 	m.work.gsxAnalyses.Add(1)
 	mi = mi.child()
 	defer m.enterAnalysis(mi.walk)()
@@ -1630,22 +1658,20 @@ func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose
 		localComponentProvenance = nil
 	}
 
-	// Cache the type-checked package so every entry point — Package, Generate, and
-	// the recursive importer — sees one result. A cached entry is kept: every
-	// source change drops it through invalidation first, so it was checked from
-	// these same sources against these same dependencies, and importers may
-	// already be bound to it. Replacing it would give one import path two
-	// *types.Package values (#242). This analysis's own pkg stays private to its
-	// result.
+	// Publish the type-checked package into the claimed slot so every entry
+	// point — Package, Generate, and the recursive importer — sees one result. A
+	// private root (claim == nil) found the slot filled or in flight: that entry
+	// is kept, since every source change drops it through invalidation first and
+	// importers may already be bound to it. Replacing it would give one import
+	// path two *types.Package values (#242), so this analysis's own pkg stays
+	// private to its result.
 	//
 	// Lock discipline: release m.mu BEFORE calling m.recordImports, which acquires
 	// m.mu internally.
 	m.mu.Lock()
-	if m.pkgTypes == nil {
-		m.pkgTypes = map[string]*types.Package{}
-	}
-	if _, cached := m.pkgTypes[dir]; !cached {
-		m.pkgTypes[dir] = pkg
+	if claim != nil {
+		finishLocked(&m.pkgTypes, dir, claim, pkg, nil, true)
+		claim = nil
 	}
 	if localComponentProvenance != nil {
 		if m.targetDeclProvenance == nil {

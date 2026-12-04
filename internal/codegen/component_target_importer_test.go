@@ -889,7 +889,7 @@ component Page() { <bridge.Card title="hello"/> }
 	if err != nil {
 		t.Fatal(err)
 	}
-	analysis, err := module.analyze(pagesDir, newModuleImporter(module, external), analysisTypeOnly)
+	analysis, err := module.analyze(pagesDir, newModuleImporter(module, external), analysisTypeOnly, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1226,7 +1226,7 @@ func Card(CardProps) gsx.Node { return nil }
 	if err != nil {
 		t.Fatal(err)
 	}
-	analysis, err := module.analyze(pagesDir, newModuleImporter(module, bundle.importer()), analysisTypeOnly)
+	analysis, err := module.analyze(pagesDir, newModuleImporter(module, bundle.importer()), analysisTypeOnly, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1240,7 +1240,7 @@ func Card(CardProps) gsx.Node { return nil }
 	if fact.raw.Params().Len() != 2 || fact.raw.Params().At(0).Name() != "title" || fact.raw.Params().At(1).Name() != "count" {
 		t.Fatalf("imported Card params = %s, want exact authored signature", fact.raw.Params())
 	}
-	shipping := module.pkgTypes[uiDir]
+	shipping := module.shippingTypes(uiDir)
 	exact := module.targetDeclTypes[uiDir]
 	if shipping == nil || exact == nil || shipping == exact {
 		t.Fatalf("shipping/exact package caches = %p/%p, want distinct populated packages", shipping, exact)
@@ -1300,9 +1300,9 @@ func TestTargetInvalidationTraversesAlternatingAnalysisGraphs(t *testing.T) {
 	top := filepath.Join(module.opts.ModuleRoot, "top")
 	module.targetImportedBy[leaf] = map[string]bool{middle: true}
 	module.importedBy[middle] = map[string]bool{top: true}
-	module.pkgTypes = map[string]*types.Package{}
+	module.pkgTypes = slotTable[*types.Package]{}
 	for _, dir := range []string{leaf, middle, top} {
-		module.pkgTypes[dir] = types.NewPackage("example.com/app/"+filepath.Base(dir), filepath.Base(dir))
+		module.pkgTypes[dir] = filledSlot(types.NewPackage("example.com/app/"+filepath.Base(dir), filepath.Base(dir)))
 		module.targetDeclTypes[dir] = types.NewPackage("example.com/app/target/"+filepath.Base(dir), filepath.Base(dir))
 		module.pkgResults[dir] = &PackageResult{}
 	}

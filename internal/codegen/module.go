@@ -248,7 +248,7 @@ type Module struct {
 	classMergersErr           error                               // cached result of validateConfiguredMergers
 	classMergersDone          bool                                // true once every configured merger has been validated
 	fset                      *token.FileSet                      // module-wide shared FileSet (see "FileSet" / "Growth" notes above)
-	pkgTypes                  map[string]*types.Package           // abs dir -> shipping-universe package cache, including retained Go-only intermediaries
+	pkgTypes                  slotTable[*types.Package]           // abs dir -> shipping-universe package slot, including retained Go-only intermediaries
 	targetDeclTypes           map[string]*types.Package           // abs dir -> exact-signature declarations; never aliases the shipping Props cache
 	targetDeclProvenance      componentTargetProvenanceCache      // abs dir -> logical component key -> exact authored declarations
 	configuredDeclTypes       map[string]*types.Package           // abs dir -> configured declaration-universe package cache
@@ -1287,7 +1287,7 @@ func (m *Module) rebuildFset() {
 	m.rendererTbl, m.rendererTblErr, m.rendererTblDone = nil, nil, false
 	m.dirFuncTbls = map[string]funcTables{}
 	m.classMergersErr, m.classMergersDone = nil, false
-	m.pkgTypes = map[string]*types.Package{}
+	m.pkgTypes = slotTable[*types.Package]{}
 	m.targetDeclTypes = map[string]*types.Package{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
 	m.configuredDeclTypes = map[string]*types.Package{}
@@ -1355,7 +1355,9 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	a, err := m.analyze(dir, newModuleImporter(m, ext), analysisRetainedPackage)
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.analyze(dir, mi, analysisRetainedPackage, m.claimShippingRoot(dir, mi.walk))
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return &PackageResult{Files: map[string][]byte{}, Diags: diags}, nil
@@ -1463,9 +1465,9 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 }
 
 // AnalyzeEphemeral runs one warm analysis of dir with absPath's source replaced
-// by src, WITHOUT recording the result: pkgResults is never written, and the
-// pkgTypes/targetDeclProvenance entries analyze writes for dir are snapshotted
-// and restored afterward. Dependency packages analyzed (and cached) along the
+// by src, WITHOUT recording the result: pkgResults is never written, the
+// analysis never claims dir's pkgTypes slot, and the targetDeclProvenance entry
+// analyze writes for dir is snapshotted and restored afterward. Dependency packages analyzed (and cached) along the
 // way use their real sources — that warmth is shared and desirable. Serialized
 // under analysisMu like Package/Generate. Source-level breakage returns a
 // diagnostics-only PackageResult (nil Info/Types), mirroring Package's shell
@@ -1473,8 +1475,9 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 //
 // Cache-write audit (analyze's full body, module_importer.go:1032+, and every
 // function it calls with the analyzed dir): the ONLY module caches keyed by dir
-// that analyze writes from the patched source are pkgTypes[dir] (line ~1501)
-// and targetDeclProvenance[dir] (line ~1506); both are snapshot/restored below.
+// that analyze writes from the patched source is targetDeclProvenance[dir],
+// snapshot/restored below; pkgTypes[dir] is written only through a claimed
+// slot, and this root claims none.
 // goPkgAnalyses is keyed only by Go-only dirs (goPackageAnalysisWith rejects a
 // gsx dir outright), so the analyzed dir never has an entry; the entries its
 // Go-only dependencies get are checked from their own real sources, which the
@@ -1540,11 +1543,10 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 		return nil, err
 	}
 
-	// Install the one-shot overlay and snapshot the two cache entries analyze
-	// writes for dir (see the cache-write audit above).
+	// Install the one-shot overlay and snapshot the cache entry analyze writes
+	// for dir (see the cache-write audit above).
 	m.mu.Lock()
 	m.ephemeral = map[string][]byte{absPath: src}
-	prevTypes, hadTypes := m.pkgTypes[dir]
 	var prevProv map[string]componentTargetDeclarationProvenance
 	var hadProv bool
 	if m.targetDeclProvenance != nil {
@@ -1554,11 +1556,6 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 	defer func() {
 		m.mu.Lock()
 		m.ephemeral = nil
-		if hadTypes {
-			m.pkgTypes[dir] = prevTypes
-		} else {
-			delete(m.pkgTypes, dir)
-		}
 		if m.targetDeclProvenance != nil {
 			if hadProv {
 				m.targetDeclProvenance[dir] = prevProv
@@ -1569,7 +1566,11 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 		m.mu.Unlock()
 	}()
 
-	a, err := m.analyze(dir, newModuleImporter(m, ext), analysisRetainedPackage)
+	// The ephemeral root never claims dir's shipping slot: its package, checked
+	// from the patched source, stays private to its result.
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.analyze(dir, mi, analysisRetainedPackage, nil)
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return &PackageResult{Files: map[string][]byte{}, Diags: diags}, nil
@@ -1625,7 +1626,9 @@ func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, err
 	if err != nil {
 		return nil, nil, err
 	}
-	a, err := m.analyze(dir, newModuleImporter(m, ext), analysisGeneration)
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.analyze(dir, mi, analysisGeneration, m.claimShippingRoot(dir, mi.walk))
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return map[string][]byte{}, diags, nil

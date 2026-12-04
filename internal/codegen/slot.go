@@ -82,6 +82,24 @@ func (t slotTable[V]) filled(key string) (V, bool) {
 	return zero, false
 }
 
+// has reports whether key is filled. Assumes mu.
+func (t slotTable[V]) has(key string) bool {
+	s := t[key]
+	return s != nil && s.state == slotFilled
+}
+
+// filledLen counts the filled slots: in-flight ones are not results yet.
+// Assumes mu.
+func (t slotTable[V]) filledLen() int {
+	n := 0
+	for _, s := range t {
+		if s.state == slotFilled {
+			n++
+		}
+	}
+	return n
+}
+
 type joinResult uint8
 
 const (

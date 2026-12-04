@@ -112,7 +112,7 @@ func (m *Module) Retained() RetainedCounts {
 	return RetainedCounts{
 		PackageResults:   len(m.pkgResults),
 		GoAnalyses:       len(m.goPkgAnalyses),
-		TypesPackages:    len(m.pkgTypes),
+		TypesPackages:    m.pkgTypes.filledLen(),
 		ExternalPackages: m.extView.typed(),
 	}
 }
@@ -150,14 +150,14 @@ func (m *Module) retainedInScopeLocked(scope map[string]bool) int {
 // across the whole Module, without allocating: each cache counts the dirs no
 // earlier cache holds. Assumes m.mu.
 func (m *Module) retainedDirsLocked() int {
-	n := len(m.pkgTypes)
+	n := m.pkgTypes.filledLen()
 	for dir := range m.pkgResults {
-		if _, ok := m.pkgTypes[dir]; !ok {
+		if !m.pkgTypes.has(dir) {
 			n++
 		}
 	}
 	for dir := range m.goPkgAnalyses {
-		if _, ok := m.pkgTypes[dir]; ok {
+		if m.pkgTypes.has(dir) {
 			continue
 		}
 		if _, ok := m.pkgResults[dir]; !ok {
@@ -194,7 +194,7 @@ func (m *Module) retainedDirsLocked() int {
 // retainedShippingLocked reports whether dir is in the shipping caches
 // (types, results, Go analyses). Assumes m.mu.
 func (m *Module) retainedShippingLocked(dir string) bool {
-	if _, ok := m.pkgTypes[dir]; ok {
+	if m.pkgTypes.has(dir) {
 		return true
 	}
 	if _, ok := m.pkgResults[dir]; ok {

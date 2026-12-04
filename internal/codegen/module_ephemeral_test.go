@@ -261,7 +261,7 @@ func TestAnalyzeEphemeralShellOnBrokenElsewhere(t *testing.T) {
 // TestAnalyzeEphemeralColdReanalyzeReflectsLiveBuffer proves cache restore: an
 // AnalyzeEphemeral over the phantom-repaired `user._` buffer must not poison a
 // later COLD re-analysis. After dropping the cached PackageResult (and the
-// snapshot-restored pkgTypes) for the dir, Package(dir) re-type-checks from the
+// pkgTypes slot) for the dir, Package(dir) re-type-checks from the
 // retained LIVE buffer, and its facts must reflect `user.Name` (a resolved
 // string selector) — never the ephemeral `user._`.
 func TestAnalyzeEphemeralColdReanalyzeReflectsLiveBuffer(t *testing.T) {
@@ -315,29 +315,27 @@ func TestAnalyzeEphemeralColdReanalyzeReflectsLiveBuffer(t *testing.T) {
 	}
 }
 
-// TestAnalyzeEphemeralRestoresPkgTypesCache exercises the snapshot/restore
-// path itself, which TestAnalyzeEphemeralColdReanalyzeReflectsLiveBuffer does
-// NOT: that test calls Invalidate before re-Package, and Invalidate itself
-// drops pkgTypes[dir] — so a restore bug (analyzeEphemeralLocked's defer in
-// module.go leaving the ephemeral-patched *types.Package cached instead of
-// putting prevTypes back) would go completely unobserved there.
+// TestAnalyzeEphemeralRestoresPkgTypesCache pins that the ephemeral root
+// leaves dir's shipping slot as it found it, which
+// TestAnalyzeEphemeralColdReanalyzeReflectsLiveBuffer does NOT: that test calls
+// Invalidate before re-Package, and Invalidate itself drops pkgTypes[dir] — so
+// an ephemeral analysis publishing its patched *types.Package would go
+// completely unobserved there.
 //
 // The baseline warm-up goes through Package(dir), like every sibling ephemeral
 // test — NOT typesPackage(dir) directly: typesPackage never calls applyDirty,
 // so the dirty flag SetOverride sets would still be live when AnalyzeEphemeral
-// runs its own applyDirty() and evict pkgTypes[dir] before the snapshot is
-// even taken, producing a false "restored to nothing" reading that has
-// nothing to do with the restore logic under test. Package(dir) clears that
-// dirty flag up front, so the pre-ephemeral snapshot genuinely captures the
-// live *types.Package.
+// runs its own applyDirty() and evicts pkgTypes[dir], producing a false
+// "nothing cached" reading that has nothing to do with the ephemeral root.
+// Package(dir) clears that dirty flag up front, so the baseline genuinely
+// captures the live *types.Package.
 //
-// After that, this test never calls Invalidate/SetOverride/ClearOverride: it
-// reads m.pkgTypes[dir] directly (a direct typesPackage-cache consumer,
-// in-package so the unexported cache is reachable) and separately through the
+// After that, until its last row, this test never calls
+// Invalidate/SetOverride/ClearOverride: it reads dir's pkgTypes slot directly
+// (in-package so the unexported cache is reachable) and separately through the
 // public typesPackage(dir) entry point, both with no intervening
-// cache-dropping transition. The only mechanism that can make either see the
-// live package again is the defer in analyzeEphemeralLocked restoring
-// m.pkgTypes[dir] to its pre-call snapshot.
+// cache-dropping transition. Either sees the live package only if the
+// ephemeral root left the filled slot alone: it never claims one.
 func TestAnalyzeEphemeralRestoresPkgTypesCache(t *testing.T) {
 	m, dir, pagePath := newEphemeralTestModule(t)
 	live := []byte("package page\n\ncomponent Home(user User) {\n\t<div>{ user.Name }</div>\n}\n")
@@ -354,9 +352,10 @@ func TestAnalyzeEphemeralRestoresPkgTypesCache(t *testing.T) {
 	if _, err := m.Package(appDir); err != nil {
 		t.Fatalf("baseline Package(app): %v", err)
 	}
+	liveTypes := m.shippingTypes(dir)
+	appTypes := m.shippingTypes(appDir)
 	m.mu.Lock()
-	liveTypes := m.pkgTypes[dir]
-	appTypes, appResult := m.pkgTypes[appDir], m.pkgResults[appDir]
+	appResult := m.pkgResults[appDir]
 	m.mu.Unlock()
 	if appTypes == nil || appResult == nil {
 		t.Fatal("baseline Package(app) did not populate pkgTypes/pkgResults; fixture broken")
@@ -378,9 +377,7 @@ func TestAnalyzeEphemeralRestoresPkgTypesCache(t *testing.T) {
 	// Direct cache read: no Invalidate/dirty transition happened above, so this
 	// can only be liveTypes if analyzeEphemeralLocked's defer actually restored
 	// it.
-	m.mu.Lock()
-	restored := m.pkgTypes[dir]
-	m.mu.Unlock()
+	restored := m.shippingTypes(dir)
 	if restored != liveTypes {
 		t.Fatal("pkgTypes[dir] is not the live *types.Package after AnalyzeEphemeral returned; the snapshot/restore left a different (likely ephemeral-patched, or evicted) package cached")
 	}
@@ -390,8 +387,9 @@ func TestAnalyzeEphemeralRestoresPkgTypesCache(t *testing.T) {
 	if restored.Scope().Lookup("HomePatched") != nil {
 		t.Fatal("restored pkgTypes contains HomePatched; the ephemeral buffer leaked into the persistent cache")
 	}
+	appTypesAfter := m.shippingTypes(appDir)
 	m.mu.Lock()
-	appTypesAfter, appResultAfter := m.pkgTypes[appDir], m.pkgResults[appDir]
+	appResultAfter := m.pkgResults[appDir]
 	m.mu.Unlock()
 	if appTypesAfter != appTypes || appResultAfter != appResult {
 		t.Fatal("AnalyzeEphemeral evicted an importer of the analyzed dir; it was checked against the restored live package and must stay warm")
@@ -405,6 +403,20 @@ func TestAnalyzeEphemeralRestoresPkgTypesCache(t *testing.T) {
 	}
 	if again != liveTypes {
 		t.Fatal("typesPackage(dir) after AnalyzeEphemeral returned a package other than the pre-ephemeral live one")
+	}
+
+	// Cold: with dir's slot dropped, the ephemeral root runs privately and
+	// leaves no slot behind — neither filled with the patched package nor
+	// claimed.
+	m.Invalidate(dir)
+	if _, err := m.AnalyzeEphemeral(dir, pagePath, patched); err != nil {
+		t.Fatalf("cold AnalyzeEphemeral: %v", err)
+	}
+	m.mu.Lock()
+	_, present := m.pkgTypes[dir]
+	m.mu.Unlock()
+	if present {
+		t.Fatal("a cold AnalyzeEphemeral left a pkgTypes slot for the analyzed dir")
 	}
 }
 

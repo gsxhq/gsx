@@ -17,7 +17,7 @@ func TestModuleImporterClearsLoadingStackAfterFailedDagImport(t *testing.T) {
 	m := &Module{
 		opts:                 Options{ModuleRoot: root, ModulePath: "example.com/app"},
 		fset:                 token.NewFileSet(),
-		pkgTypes:             map[string]*types.Package{},
+		pkgTypes:             slotTable[*types.Package]{},
 		sourceInventoryReady: true,
 		sourcePackageDirs:    map[string]string{badPath: badDir},
 		sourcePackages: map[string]projectSourcePackage{

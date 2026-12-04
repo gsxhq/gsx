@@ -168,7 +168,9 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 	if err != nil {
 		return nil, err
 	}
-	a, err := m.goPackageAnalysisWith(dir, newModuleImporter(m, ext))
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.goPackageAnalysisWith(dir, mi)
 	if err != nil {
 		return nil, err
 	}
