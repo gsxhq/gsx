@@ -23,9 +23,7 @@ func TestParseFileConcurrentFileSet(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for g := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			for i := range 20 {
 				if _, err := ParseFile(fset, fmt.Sprintf("g%d_%d.gsx", g, i), src.String(), 0); err != nil {
@@ -33,7 +31,7 @@ func TestParseFileConcurrentFileSet(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
