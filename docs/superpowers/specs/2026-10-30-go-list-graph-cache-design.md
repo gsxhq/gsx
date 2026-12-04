@@ -58,9 +58,13 @@ Those fields are a function of:
 4. **For every main-module directory the graph contains** (testdata included):
    - the names of all its regular files. A directory containing non-Go source
      files that go/build reads (`.c .h .s .S .cc .cpp .cxx .hh .hpp .hxx .m
-     .f .F .for .f90 .swig .swigcxx`) is uncacheable, as is any directory with
-     a non-test `import "C"`: their headers are not in the manifest and the
-     cgo `#include` set is unbounded;
+     .f .F .for .f90 .swig .swigcxx`) is uncacheable: their headers are not in
+     the manifest. A non-test `.go` file with `import "C"` is witnessed like any
+     other, but a graph in which go list built it (it is in its package's
+     `GoFiles` or `CgoFiles`) is never stored, because the cgo `#include` set
+     is unbounded. One go list left out (a build constraint, or
+     `CGO_ENABLED=0`) is safe: that verdict depends only on the file's name and
+     header, which are witnessed, and the build context, which is keyed;
    - each `.go` file's *header*: its bytes from the start through the end of
      its last import declaration (or the package clause when there are no
      imports). That covers build constraints, the package name, imports and

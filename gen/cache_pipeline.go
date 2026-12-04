@@ -332,13 +332,16 @@ func storeListedGraph(cacheDirPath string, manifest *sourceview.Manifest, patter
 		return uncacheable(err)
 	}
 	input.Tree = slices.Contains(patterns, "./...")
-	digest, err := manifest.GraphWitnessFrom(input, unwalked)
+	digest, cgoSources, err := manifest.GraphWitnessFrom(input, unwalked)
 	if errors.Is(err, sourceview.ErrListingNotCaptured) {
 		// go list embedded from a directory the manifest's patterns did not
 		// reach before it ran.
 		return graphCacheOutcome{Reason: graphStoreSkipped, Detail: err.Error()}
 	}
 	if err != nil {
+		return uncacheable(err)
+	}
+	if err := checkCgoSourcesExcluded(graph, manifest, cgoSources); err != nil {
 		return uncacheable(err)
 	}
 	stored, err := relativizeGraph(graph, goModDir)
