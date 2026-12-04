@@ -19,6 +19,11 @@ import (
 // Declaration mode intentionally omits component bodies, breaking the otherwise
 // circular dependency in which resolving a GSX filter package would itself need
 // the completed filter table.
+//
+// Like moduleImporter, a resolver is one package's error frame: each
+// declaration check runs through its own child, which shares the universe
+// (pkgs) and the recursion stack (loading), so sourceErr is the first source
+// error of that package's own imports (parallel analysis spec, section 4.6).
 type sourceDeclResolver struct {
 	m         *Module
 	external  types.Importer
@@ -51,6 +56,11 @@ func newConfiguredSourceDeclResolver(m *Module, external types.Importer) *source
 	}
 }
 
+// child returns a fresh frame on r's universe and recursion stack.
+func (r *sourceDeclResolver) child() *sourceDeclResolver {
+	return &sourceDeclResolver{m: r.m, external: r.external, pkgs: r.pkgs, loading: r.loading}
+}
+
 func (r *sourceDeclResolver) packageForDir(dir string) (*types.Package, error) {
 	if pkg, ok := r.pkgs[dir]; ok {
 		return pkg, nil
@@ -60,6 +70,7 @@ func (r *sourceDeclResolver) packageForDir(dir string) (*types.Package, error) {
 	}
 	r.loading[dir] = true
 	defer delete(r.loading, dir)
+	r = r.child() // this declaration check's own error frame
 
 	fset := r.m.fset
 	parsed, err := r.m.parsePackageWithFset(dir, fset)
