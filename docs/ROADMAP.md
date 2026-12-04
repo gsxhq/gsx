@@ -569,6 +569,11 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   2026-12-03; steps 1-3 landed: metadata graph, external world with body-less
   checks, lazy project parsing; step 4, the metadata-versus-content split, is
   next).
+- [ ] **Parallel package analysis** - independent packages analyzed
+  concurrently, dependencies first, on a bounded pool, for the LSP walks and
+  `generate`: `docs/superpowers/specs/2026-12-04-parallel-analysis-design.md`
+  (draft; profiled on eos-shape: analysis is serial today, cold C5 p95 is
+  reachable, p50 is not without persisted shards).
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.
