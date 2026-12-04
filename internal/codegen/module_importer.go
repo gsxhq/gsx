@@ -438,8 +438,10 @@ func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 //
 // Threading: Invalidate takes m.mu but is NOT serialized by analysisMu, so callers
 // must not invoke it concurrently with an in-flight Package/Generate on the same
-// Module (the recursive importer reads pkgTypes under analysisMu without m.mu). The
-// LSP never calls it; the normal incremental path is SetOverride → applyDirty.
+// Module. Deleting a key detaches an in-flight slot, which then never
+// republishes, but the rest of the analysis state makes no such promise yet.
+// The LSP never calls it; the normal incremental path is SetOverride →
+// applyDirty.
 func (m *Module) Invalidate(dirs ...string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

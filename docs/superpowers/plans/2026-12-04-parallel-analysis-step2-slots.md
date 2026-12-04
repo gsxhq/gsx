@@ -136,7 +136,7 @@ Every task compiles, passes its narrow tests (`-count=1`) and is reviewed before
 
 1. The corpus and the examples drift check pass without `-update`.
 2. Every counter gate passes unchanged, and `AnalysesInFlightMax == 1`.
-3. On eos: `gsx generate` output is byte-identical, diagnostics are identical, and `gsx/stats` counters equal main's after references, rename and workspace/symbol.
+3. On the 231-package module: `gsx generate` output is byte-identical, diagnostics are identical, and `gsx/stats` counters equal main's after references, rename and workspace/symbol.
 4. `make ci`, once, at the end.
 5. `-race` passes on `TestSlot`, `TestConcurrentSetOverrideAndPackage` and `TestTryAnalyzeEphemeralContended`.
 

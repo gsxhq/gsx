@@ -139,19 +139,23 @@ type Options struct {
 // single analysis core consumed by generate, watch, the LSP, fmt, and the
 // playground.
 //
-// Concurrency contract (Phase 1): analysisMu serializes the three top-level
-// analysis entry points — Package, Generate, and typesPackage — so that only
-// one analysis runs on a given Module at a time. mu guards the overrides, ext,
-// pkgTypes, and targetDeclTypes map fields and is acquired independently of
-// analysisMu (it is
-// also acquired inside externalImporter and typesPackageWith, which are called
-// from within a held analysisMu). ResolveImportCandidates is a fourth top-level
-// analysis entry point: its complete authoritative enumeration and optional
-// source recheck are serialized by analysisMu too. The internal recursive path
-// (typesPackageWith → analyze → moduleImporter.Import → typesPackageWith) does
-// NOT acquire analysisMu — those functions run within a held analysisMu and
-// re-acquiring would deadlock. True fine-grained concurrent analysis (multiple
-// roots in parallel or partial invalidation) is deferred to Phase 2.
+// Concurrency contract: analysisMu serializes the top-level analysis entry
+// points — Package, Generate, typesPackage, AnalyzeEphemeral, GoPackageIndex
+// and ResolveImportCandidates — so that only one analysis runs on a given
+// Module at a time. The internal recursive path (typesPackageWith → analyze →
+// moduleImporter.Import → typesPackageWith) does NOT acquire analysisMu — it
+// runs within a held analysisMu and re-acquiring would deadlock.
+//
+// Every per-package result is published through a slot (slot.go; parallel
+// analysis spec, section 4.1): pkgTypes, goPkgAnalyses, targetDeclTypes,
+// configuredDeclTypes, pkgResults and parseCache are slot tables, and funcTbl,
+// rendererPkgs, rendererTbl, classMergers and dirFuncTbls are once-cells. mu
+// guards every table, and is never held while a slot is computed or waited
+// on. Each entry point starts a walk, which owns the slots it claims and
+// finishes every one of them on every path; each analysis checks through an
+// error frame of its own, so a package's errors are its own imports' (section
+// 4.6). Analysis is still serial — AnalysesInFlightMax stays 1 — and running
+// independent roots in parallel is step 3 of the design.
 //
 // TryAnalyzeEphemeral is a non-blocking variant of the AnalyzeEphemeral entry
 // point: it acquires analysisMu via TryLock and returns acquired=false rather

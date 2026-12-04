@@ -15,7 +15,7 @@ Status: accepted 2026-12-04 (decisions in section 8); the serial fixes (decision
 
 ## 2. Measurements
 
-Main `1e685ef2`, Go 1.27.3, eos-shape (231 gsx packages, 1,103 external packages in the scope's closure), 32-core Apple Silicon shared with other sessions. `gsx-lspbench run`, a fresh process per sample. The profiled binary is the same tree plus a throwaway hook (pprof, `runtime/metrics`, `getrusage`, a span around each analysis); on references it measured 11.24 s against the clean binary's 11.41 s.
+Main `1e685ef2`, Go 1.27.3, a private 231-package module (231 gsx packages, 1,103 external packages in the scope's closure), 32-core Apple Silicon shared with other sessions. `gsx-lspbench run`, a fresh process per sample. The profiled binary is the same tree plus a throwaway hook (pprof, `runtime/metrics`, `getrusage`, a span around each analysis); on references it measured 11.24 s against the clean binary's 11.41 s.
 
 ### 2.1 Baseline (clean binary, n=5, load average 8.1–9.8)
 
@@ -148,7 +148,7 @@ A scope entry point (`ReferenceShards`, a new `Module.Packages(ctx, dirs)` behin
 - **First error.** A slot's result carries the source error observed across its own check, in its own import order; a dependent propagates its first failing import's. For a cold walk this equals the serial latch. `go_package_index.go:120–137` already needs this attribution and approximates it.
 - **`#n` ObjectKeys.** Numbered per Keyer in occurrence order (`internal/sourceintel/key.go:72–76`), and that order already iterates a map (`index.go:290`). They are stable only within one shard instance, which is the existing rule (`reference_scope.go:96–98`). One task builds one shard with its own Keyer, so nothing changes.
 - **Shard contents.** Spans and foreign keys are functions of the package's source and its dependencies' declarations, not of positions or order. Unions are sorted (`SortSpans`).
-- **`generate` output.** One package's bytes come from its own AST and its dependencies' published types. The gates are corpus, examples and eos byte identity, at more than one worker count.
+- **`generate` output.** One package's bytes come from its own AST and its dependencies' published types. The gates are corpus, examples and byte identity on the 231-package module, at more than one worker count.
 
 ### 4.7 Errors and cancellation
 
@@ -180,7 +180,7 @@ codegen takes no context today, and a running `analyze` stays uninterruptible: a
 
 ## 5. generate, watch and dev; pool size
 
-**The same scheduler, for every consumer.** The lazy world spec's argument holds: two analysis paths are two type universes, and the corpus only runs `generate`. `watch` and `dev` re-analyze the edited package and its reverse closure, the shape that benefits. Cold `generate` on eos-shape is **not profiled here**; step 5 starts with that profile.
+**The same scheduler, for every consumer.** The lazy world spec's argument holds: two analysis paths are two type universes, and the corpus only runs `generate`. `watch` and `dev` re-analyze the edited package and its reverse closure, the shape that benefits. Cold `generate` on the 231-package module is **not profiled here**; step 5 starts with that profile.
 
 **Pool: one process-wide token pool of `GOMAXPROCS(0)`, shared by project tasks and external checks** (it replaces `externalCheckLimit`).
 
@@ -191,7 +191,7 @@ codegen takes no context today, and a running `analyze` stays uninterruptible: a
 
 ## 6. Expected numbers (all estimates)
 
-References cold on eos-shape is prelude + parallel region + scope tail.
+References cold on the 231-package module is prelude + parallel region + scope tail.
 
 - Prelude: 2.3–2.6 s measured, unchanged. About 1.3 s less on a graph-cache hit (lazy world, step 3 as built), which these samples never got.
 - Scope tail: 0.6 s measured, unchanged.
@@ -209,7 +209,7 @@ Rename and workspace/symbol have the same shape (2.5) and should land within 0.5
 
 ## 7. Migration plan
 
-Each step ships alone. Byte identity for every step: `go test ./internal/corpus -run TestCorpus` and the examples drift check without `-update`, `make ci`, and `gsx generate` over eos with an empty `git diff` and an identical diagnostic list. From step 3 the eos run is repeated at 1 worker and at `GOMAXPROCS`, and the suite runs under `-race`.
+Each step ships alone. Byte identity for every step: `go test ./internal/corpus -run TestCorpus` and the examples drift check without `-update`, `make ci`, and `gsx generate` over the 231-package module with an empty `git diff` and an identical diagnostic list. From step 3 that run is repeated at 1 worker and at `GOMAXPROCS`, and the suite runs under `-race`.
 
 New counters: `AnalysesInFlightMax` and `ExternalChecksInFlightMax` (high-water gauges), `PlannedAnalyses`, `UnplannedImports`, `AnalysesNotStarted` (planned tasks dropped by cancellation), `SchedulerYields` (starts held for a mutation).
 
@@ -224,7 +224,7 @@ CI cannot observe concurrency by timing. The gates use a **rendezvous hook**: a 
 | 4 | Context through scope entry points; `$/cancelRequest` stops new tasks | C7, U5 | cancel with K of P tasks entered: `AnalysesNotStarted` = P − K, K slots filled, the next identical request analyzes exactly P − K |
 | 5 | `GenerateDirs` and the watch batch on the scheduler, after a `generate` profile | cold `generate`, watch after a shared-package edit | byte identity at both worker counts; counters equal to serial `generate` |
 
-**Probe for step 3 (throwaway, by the adversarial reviewer).** Run every corpus case, the examples and eos under a scheduler that picks ready tasks in a seeded random order, at several seeds: generated bytes, diagnostics and every reference answer of the navigation matrix must be identical; `-race` must be clean; a grep-backed audit must show no ordering by raw `token.Pos` across packages.
+**Probe for step 3 (throwaway, by the adversarial reviewer).** Run every corpus case, the examples and the 231-package module under a scheduler that picks ready tasks in a seeded random order, at several seeds: generated bytes, diagnostics and every reference answer of the navigation matrix must be identical; `-race` must be clean; a grep-backed audit must show no ordering by raw `token.Pos` across packages.
 
 ## 8. Risks and open decisions
 
