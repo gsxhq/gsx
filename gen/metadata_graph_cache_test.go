@@ -2,6 +2,7 @@ package gen
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -164,5 +165,71 @@ func TestMetadataGraphCacheServesOpenBuffers(t *testing.T) {
 	}
 	if outcome := withBuffer(t, strings.Replace(saved, "import (", "import (\n\t_ \"fmt\"", 1)); outcome.Hit() {
 		t.Fatalf("import edit: outcome %+v, want a miss", outcome)
+	}
+}
+
+// TestMetadataGraphCacheExcludedCgo pins that a main-module file importing
+// "C" only blocks the graph cache when go list runs cgo on it. A file its
+// build constraint leaves out (an opt-in cgo backend behind a tag) is stored
+// and hit; the same tree listed with the tag, and a cgo file that is built,
+// stay uncacheable, because cgo reads headers no witness covers.
+func TestMetadataGraphCacheExcludedCgo(t *testing.T) {
+	cgoEnabled, err := exec.Command("go", "env", "CGO_ENABLED").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GSXCACHE", t.TempDir())
+	root := t.TempDir()
+	writeGraphDiffModule(t, root)
+	writeTestFile(t, filepath.Join(root, "h", "h.go"), "package h\n")
+	writeTestFile(t, filepath.Join(root, "h", "optin.go"), "//go:build gsxoptin\n\npackage h\n\n/*\nstatic int one(void) { return 1; }\n*/\nimport \"C\"\n\nvar One = C.one()\n")
+	patterns := []string{"./..."}
+	query := func(t *testing.T, label string) graphCacheOutcome {
+		t.Helper()
+		prep := graphPrep(t, root)
+		graph, outcome, err := cachedGraph(prep.cacheDir, prep.goContext, prep.manifest, patterns, metadataGraphQuery)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		live, err := codegen.ListMetadataGraph(prep.goContext, prep.manifest, patterns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff, ok := graphReadFieldsEqual(graph, live); !ok {
+			t.Fatalf("%s: cached graph differs from a live listing (outcome %+v): %s", label, outcome, diff)
+		}
+		return outcome
+	}
+
+	if outcome := query(t, "excluded cgo, cold"); outcome.Reason != graphEntryMissing || !outcome.Stored {
+		t.Fatalf("excluded cgo, cold: outcome %+v, want %s and stored", outcome, graphEntryMissing)
+	}
+	if outcome := query(t, "excluded cgo, warm"); !outcome.Hit() {
+		t.Fatalf("excluded cgo, warm: outcome %+v, want a hit", outcome)
+	}
+
+	if strings.TrimSpace(string(cgoEnabled)) != "1" {
+		t.Skip("selected Go environment has cgo disabled; the built-cgo cases need it")
+	}
+	// The tag is part of the build context, which keys the graph: a separate
+	// entry, and go list now runs cgo on optin.go.
+	t.Run("tag selects the cgo file", func(t *testing.T) {
+		t.Setenv("GOFLAGS", "-tags=gsxoptin")
+		for _, label := range []string{"tagged", "tagged, again"} {
+			if outcome := query(t, label); outcome.Reason != graphUncacheable || outcome.Stored || !strings.Contains(outcome.Detail, "uses cgo in optin.go") {
+				t.Fatalf("%s: outcome %+v, want %s naming optin.go and not stored", label, outcome, graphUncacheable)
+			}
+		}
+	})
+	if outcome := query(t, "untagged after tagged"); !outcome.Hit() {
+		t.Fatalf("untagged after tagged: outcome %+v, want the untagged entry's hit", outcome)
+	}
+
+	// Without the constraint the file is built: never stored.
+	writeTestFile(t, filepath.Join(root, "h", "optin.go"), "package h\n\n/*\nstatic int one(void) { return 1; }\n*/\nimport \"C\"\n\nvar One = C.one()\n")
+	for _, label := range []string{"built cgo", "built cgo, again"} {
+		if outcome := query(t, label); outcome.Reason != graphUncacheable || outcome.Stored {
+			t.Fatalf("%s: outcome %+v, want %s and not stored", label, outcome, graphUncacheable)
+		}
 	}
 }

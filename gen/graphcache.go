@@ -220,6 +220,37 @@ func witnessInputForGraph(graph sourceview.Graph, manifest *sourceview.Manifest)
 	return sourceview.GraphWitnessInput{Dirs: sortedKeys(dirs), EmbedFiles: sortedKeys(embeds)}, nil
 }
 
+// checkCgoSourcesExcluded fails when go list built any of cgoSources, the
+// witnessed Go files that import "C" (module-relative slash paths), as one of
+// its package's files: cgo then read headers no witness covers. A file go list
+// left out of its package, or whose directory it did not list, ran no cgo.
+func checkCgoSourcesExcluded(graph sourceview.Graph, manifest *sourceview.Manifest, cgoSources []string) error {
+	if len(cgoSources) == 0 {
+		return nil
+	}
+	built := make(map[string]bool)
+	for _, pkg := range graph {
+		if !isMainModulePackage(pkg) {
+			continue
+		}
+		rel, ok := relUnderRoots(manifest, pkg.Dir)
+		if !ok {
+			continue
+		}
+		for _, files := range [][]string{pkg.GoFiles, pkg.CgoFiles} {
+			for _, name := range files {
+				built[path.Join(rel, filepath.ToSlash(name))] = true
+			}
+		}
+	}
+	for _, source := range cgoSources {
+		if built[source] {
+			return fmt.Errorf("%w: directory %s uses cgo in %s", sourceview.ErrWitnessUnavailable, path.Dir(source), path.Base(source))
+		}
+	}
+	return nil
+}
+
 func sortedKeys(set map[string]bool) []string {
 	out := make([]string, 0, len(set))
 	for key := range set {

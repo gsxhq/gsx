@@ -41,14 +41,22 @@ var ErrWitnessUnavailable = errors.New("sourceview: graph witness unavailable")
 // listings (never file contents) of unimportable directories the walk skipped
 // that an embed pattern reaches, such as a Vite static/.vite under all:.
 func (manifest *Manifest) GraphWitness(input GraphWitnessInput) (string, error) {
-	return manifest.witnessDigest(input, manifestWitnessSource{manifest: manifest})
+	digest, _, err := manifest.witnessDigest(input, manifestWitnessSource{manifest: manifest})
+	return digest, err
 }
 
 // GraphWitnessFrom is GraphWitness with the listings of unwalked embedded
 // directories taken from listings instead of the disk, so a graph store can
 // witness what go list read rather than the tree after it ran. A directory
 // listings did not capture is ErrListingNotCaptured.
-func (manifest *Manifest) GraphWitnessFrom(input GraphWitnessInput, listings *UnwalkedListings) (string, error) {
+//
+// cgoSources are the witnessed non-test Go files that import "C", as
+// module-relative slash paths. The witness covers their headers but not what
+// cgo reads, so a store must not keep a graph whose go list ran cgo on any of
+// them. A file go list left out (a build constraint the key's build context
+// does not satisfy) is safe: a matching digest means the same header under
+// the same key, so go list leaves it out again.
+func (manifest *Manifest) GraphWitnessFrom(input GraphWitnessInput, listings *UnwalkedListings) (digest string, cgoSources []string, err error) {
 	return manifest.witnessDigest(input, manifestWitnessSource{manifest: manifest, unwalked: listings.replay})
 }
 
@@ -56,7 +64,8 @@ func (manifest *Manifest) GraphWitnessFrom(input GraphWitnessInput, listings *Un
 // directories' listings and Go files. Overlaid paths still use their overlay
 // bytes, so on an unchanged tree it equals GraphWitness.
 func (manifest *Manifest) DiskGraphWitness(input GraphWitnessInput) (string, error) {
-	return manifest.witnessDigest(input, diskWitnessSource{manifest: manifest, prefetched: manifest.prefetchGoFiles(input)})
+	digest, _, err := manifest.witnessDigest(input, diskWitnessSource{manifest: manifest, prefetched: manifest.prefetchGoFiles(input)})
+	return digest, err
 }
 
 // prefetchGoFiles reads, concurrently, the Go files the disk witness of
@@ -275,18 +284,18 @@ func validWitnessKey(key string) bool {
 	return key != "" && path.Clean(key) == key && !path.IsAbs(key) && key != ".." && !strings.HasPrefix(key, "../") && !strings.Contains(key, `\`)
 }
 
-func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSource) (string, error) {
+func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSource) (string, []string, error) {
 	overlayNames, err := manifest.witnessPrelude()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	dirs, err := sortedWitnessKeys(input.Dirs)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	embeds, err := sortedWitnessKeys(input.EmbedFiles)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	w := witnessWriter{hash: sha256.New()}
@@ -295,7 +304,7 @@ func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSour
 	for _, dir := range dirs {
 		w.field(dir)
 		if err := manifest.writeDirWitness(&w, dir, src, overlayNames); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	// An embed pattern may name a directory, so a file added to or removed
@@ -311,13 +320,13 @@ func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSour
 	for _, dir := range embedDirs {
 		w.field(dir)
 		if err := manifest.writeEmbedDirWitness(&w, dir, src, overlayNames[dir]); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if input.Tree {
 		w.field("tree")
 		if err := manifest.writeTreeWitness(&w, src, overlayNames); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	w.count(len(embeds))
@@ -331,10 +340,11 @@ func (manifest *Manifest) witnessDigest(input GraphWitnessInput, src witnessSour
 		case pathAbsent(err):
 			w.field("absent")
 		default:
-			return "", witnessUnavailable("inspect embedded file %s: %v", embed, err)
+			return "", nil, witnessUnavailable("inspect embedded file %s: %v", embed, err)
 		}
 	}
-	return hex.EncodeToString(w.hash.Sum(nil)), nil
+	slices.Sort(w.cgoSources)
+	return hex.EncodeToString(w.hash.Sum(nil)), slices.Compact(w.cgoSources), nil
 }
 
 // witnessPrelude checks that the manifest's listings describe one walk of
@@ -579,8 +589,12 @@ func (manifest *Manifest) writePresentDir(w *witnessWriter, dir string, node wit
 		}
 		header := parseGoHeader(source)
 		if header.importsC && !strings.HasSuffix(name, "_test.go") {
-			// cgo reads the headers its preamble includes, from anywhere.
-			return witnessUnavailable("directory %s uses cgo in %s", dir, name)
+			// cgo reads the headers its preamble includes, from anywhere, so
+			// no witness covers a file go list runs cgo on. Whether it does is
+			// a function of this header, witnessed below, and of the build
+			// context, which the graph key pins; the store refuses a graph
+			// that compiled one of these (GraphWitnessFrom).
+			w.cgoSources = append(w.cgoSources, path.Join(dir, name))
 		}
 		w.field(name)
 		w.bytes(header.header)
@@ -744,7 +758,12 @@ func (src diskWitnessSource) goFile(key, name string) ([]byte, error) {
 }
 
 // witnessWriter length-prefixes every field so concatenations are unambiguous.
-type witnessWriter struct{ hash hash.Hash }
+// cgoSources collects the main-module non-test Go files whose header imports
+// "C", as module-relative slash paths (see GraphWitnessFrom).
+type witnessWriter struct {
+	hash       hash.Hash
+	cgoSources []string
+}
 
 func (w *witnessWriter) count(n int) {
 	var buf [8]byte

@@ -428,10 +428,6 @@ func TestGraphWitnessUnavailable(t *testing.T) {
 			writeTestFile(t, root, "b/x.S", "\n")
 			return buildWitnessManifest(t, root)
 		}},
-		{name: "cgo package", input: GraphWitnessInput{Dirs: []string{"b"}}, manifest: func(t *testing.T, root string) *Manifest {
-			writeTestFile(t, root, "b/cgo.go", "package b\n\n// #include \"x.h\"\nimport \"C\"\n")
-			return buildWitnessManifest(t, root)
-		}},
 		{name: "embed subtree subdir unlisted after refresh", input: GraphWitnessInput{Dirs: []string{"a"}}, diskReadable: true, manifest: func(t *testing.T, root string) *Manifest {
 			manifest := buildWitnessManifest(t, root)
 			writeTestFile(t, root, "a/static/new/n.txt", "n\n")
@@ -536,7 +532,7 @@ func TestUnwalkedListingsReplayWhatWasCaptured(t *testing.T) {
 	}
 
 	want := graphWitness(t, manifest, input)
-	if got, err := manifest.GraphWitnessFrom(input, captured); err != nil || got != want {
+	if got, _, err := manifest.GraphWitnessFrom(input, captured); err != nil || got != want {
 		t.Fatalf("GraphWitnessFrom = %s, %v; want GraphWitness %s on an unchanged tree", got, err, want)
 	}
 	if key, differ := captured.FirstDifference(manifest.CaptureUnwalkedListings()); differ {
@@ -545,7 +541,7 @@ func TestUnwalkedListingsReplayWhatWasCaptured(t *testing.T) {
 
 	// After an edit the capture still witnesses the tree it read.
 	writeTestFile(t, root, "f/static/.vite/chunk.json", "{}\n")
-	if got, err := manifest.GraphWitnessFrom(input, captured); err != nil || got != want {
+	if got, _, err := manifest.GraphWitnessFrom(input, captured); err != nil || got != want {
 		t.Fatalf("GraphWitnessFrom after a dot-dir edit = %s, %v; want the captured %s", got, err, want)
 	}
 	if graphWitness(t, manifest, input) == want {
@@ -556,12 +552,51 @@ func TestUnwalkedListingsReplayWhatWasCaptured(t *testing.T) {
 	}
 
 	empty := &UnwalkedListings{physicalRoot: physical, nodes: map[string]capturedNode{}}
-	if _, err := manifest.GraphWitnessFrom(input, empty); !errors.Is(err, ErrListingNotCaptured) {
+	if _, _, err := manifest.GraphWitnessFrom(input, empty); !errors.Is(err, ErrListingNotCaptured) {
 		t.Fatalf("GraphWitnessFrom without the dot dirs: err %v, want ErrListingNotCaptured", err)
 	}
 	if key, differ := empty.FirstDifference(captured); !differ {
 		t.Fatal("an empty capture equals a non-empty one")
 	} else if key != "e/.well-known" {
 		t.Fatalf("FirstDifference = %q, want the first key e/.well-known", key)
+	}
+}
+
+// TestGraphWitnessReportsCgoSources pins that a Go file importing "C" no
+// longer makes the witness unavailable. Its header is witnessed like any
+// other, and GraphWitnessFrom reports it so the store can refuse a graph that
+// ran cgo on it; whether go list did is the graph's verdict, not the
+// witness's, since it depends on build constraints and the build context.
+// Test files are not reported: the queries never list tests.
+func TestGraphWitnessReportsCgoSources(t *testing.T) {
+	root := writeWitnessFixture(t)
+	writeTestFile(t, root, "b/built.go", "package b\n\n// static int one(void) { return 1; }\nimport \"C\"\n")
+	writeTestFile(t, root, "b/optin.go", "//go:build gsxoptin\n\npackage b\n\n// #include <optin.h>\nimport \"C\"\n")
+	writeTestFile(t, root, "b/c_test.go", "package b\n\nimport \"C\"\n")
+	manifest := buildWitnessManifest(t, root)
+	input := GraphWitnessInput{Dirs: []string{"a", "b"}}
+	want := graphWitness(t, manifest, input)
+	digest, cgoSources, err := manifest.GraphWitnessFrom(input, manifest.CaptureUnwalkedListings())
+	if err != nil || digest != want {
+		t.Fatalf("GraphWitnessFrom = %s, %v; want GraphWitness %s", digest, err, want)
+	}
+	if !slices.Equal(cgoSources, []string{"b/built.go", "b/optin.go"}) {
+		t.Fatalf("cgoSources = %v, want [b/built.go b/optin.go]", cgoSources)
+	}
+	if _, other, _ := manifest.GraphWitnessFrom(GraphWitnessInput{Dirs: []string{"a"}}, manifest.CaptureUnwalkedListings()); len(other) != 0 {
+		t.Fatalf("cgoSources outside the witnessed dirs = %v, want none", other)
+	}
+
+	// The constraint and the preamble are header bytes: editing either is a
+	// different witness, so a stored "left out" verdict is never reused for
+	// a header go list has not seen.
+	for _, edit := range []string{
+		"//go:build gsxoptin || darwin || linux || windows\n\npackage b\n\n// #include <optin.h>\nimport \"C\"\n",
+		"//go:build gsxoptin\n\npackage b\n\n// #include <other.h>\nimport \"C\"\n",
+	} {
+		writeTestFile(t, root, "b/optin.go", edit)
+		if got := graphWitness(t, buildWitnessManifest(t, root), input); got == want {
+			t.Fatalf("witness unchanged after editing optin.go's header to %q", edit)
+		}
 	}
 }
