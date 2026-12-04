@@ -371,7 +371,8 @@ func (m *Module) runTask(p *shippingPlan, v int, work walkWork, done chan<- task
 	defer exit()
 	// A mutation between planning and this entry — this task's own prologue
 	// included — may have changed what the plan was made from: running on it
-	// could enter a cycle the plan does not serialize. No mutation runs while
+	// could run a package before one it now imports, or run a package that is
+	// now a cycle member as a task of its own. No mutation runs while
 	// the task holds its entry, so the check holds for the whole task.
 	if p.stale(m) {
 		result.stale = true

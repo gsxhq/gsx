@@ -98,7 +98,7 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 	}
 	if importer.loading[dir] {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("import cycle through %s", dir)
+		return nil, fmt.Errorf("import cycle through %s", m.importCycleMember(dir))
 	}
 	claim, joined := joinLocked(&m.mu, &m.targetDeclTypes, dir, importer.walk)
 	m.mu.Unlock()
@@ -109,7 +109,7 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 	case joinFilled, joinWaited:
 		return claim.value, claim.err
 	case joinCycle:
-		return nil, fmt.Errorf("import cycle through %s", dir)
+		return nil, fmt.Errorf("import cycle through %s", m.importCycleMember(dir))
 	}
 	defer func() {
 		panicked := recover()

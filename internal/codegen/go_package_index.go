@@ -68,7 +68,7 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (a *goPac
 	case joinFilled, joinWaited:
 		return claim.value, claim.err
 	case joinCycle:
-		return nil, &importCycleError{dir: dir}
+		return nil, m.importCycle(dir)
 	}
 	defer func() {
 		panicked := recover()

@@ -134,28 +134,28 @@ func TestDependencyOrder(t *testing.T) {
 		return out
 	}
 	for _, tc := range []struct {
-		dir                          string
-		root, cyclic, inline, serial bool
-		waits                        []string
+		dir                  string
+		root, cyclic, inline bool
+		waits                []string
 	}{
 		{dir: dirShim, waits: []string{dirZB}},
 		{dir: dirB, root: true, waits: []string{dirShim}},
 		{dir: dirD, root: true, waits: []string{dirA, dirB}},
-		// x and y import each other: one cycle of roots, run one at a time
-		// in order, so y enters the cycle first, as it always has.
-		{dir: dirY, root: true, cyclic: true, serial: true},
-		{dir: dirX, root: true, cyclic: true, serial: true, waits: []string{dirY}},
+		// x and y import each other: one cycle of roots, each a task that
+		// waits on neither, since the cycle's error names it the same way
+		// whichever enters it first.
+		{dir: dirY, root: true, cyclic: true},
+		{dir: dirX, root: true, cyclic: true},
 		// p and q are a cycle no one asked for: never tasks, analyzed inline
-		// by r, the first package that imports them, which runs after the
-		// last task before it that reaches a cycle.
-		{dir: dirQ, cyclic: true, inline: true, serial: true},
-		{dir: dirP, cyclic: true, inline: true, serial: true},
-		{dir: dirR, root: true, serial: true, waits: []string{dirX}},
+		// by r, the first package that imports them.
+		{dir: dirQ, cyclic: true, inline: true},
+		{dir: dirP, cyclic: true, inline: true},
+		{dir: dirR, root: true},
 	} {
 		got := node(tc.dir)
-		if got.root != tc.root || got.cyclic != tc.cyclic || got.inline != tc.inline || got.serial != tc.serial {
-			t.Errorf("%s: root=%v cyclic=%v inline=%v serial=%v, want %v %v %v %v",
-				filepath.Base(tc.dir), got.root, got.cyclic, got.inline, got.serial, tc.root, tc.cyclic, tc.inline, tc.serial)
+		if got.root != tc.root || got.cyclic != tc.cyclic || got.inline != tc.inline {
+			t.Errorf("%s: root=%v cyclic=%v inline=%v, want %v %v %v",
+				filepath.Base(tc.dir), got.root, got.cyclic, got.inline, tc.root, tc.cyclic, tc.inline)
 		}
 		if !tc.inline && !slices.Equal(dirsOf(got.waits), tc.waits) {
 			t.Errorf("%s waits on %v, want %v", filepath.Base(tc.dir), dirsOf(got.waits), tc.waits)

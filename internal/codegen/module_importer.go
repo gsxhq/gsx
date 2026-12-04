@@ -903,7 +903,7 @@ func (m *Module) typesPackageWith(dir string, mi *moduleImporter) (*types.Packag
 	}
 	if mi.walk.shipStack[dir] {
 		m.mu.Unlock()
-		return nil, &importCycleError{dir: dir}
+		return nil, m.importCycle(dir)
 	}
 	ready := m.sourceInventoryReady
 	_, sourceFound := m.sourcePackages[dir]
@@ -918,7 +918,7 @@ func (m *Module) typesPackageWith(dir string, mi *moduleImporter) (*types.Packag
 	case joinFilled, joinWaited:
 		return s.value, s.err
 	case joinCycle:
-		return nil, &importCycleError{dir: dir}
+		return nil, m.importCycle(dir)
 	}
 	if ready && !gsxSource {
 		return m.shippingGoPackageWith(dir, mi, s)

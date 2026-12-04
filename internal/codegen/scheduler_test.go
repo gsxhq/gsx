@@ -181,11 +181,11 @@ func outcomeText(o PackageOutcome) string {
 }
 
 // TestAnalysisSchedulerReplansAfterEdit pins that a walk never runs on a plan
-// a mutation made stale. Here an edit, applied while the walk's first tasks
-// run, makes two packages that no one has analyzed yet import each other:
-// the edit evicts nothing, so only the gate's epoch shows the plan is stale.
-// Planned again, the two run one at a time, so each names the cycle exactly
-// as serial order does — the member it enters first.
+// a mutation made stale. Here an edit, applied while the walk's first task
+// runs, makes x import y, which the plan ordered after it: the edit evicts
+// nothing, so only the gate's epoch shows the plan is stale. Run on the stale
+// plan, x's task would analyze y inline, an import the plan never saw
+// (UnplannedImports); planned again, y runs first and x binds to it.
 func TestAnalysisSchedulerReplansAfterEdit(t *testing.T) {
 	t.Parallel()
 	tmp := tempModule(t, "gsxreplan")
@@ -193,33 +193,24 @@ func TestAnalysisSchedulerReplansAfterEdit(t *testing.T) {
 		return "package " + pkg + "\n\n" + imports + "component C() {\n\t" + body + "\n}\n"
 	}
 	a := makeSubPkg(t, tmp, "a", src("a", "", "<p>a</p>"))
-	b := makeSubPkg(t, tmp, "b", src("b", "", "<p>b</p>"))
-	d := makeSubPkg(t, tmp, "d", src("d", "", "<p>d</p>"))
-	e := makeSubPkg(t, tmp, "e", src("e", "", "<p>e</p>"))
+	x := makeSubPkg(t, tmp, "x", src("x", "", "<p>x</p>"))
+	y := makeSubPkg(t, tmp, "y", src("y", "", "<p>y</p>"))
 	for range 3 {
-		m, err := Open(Options{ModuleRoot: tmp, ModulePath: "gsxreplan", AnalysisWorkers: 2})
+		m, err := Open(Options{ModuleRoot: tmp, ModulePath: "gsxreplan", AnalysisWorkers: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
-		var mu sync.Mutex
-		arrived := 0
-		allIn, release := make(chan struct{}), make(chan struct{})
+		started, release := make(chan struct{}), make(chan struct{})
 		m.beforeAnalysisTask = func(dir string) {
-			if dir != a && dir != b {
-				return
+			if dir == a {
+				close(started)
+				<-release
 			}
-			mu.Lock()
-			if arrived++; arrived == 2 {
-				close(allIn)
-			}
-			mu.Unlock()
-			<-release
 		}
 		walk := make(chan map[string]PackageOutcome)
-		go func() { walk <- m.Packages([]string{a, b, d, e}) }()
-		<-allIn
-		m.SetOverride(filepath.Join(d, "views.gsx"), []byte(src("d", "import \"gsxreplan/e\"\n\n", "<e.C />")))
-		m.SetOverride(filepath.Join(e, "views.gsx"), []byte(src("e", "import \"gsxreplan/d\"\n\n", "<d.C />")))
+		go func() { walk <- m.Packages([]string{a, x, y}) }()
+		<-started
+		m.SetOverride(filepath.Join(x, "views.gsx"), []byte(src("x", "import \"gsxreplan/y\"\n\n", "<y.C />")))
 		go m.UnusedImports(a) // a mutation: its prologue applies the edit
 		deadline := time.Now().Add(30 * time.Second)
 		for !m.gate.mutationPending() {
@@ -230,14 +221,68 @@ func TestAnalysisSchedulerReplansAfterEdit(t *testing.T) {
 		}
 		close(release)
 		out := <-walk
-		if got := outcomeText(out[d]); !strings.Contains(got, "import cycle through "+d) {
-			t.Errorf("d: %s; want the cycle through d, which it enters first", got)
-		}
-		if got := outcomeText(out[e]); !strings.Contains(got, "import cycle through "+e) {
-			t.Errorf("e: %s; want the cycle through e, which it enters first", got)
+		for _, dir := range []string{a, x, y} {
+			if got := outcomeText(out[dir]); got != "" {
+				t.Errorf("%s: %s; want no diagnostics", filepath.Base(dir), got)
+			}
 		}
 		if c := m.IndexCounters(); c.UnplannedImports != 0 {
 			t.Errorf("UnplannedImports = %d, want 0", c.UnplannedImports)
 		}
+	}
+}
+
+// TestImportCycleCanonicalMember pins that an import cycle is named by its
+// component's smallest member, wherever an analysis enters it and however
+// analyses interleave. a, b and c form one component of two cycles (a<->b,
+// b<->c), so a walk entered at c meets the b<->c cycle first: the name must
+// still be a.
+func TestImportCycleCanonicalMember(t *testing.T) {
+	t.Parallel()
+	tmp := tempModule(t, "gsxcanon")
+	src := func(pkg string, deps ...string) string {
+		var imports, body strings.Builder
+		for _, dep := range deps {
+			fmt.Fprintf(&imports, "import %q\n", "gsxcanon/"+dep)
+			fmt.Fprintf(&body, "<%s.C />", dep)
+		}
+		return "package " + pkg + "\n\n" + imports.String() + "\ncomponent C() {\n\t<p>" + body.String() + "</p>\n}\n"
+	}
+	a := makeSubPkg(t, tmp, "a", src("a", "b"))
+	b := makeSubPkg(t, tmp, "b", src("b", "a", "c"))
+	c := makeSubPkg(t, tmp, "c", src("c", "b"))
+	want := "import cycle through " + a
+	check := func(how string, o PackageOutcome) {
+		t.Helper()
+		if got := outcomeText(o); !strings.Contains(got, "import cycle") || strings.Count(got, "import cycle through ") != strings.Count(got, want) {
+			t.Errorf("%s: %s; want every cycle named %q", how, got, want)
+		}
+	}
+	for _, entry := range []string{c, b, a} {
+		m, err := Open(Options{ModuleRoot: tmp, ModulePath: "gsxcanon", AnalysisWorkers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := m.Package(entry)
+		check("serial "+filepath.Base(entry), PackageOutcome{res, err})
+	}
+	for range 3 {
+		m, err := Open(Options{ModuleRoot: tmp, ModulePath: "gsxcanon", AnalysisWorkers: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for _, entry := range []string{c, b, a} {
+			wg.Go(func() {
+				res, err := m.Package(entry)
+				check("concurrent "+filepath.Base(entry), PackageOutcome{res, err})
+			})
+		}
+		wg.Go(func() {
+			for dir, o := range m.Packages([]string{a, b, c}) {
+				check("walk "+filepath.Base(dir), o)
+			}
+		})
+		wg.Wait()
 	}
 }

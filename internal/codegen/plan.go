@@ -50,15 +50,11 @@ type planNode struct {
 	// component is an import cycle.
 	scc    int
 	cyclic bool
-	// inline: dir is in an import cycle and not a root. It is never a task: the
-	// first analysis to import it analyzes it inline, as serial order does, so
-	// the cycle is entered where serial order enters it.
+	// inline: dir is in an import cycle and not a root. It is never a task: a
+	// cycle's error is not kept (analyze), so a task of its own would only
+	// compute an error its importers compute again; the first analysis to
+	// import it analyzes it inline, as serial order does.
 	inline bool
-	// serial: dir's analysis can reach an import cycle. A cycle's error is not
-	// kept (analyze), so every analysis reaching it enters it again, and the
-	// member it enters first names the cycle. Serial tasks run one at a time,
-	// in plan order, so each enters the cycle exactly as serial order would.
-	serial bool
 	// imported: another node of the plan imports dir.
 	imported bool
 	// waits are the tasks that must finish before this one starts.
@@ -131,7 +127,7 @@ func (m *Module) planShipping(dirs []string) *shippingPlan {
 
 // components finds the plan's strongly connected components (Tarjan) and
 // marks the import cycles, the cycle members that are not roots (inline), and
-// every node whose analysis can reach a cycle (serial).
+// the nodes another node imports.
 func (p *shippingPlan) components() {
 	n := len(p.nodes)
 	index := make([]int, n)
@@ -182,39 +178,20 @@ func (p *shippingPlan) components() {
 		}
 	}
 
-	importers := make([][]int, n)
 	for v := range p.nodes {
 		for _, w := range p.nodes[v].deps {
-			importers[w] = append(importers[w], v)
 			p.nodes[w].imported = true
-		}
-	}
-	var queue []int
-	for v := range p.nodes {
-		if p.nodes[v].cyclic {
-			p.nodes[v].serial = true
-			queue = append(queue, v)
-		}
-	}
-	for len(queue) > 0 {
-		v := queue[0]
-		queue = queue[1:]
-		for _, w := range importers[v] {
-			if !p.nodes[w].serial {
-				p.nodes[w].serial = true
-				queue = append(queue, w)
-			}
 		}
 	}
 }
 
 // connect sets every task's waits: the tasks it imports, through any inline
-// cycle members, outside its own component; and, for a serial task, the
-// serial task before it. Every wait is on a task earlier in order — an import
-// across components finishes earlier in post-order — so the waits cannot
-// deadlock.
+// cycle members, outside its own component. Every wait is on a task earlier in
+// order — an import across components finishes earlier in post-order — so the
+// waits cannot deadlock. Tasks of one cycle wait on none of each other: the
+// cycle's error names it canonically (importCycleMember), so it does not
+// matter which of them enters it first.
 func (p *shippingPlan) connect() {
-	prevSerial := -1
 	for v := range p.nodes {
 		node := &p.nodes[v]
 		if node.inline {
@@ -238,12 +215,6 @@ func (p *shippingPlan) connect() {
 			if dep.scc != node.scc {
 				waits[w] = true
 			}
-		}
-		if node.serial {
-			if prevSerial >= 0 {
-				waits[prevSerial] = true
-			}
-			prevSerial = v
 		}
 		for w := range waits {
 			if p.nodes[w].order >= node.order {
