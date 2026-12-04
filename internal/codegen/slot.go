@@ -22,6 +22,9 @@ import (
 // what it is blocked on, for cycle detection across joins. It is passed down
 // the call chain, never stored on the Module.
 type walk struct {
+	// shipStack is the shipping universe's import stack: the dirs whose
+	// analysis is running on this walk, for cycle detection.
+	shipStack map[string]bool
 	// waitingOn is the in-flight slot this walk is blocked on, nil when it is
 	// running. Guarded by the slot tables' mutex.
 	waitingOn *slotHeader

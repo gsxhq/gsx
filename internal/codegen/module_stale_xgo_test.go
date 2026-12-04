@@ -72,7 +72,7 @@ func TestModuleIgnoresStaleOnDiskXGo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("externalImporter: %v", err)
 	}
-	mi := &moduleImporter{m: m, external: ext, seen: map[string]bool{}}
+	mi := newModuleImporter(m, ext)
 	a, err := m.analyze(pageDir, mi, analysisTypeOnly)
 	if err != nil {
 		t.Fatalf("analyze: %v", err)

@@ -111,22 +111,35 @@ func retainFileScopesOnly(info *types.Info) {
 // authoritative module-local package. GSX directories are rebuilt from shipping
 // skeletons; Go-only directories are rebuilt from the retained compiled syntax
 // selected by the cold source inventory. Only packages outside that source
-// inventory are delegated to external. seen breaks recursion on import cycles;
-// cycleErr records the first cycle detected so typesPackageWith can propagate it.
+// inventory are delegated to external.
+//
+// A moduleImporter is one package's error FRAME on a walk: each analysis checks
+// through its own (child), so the errors it reads back are those of its own
+// imports (docs/superpowers/specs/2026-12-04-parallel-analysis-design.md,
+// section 4.6). sourceErr is the first source error an import returned;
+// cycleErr is the last import cycle one returned, the text the walk-wide latch
+// this replaces always reported. The walk's shipStack breaks recursion on
+// import cycles.
 type moduleImporter struct {
 	m         *Module
 	external  types.Importer
-	seen      map[string]bool
+	walk      *walk
 	cycleErr  error
 	sourceErr error
 }
 
+// newModuleImporter starts a walk: the frame of an entry point's root.
 func newModuleImporter(m *Module, external types.Importer) *moduleImporter {
 	return &moduleImporter{
 		m:        m,
 		external: external,
-		seen:     map[string]bool{},
+		walk:     &walk{shipStack: map[string]bool{}},
 	}
+}
+
+// child returns a fresh frame on mi's walk for one nested analysis.
+func (mi *moduleImporter) child() *moduleImporter {
+	return &moduleImporter{m: mi.m, external: mi.external, walk: mi.walk}
 }
 
 type sourceDiagnosticsError struct {
@@ -210,7 +223,7 @@ func skeletonParseError(err error) error {
 
 func (mi *moduleImporter) Import(path string) (*types.Package, error) {
 	if dir, ok := mi.m.sourcePackageDir(path); ok {
-		if mi.seen[dir] {
+		if mi.walk.shipStack[dir] {
 			// cycle guard: return cached package if ready, else signal cycle error.
 			mi.m.mu.Lock()
 			pkg := mi.m.pkgTypes[dir]
@@ -218,14 +231,22 @@ func (mi *moduleImporter) Import(path string) (*types.Package, error) {
 			if pkg != nil {
 				return pkg, nil
 			}
-			err := fmt.Errorf("import cycle through %s", dir)
+			err := &importCycleError{dir: dir}
 			mi.cycleErr = err
 			return nil, err
 		}
 		pkg, err := mi.m.typesPackageWith(dir, mi)
-		if err != nil && mi.sourceErr == nil {
-			if _, ok := diagnosticsFromSourceError(err); ok {
-				mi.sourceErr = err
+		if err != nil {
+			var cycle *importCycleError
+			switch {
+			case errors.As(err, &cycle):
+				// The import is part of a cycle this frame's package closes too:
+				// it must not be cached any more than the dependency was.
+				mi.cycleErr = err
+			case mi.sourceErr == nil:
+				if _, ok := diagnosticsFromSourceError(err); ok {
+					mi.sourceErr = err
+				}
 			}
 		}
 		return pkg, err
@@ -1095,11 +1116,14 @@ func sortedGsxFilePaths(gsxFiles map[string]*gsxast.File) []string {
 // source-map facts; generation and recursively imported packages use the same
 // skeleton bytes without paying for an index they cannot publish. It preserves
 // Task 4's cycle behaviour: a cycle detected during type-check is propagated
-// (without caching) via mi.cycleErr.
+// (without caching) via the analysis's own frame. mi is the importing frame;
+// the analysis checks through a child of it, so the errors it reads back are
+// its own imports'.
 func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose) (*analyzed, error) {
 	m.work.gsxAnalyses.Add(1)
-	mi.seen[dir] = true
-	defer delete(mi.seen, dir)
+	mi = mi.child()
+	mi.walk.shipStack[dir] = true
+	defer delete(mi.walk.shipStack, dir)
 
 	// Use the Module-wide shared fset for parse + skeleton so //line directives
 	// from buildSkeleton reference valid positions, AND so this package's objects

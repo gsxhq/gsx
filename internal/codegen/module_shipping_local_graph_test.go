@@ -33,7 +33,7 @@ func TestModuleImporterClearsLoadingStackAfterFailedDagImport(t *testing.T) {
 		imports:    map[string][]string{},
 		importedBy: map[string]map[string]bool{},
 	}
-	importer := &moduleImporter{m: m, external: mapImporter{}, seen: map[string]bool{}}
+	importer := newModuleImporter(m, mapImporter{})
 	for attempt := 1; attempt <= 2; attempt++ {
 		_, err := importer.Import(badPath)
 		if err == nil || !strings.Contains(err.Error(), "incomplete active companion syntax inventory") {
@@ -43,8 +43,8 @@ func TestModuleImporterClearsLoadingStackAfterFailedDagImport(t *testing.T) {
 			t.Fatalf("attempt %d turned a repeated failing DAG import into a cycle: %v", attempt, err)
 		}
 	}
-	if len(importer.seen) != 0 {
-		t.Fatalf("failed imports leaked loading stack entries: %v", importer.seen)
+	if len(importer.walk.shipStack) != 0 {
+		t.Fatalf("failed imports leaked loading stack entries: %v", importer.walk.shipStack)
 	}
 }
 

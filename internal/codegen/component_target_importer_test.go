@@ -889,7 +889,7 @@ component Page() { <bridge.Card title="hello"/> }
 	if err != nil {
 		t.Fatal(err)
 	}
-	analysis, err := module.analyze(pagesDir, &moduleImporter{m: module, external: external, seen: map[string]bool{}}, analysisTypeOnly)
+	analysis, err := module.analyze(pagesDir, newModuleImporter(module, external), analysisTypeOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1226,7 +1226,7 @@ func Card(CardProps) gsx.Node { return nil }
 	if err != nil {
 		t.Fatal(err)
 	}
-	analysis, err := module.analyze(pagesDir, &moduleImporter{m: module, external: bundle.importer(), seen: map[string]bool{}}, analysisTypeOnly)
+	analysis, err := module.analyze(pagesDir, newModuleImporter(module, bundle.importer()), analysisTypeOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1449,7 +1449,7 @@ func TestBundleRejectsGoOnlyPackageTransitivelyImportingProjectGsxAcrossSemantic
 
 	for name, importPackage := range map[string]func() (*types.Package, error){
 		"shipping": func() (*types.Package, error) {
-			return (&moduleImporter{m: module, external: imports, seen: map[string]bool{}}).Import(bridge.Path())
+			return (newModuleImporter(module, imports)).Import(bridge.Path())
 		},
 		"exact target": func() (*types.Package, error) {
 			return newComponentTargetImporter(module, imports).Import(bridge.Path())

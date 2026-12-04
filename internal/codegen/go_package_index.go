@@ -59,8 +59,9 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPacka
 		// Checked here, once, for every caller.
 		return nil, fmt.Errorf("codegen: %s is a gsx package; use Package for its symbol index", dir)
 	}
-	mi.seen[dir] = true
-	defer delete(mi.seen, dir)
+	mi = mi.child() // this check's own error frame
+	mi.walk.shipStack[dir] = true
+	defer delete(mi.walk.shipStack, dir)
 	sourcePackage, found, ready := m.targetSourcePackage(dir)
 	if !ready || !found {
 		return nil, fmt.Errorf("codegen: shipping source inventory has no Go-only package for %s", dir)
@@ -111,26 +112,12 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPacka
 		},
 	}
 	a.pkg = types.NewPackage(sourcePackage.pkgPath, sourcePackage.name)
-	// mi is shared with everything else the current walk imports, and it LATCHES
-	// the first source error it sees (moduleImporter.Import). So a non-nil
-	// sourceErr on entry belongs to some earlier package, and this check cannot
-	// have contributed to it; attributing it here would cache a poisoned
-	// analysis that no invalidation edge of THIS package can ever clear. Only an
-	// error that appears across this check is ours. (The errors are compared to
-	// nil, never to each other: sourceDiagnosticsError is uncomparable.)
-	//
-	// The converse — our own import failing while the latch already holds someone
-	// else's error, so sourceErr stays unattributed — is caught by typeErrs: a
-	// failed import makes the checker report "could not import …" here, and
-	// shippingGoPackageWith refuses to publish a package with type errors.
-	sourceErrLatched := mi.sourceErr != nil
 	_ = types.NewChecker(&config, m.fset, a.pkg, a.info).Files(asts)
 	m.mu.Lock()
 	m.goPackageAnalyses++
 	m.mu.Unlock()
-	if !sourceErrLatched {
-		a.sourceErr = mi.sourceErr
-	}
+	// mi is this check's own frame: its source error is this package's imports'.
+	a.sourceErr = mi.sourceErr
 	if mi.cycleErr != nil {
 		// A cycle is a property of the importer stack that discovered it, not of
 		// this package's source, so it is reported without caching a partial

@@ -617,6 +617,15 @@ func TestModuleImporterRejectsImportCycle(t *testing.T) {
 	}
 	writeFile(t, aDir, "a.gsx", "package a\n\nimport \"example.com/cycle/b\"\n\ncomponent A() {\n\t<div>{ b.B() }</div>\n}\n")
 	writeFile(t, bDir, "b.gsx", "package b\n\nimport \"example.com/cycle/a\"\n\ncomponent B() {\n\t<div>{ a.A() }</div>\n}\n")
+	// Per-package error frames (parallel analysis, spec section 4.6): a root
+	// that imports a failing package and then a clean one reports the failure,
+	// and the clean sibling is analyzed and cached on its own merits instead of
+	// inheriting the walk's first error.
+	writeFile(t, root, "c/c.gsx", "package c\n\ncomponent C() {\n\t<p>c</p>\n}\n")
+	writeFile(t, root, "d/d.gsx", "package d\n\ncomponent D() {\n\t<p>d</p>\n}\n")
+	writeFile(t, root, "bad/bad.gsx", "package bad\n\ncomponent Bad( {\n")
+	writeFile(t, root, "r/r.gsx", "package r\n\nimport (\n\t\"example.com/cycle/a\"\n\t\"example.com/cycle/c\"\n)\n\ncomponent R() {\n\t<div>{ a.A() }{ c.C() }</div>\n}\n")
+	writeFile(t, root, "s/s.gsx", "package s\n\nimport (\n\t\"example.com/cycle/bad\"\n\t\"example.com/cycle/d\"\n)\n\ncomponent S() {\n\t<div>{ bad.Bad() }{ d.D() }</div>\n}\n")
 
 	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/cycle", FilterPkgs: []string{StdImportPath}})
 	if err != nil {
@@ -626,8 +635,28 @@ func TestModuleImporterRejectsImportCycle(t *testing.T) {
 	if err == nil {
 		t.Fatal("typesPackage(a) expected import cycle error, got nil")
 	}
-	if !strings.Contains(err.Error(), "import cycle") {
-		t.Fatalf("expected 'import cycle' in error, got: %v", err)
+	if want := "import cycle through " + aDir; err.Error() != want {
+		t.Fatalf("typesPackage(a) error = %q, want %q", err, want)
+	}
+
+	cached := func(dir string) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, ok := m.pkgTypes[dir]
+		return ok
+	}
+	if _, err := m.typesPackage(filepath.Join(root, "r")); err == nil || err.Error() != "import cycle through "+aDir {
+		t.Fatalf("typesPackage(r) error = %v, want the cycle through a", err)
+	}
+	if !cached(filepath.Join(root, "c")) || cached(filepath.Join(root, "r")) || cached(aDir) {
+		t.Fatal("after r's walk: want c cached, and neither r nor a")
+	}
+	_, err = m.typesPackage(filepath.Join(root, "s"))
+	if diags, ok := diagnosticsFromSourceError(err); !ok || len(diags) == 0 || !strings.Contains(diags[0].Start.Filename, "bad.gsx") {
+		t.Fatalf("typesPackage(s) error = %v, want bad's source diagnostics", err)
+	}
+	if !cached(filepath.Join(root, "d")) || cached(filepath.Join(root, "s")) {
+		t.Fatal("after s's walk: want d cached and s not")
 	}
 }
 
