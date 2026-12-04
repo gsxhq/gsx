@@ -22,7 +22,7 @@ func balancedParenUnwrap(s string) (string, bool) {
 		return s, false
 	}
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(s))
+	file := fset.AddFile("", -1, len(s))
 	var sc scanner.Scanner
 	sc.Init(file, []byte(s), nil, scanner.ScanComments)
 	depth := 0
@@ -68,7 +68,7 @@ func splitPipe(src string) []string {
 	// composedDelims/goDepth1End for the same guard.
 	if strings.IndexByte(src, '<') < 0 && strings.IndexByte(src, '`') < 0 {
 		fset := token.NewFileSet()
-		file := fset.AddFile("", fset.Base(), len(src))
+		file := fset.AddFile("", -1, len(src))
 		var s scanner.Scanner
 		s.Init(file, []byte(src), nil, scanner.ScanComments)
 

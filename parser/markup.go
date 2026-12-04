@@ -211,7 +211,7 @@ type commentPart struct {
 // ({}, { }, { ; }) is still a comment group, just an empty one.
 func commentParts(src string) (parts []commentPart, ok bool) {
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, []byte(src), nil, scanner.ScanComments)
 	for {

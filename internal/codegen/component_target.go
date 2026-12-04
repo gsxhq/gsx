@@ -1175,7 +1175,7 @@ func scanQualifierRoots(src string, qualifiers map[string]bool) {
 	}
 	var s scanner.Scanner
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	s.Init(file, []byte(src), func(token.Position, string) {}, 0)
 	prevIdent := ""
 	for {

@@ -24,9 +24,14 @@ type shippingPlan struct {
 	// external holds the external packages the uncached closure imports, for
 	// prefetchExternal; true: checked with bodies.
 	external map[string]bool
-	// invalidations is the Module's invalidation count when the plan was made:
-	// a plan made before an eviction may name finished work that is gone.
-	invalidations int64
+	// epoch is the analysis gate's mutation count when the plan was made,
+	// under the planning task's entry. Any mutation since — an edit applied, a
+	// refresh, an ephemeral analysis — may have changed the imports the plan
+	// was made from, evicted work it counted on, or made a package reach a
+	// cycle, so the plan is stale. A plan of roots alone (rootsOnlyPlan) has
+	// no edges to go stale and never does.
+	epoch     uint64
+	epochless bool
 }
 
 // planNode is one package of a plan.
@@ -66,9 +71,9 @@ type planNode struct {
 // order is its DependencyOrder position. Assumes a task's entry.
 func (m *Module) planShipping(dirs []string) *shippingPlan {
 	p := &shippingPlan{
-		byDir:         map[string]int{},
-		external:      map[string]bool{},
-		invalidations: m.work.invalidations.Load(),
+		byDir:    map[string]int{},
+		external: map[string]bool{},
+		epoch:    m.gate.mutations(),
 	}
 	spellings := make(map[string][]string, len(dirs))
 	roots := make([]string, 0, len(dirs))

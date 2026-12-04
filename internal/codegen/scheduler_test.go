@@ -3,6 +3,7 @@ package codegen
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -160,5 +161,83 @@ func TestAnalysisSchedulerYieldsToEdit(t *testing.T) {
 	}
 	if yields := m.IndexCounters().SchedulerYields; yields != 1 {
 		t.Fatalf("SchedulerYields = %d, want 1", yields)
+	}
+}
+
+// outcomeText is an outcome's error, or its diagnostics' messages, sorted.
+func outcomeText(o PackageOutcome) string {
+	if o.Err != nil {
+		return "error: " + o.Err.Error()
+	}
+	if o.Result == nil {
+		return "nil"
+	}
+	var out []string
+	for _, d := range o.Result.Diags {
+		out = append(out, d.Message)
+	}
+	sort.Strings(out)
+	return strings.Join(out, " | ")
+}
+
+// TestAnalysisSchedulerReplansAfterEdit pins that a walk never runs on a plan
+// a mutation made stale. Here an edit, applied while the walk's first tasks
+// run, makes two packages that no one has analyzed yet import each other:
+// the edit evicts nothing, so only the gate's epoch shows the plan is stale.
+// Planned again, the two run one at a time, so each names the cycle exactly
+// as serial order does — the member it enters first.
+func TestAnalysisSchedulerReplansAfterEdit(t *testing.T) {
+	t.Parallel()
+	tmp := tempModule(t, "gsxreplan")
+	src := func(pkg, imports, body string) string {
+		return "package " + pkg + "\n\n" + imports + "component C() {\n\t" + body + "\n}\n"
+	}
+	a := makeSubPkg(t, tmp, "a", src("a", "", "<p>a</p>"))
+	b := makeSubPkg(t, tmp, "b", src("b", "", "<p>b</p>"))
+	d := makeSubPkg(t, tmp, "d", src("d", "", "<p>d</p>"))
+	e := makeSubPkg(t, tmp, "e", src("e", "", "<p>e</p>"))
+	for range 3 {
+		m, err := Open(Options{ModuleRoot: tmp, ModulePath: "gsxreplan", AnalysisWorkers: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		arrived := 0
+		allIn, release := make(chan struct{}), make(chan struct{})
+		m.beforeAnalysisTask = func(dir string) {
+			if dir != a && dir != b {
+				return
+			}
+			mu.Lock()
+			if arrived++; arrived == 2 {
+				close(allIn)
+			}
+			mu.Unlock()
+			<-release
+		}
+		walk := make(chan map[string]PackageOutcome)
+		go func() { walk <- m.Packages([]string{a, b, d, e}) }()
+		<-allIn
+		m.SetOverride(filepath.Join(d, "views.gsx"), []byte(src("d", "import \"gsxreplan/e\"\n\n", "<e.C />")))
+		m.SetOverride(filepath.Join(e, "views.gsx"), []byte(src("e", "import \"gsxreplan/d\"\n\n", "<d.C />")))
+		go m.UnusedImports(a) // a mutation: its prologue applies the edit
+		deadline := time.Now().Add(30 * time.Second)
+		for !m.gate.mutationPending() {
+			if time.Now().After(deadline) {
+				t.Fatal("the edit's mutation never became pending")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(release)
+		out := <-walk
+		if got := outcomeText(out[d]); !strings.Contains(got, "import cycle through "+d) {
+			t.Errorf("d: %s; want the cycle through d, which it enters first", got)
+		}
+		if got := outcomeText(out[e]); !strings.Contains(got, "import cycle through "+e) {
+			t.Errorf("e: %s; want the cycle through e, which it enters first", got)
+		}
+		if c := m.IndexCounters(); c.UnplannedImports != 0 {
+			t.Errorf("UnplannedImports = %d, want 0", c.UnplannedImports)
+		}
 	}
 }

@@ -1438,7 +1438,7 @@ func multiline(s string) pretty.Doc {
 // the safe choice).
 func splitOutsideRawStrings(s string) []string {
 	fset := gotoken.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(s))
+	file := fset.AddFile("", -1, len(s))
 	var sc goscanner.Scanner
 	sc.Init(file, []byte(s), nil, 0)
 	type span struct{ start, end int }

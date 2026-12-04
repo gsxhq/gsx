@@ -101,7 +101,7 @@ func mayHoldGoValue(src string) bool {
 // reports a parse error, so the caller can fall back to the verbatim relay.
 func splitGoParts(src string) ([]ast.GoPart, bool) {
 	fset := gotoken.NewFileSet()
-	f := fset.AddFile("", fset.Base(), len(src))
+	f := fset.AddFile("", -1, len(src))
 	parts, errs := parser.SplitGoExprElements(fset, src, f.Pos(0), nil)
 	if len(errs) > 0 {
 		return nil, false

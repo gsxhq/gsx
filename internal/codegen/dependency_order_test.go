@@ -165,6 +165,13 @@ func TestDependencyOrder(t *testing.T) {
 		t.Errorf("tasks %v include an inline cycle member", tasks)
 	}
 
+	// Run the plan: re-entering a cycle, rooted (x, y) or not (p, q), is
+	// planned work, and the plan is current, so nothing runs unplanned.
+	m.Packages(input)
+	if c := m.IndexCounters(); c.UnplannedImports != 0 || c.PlannedAnalyses != len(plan.tasks()) {
+		t.Errorf("UnplannedImports = %d, PlannedAnalyses = %d; want 0 and %d", c.UnplannedImports, c.PlannedAnalyses, len(plan.tasks()))
+	}
+
 	// One distinct dir comes back as given, every spelling kept.
 	if got := m.DependencyOrder([]string{spelledD, dirD}); !slices.Equal(got, []string{spelledD, dirD}) {
 		t.Fatalf("single dir: got %v", got)

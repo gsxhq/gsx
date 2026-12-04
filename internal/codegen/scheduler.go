@@ -99,13 +99,15 @@ type walkTask struct {
 
 // noteAnalysis counts an analysis of dir on w that its plan did not schedule
 // there (UnplannedImports): a scheduler task analyzing a package other than
-// its own node or an inline cycle member it is meant to enter.
+// its own node or a member of a cycle it reaches.
 func (m *Module) noteAnalysis(w *walk, dir string) {
 	t := w.task
 	if t == nil || t.plan.nodes[t.node].dir == dir {
 		return
 	}
-	if i, ok := t.plan.byDir[dir]; ok && t.plan.nodes[i].inline {
+	// A cycle's error is not kept, so the tasks reaching a cycle enter it
+	// again, one at a time: that is planned, for every member.
+	if i, ok := t.plan.byDir[dir]; ok && t.plan.nodes[i].cyclic {
 		return
 	}
 	m.work.unplannedImports.Add(1)
@@ -193,12 +195,13 @@ func (m *Module) runWalk(dirs []string, work walkWork) {
 }
 
 // planWalk plans roots under a task's entry, and starts typing the plan's
-// external closure. Its prologue is every step the walk's tasks need — the
-// merger validation too when a root is a gsx package — so no task's own
-// prologue has work left: a task running it would wait, as a mutation, for
-// every task already running. When the prologue fails, the plan is the roots
-// alone, in input order: each one's analysis then reports the error, as it
-// always has.
+// external closure. Its prologue runs the steps the walk's tasks need — the
+// merger validation too when a root is a gsx package — so a task's own
+// prologue normally has nothing left: one that ran would be a mutation, which
+// waits for every running task and makes the plan stale. (A SourceOnly Module
+// is Bundle-backed, so its external step is never due.) When the prologue
+// fails, the plan is the roots alone, in input order: each one's analysis then
+// reports the error, as it always has.
 func (m *Module) planWalk(roots []string) *shippingPlan {
 	exit, err := m.enterTask(func() prologue {
 		p := prologueRefresh
@@ -211,7 +214,7 @@ func (m *Module) planWalk(roots []string) *shippingPlan {
 		return p
 	})
 	if err != nil {
-		return rootsOnlyPlan(roots, m.work.invalidations.Load())
+		return rootsOnlyPlan(roots)
 	}
 	defer exit()
 	plan := m.planShipping(roots)
@@ -220,8 +223,8 @@ func (m *Module) planWalk(roots []string) *shippingPlan {
 }
 
 // rootsOnlyPlan plans roots as independent tasks in input order.
-func rootsOnlyPlan(roots []string, invalidations int64) *shippingPlan {
-	p := &shippingPlan{byDir: map[string]int{}, invalidations: invalidations}
+func rootsOnlyPlan(roots []string) *shippingPlan {
+	p := &shippingPlan{byDir: map[string]int{}, epochless: true}
 	for _, dir := range roots {
 		p.byDir[dir] = len(p.nodes)
 		p.nodes = append(p.nodes, planNode{dir: dir, root: true, order: len(p.nodes)})
@@ -241,15 +244,23 @@ func (m *Module) taskSteps(dir string) func() prologue {
 	}
 }
 
-// taskDone reports a finished task to its walk's scheduler.
+// stale reports whether a mutation has run since p was made.
+func (p *shippingPlan) stale(m *Module) bool {
+	return !p.epochless && m.gate.mutations() != p.epoch
+}
+
+// taskDone reports a finished task to its walk's scheduler. stale: the task
+// entered after a mutation made its plan stale, and did not run.
 type taskDone struct {
 	node     int
+	stale    bool
 	panicked any
 }
 
 // runPlan runs p's tasks on the analysis pool and returns the roots it did not
-// finish: none, unless an eviction made the plan stale, in which case it
-// drains the running tasks and returns the rest to be planned again.
+// finish: none, unless a mutation made the plan stale (shippingPlan.epoch), in
+// which case it starts nothing more, drains the running tasks and returns the
+// rest to be planned again.
 //
 // A task is ready once every task it waits on has finished; ready tasks start
 // in plan order, at most the Module's workers at a time. Before starting one,
@@ -279,17 +290,13 @@ func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
 	var panicked any
 	yielding := false
 	for remaining > 0 {
-		stale := false
-		for inFlight < workers && ready.Len() > 0 && panicked == nil {
+		stale := p.stale(m)
+		for inFlight < workers && ready.Len() > 0 && panicked == nil && !stale {
 			if m.gate.mutationPending() {
 				if !yielding {
 					yielding = true
 					m.work.schedulerYields.Add(1)
 				}
-				break
-			}
-			if m.work.invalidations.Load() != p.invalidations {
-				stale = true
 				break
 			}
 			yielding = false
@@ -321,6 +328,9 @@ func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
 		}
 		result := <-done
 		inFlight--
+		if result.stale {
+			continue // not run: the plan is stale, and is made again
+		}
 		remaining--
 		finished[result.node] = true
 		if result.panicked != nil && panicked == nil {
@@ -359,6 +369,14 @@ func (m *Module) runTask(p *shippingPlan, v int, work walkWork, done chan<- task
 		return
 	}
 	defer exit()
+	// A mutation between planning and this entry — this task's own prologue
+	// included — may have changed what the plan was made from: running on it
+	// could enter a cycle the plan does not serialize. No mutation runs while
+	// the task holds its entry, so the check holds for the whole task.
+	if p.stale(m) {
+		result.stale = true
+		return
+	}
 	projectPool.acquire()
 	defer projectPool.release()
 	w := newWalk()

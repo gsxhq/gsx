@@ -176,7 +176,7 @@ func scanReservedIdents(src string, base token.Pos, emit func(name string, pos t
 	}
 	var s scanner.Scanner
 	fset := token.NewFileSet()
-	f := fset.AddFile("", fset.Base(), len(src))
+	f := fset.AddFile("", -1, len(src))
 	s.Init(f, []byte(src), func(token.Position, string) {}, 0)
 	for {
 		pos, tok, lit := s.Scan()

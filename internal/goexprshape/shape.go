@@ -285,7 +285,7 @@ func containsNewline(s string) bool {
 // merge two real statements onto the comment's line.
 func commentByteSpans(src string) [][2]int {
 	fset := gotoken.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	var spans [][2]int
 	var sc goscanner.Scanner
 	sc.Init(file, []byte(src), func(gotoken.Position, string) {}, goscanner.ScanComments)
