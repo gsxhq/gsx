@@ -213,6 +213,9 @@ type runtimeContract struct {
 	node  types.Type
 	attr  types.Type
 	attrs types.Type
+	// valid memoizes semantic-type validity for the one analysis this
+	// contract was derived for; nil (the zero contract) checks without one.
+	valid *semanticTypeMemo
 }
 
 // runtimeContractFromAnalysisPackage derives the runtime identities from the
@@ -276,7 +279,7 @@ func runtimeContractFromAnalysisPackage(analysis *types.Package) (runtimeContrac
 	if !attrsSliceHasExactElement(attrs, attr) {
 		return runtimeContract{}, fmt.Errorf("component-signature-runtime: imported runtime type Attrs does not have underlying []Attr with the imported Attr identity")
 	}
-	return runtimeContract{node: node, attr: attr, attrs: attrs}, nil
+	return runtimeContract{node: node, attr: attr, attrs: attrs, valid: newSemanticTypeMemo()}, nil
 }
 
 type paramRole uint8
@@ -316,8 +319,7 @@ func analyzeComponentSignature(sig *types.Signature, runtime runtimeContract) (c
 	if sig == nil {
 		return componentSignatureModel{}, fmt.Errorf("component-signature: nil callable signature")
 	}
-	checkedTypes := make(map[types.Type]bool)
-	if invalidSemanticTypeSeen(runtime.node, checkedTypes) || invalidSemanticTypeSeen(runtime.attr, checkedTypes) || invalidSemanticTypeSeen(runtime.attrs, checkedTypes) {
+	if runtime.valid.invalid(runtime.node) || runtime.valid.invalid(runtime.attr) || runtime.valid.invalid(runtime.attrs) {
 		return componentSignatureModel{}, fmt.Errorf("component-signature-runtime: incomplete runtime type contract")
 	}
 	if !attrsSliceHasExactElement(runtime.attrs, runtime.attr) {
@@ -342,7 +344,7 @@ func analyzeComponentSignature(sig *types.Signature, runtime runtimeContract) (c
 		case "_":
 			return componentSignatureModel{}, fmt.Errorf("component-parameter-name: function parameters must be named to be used as a component; parameter %d is blank", i)
 		}
-		if invalidSemanticTypeSeen(variable.Type(), checkedTypes) {
+		if runtime.valid.invalid(variable.Type()) {
 			return componentSignatureModel{}, fmt.Errorf("component-param-type: parameter %d %q contains an invalid semantic type", i, variable.Name())
 		}
 		param := componentParam{
@@ -379,7 +381,50 @@ func analyzeComponentSignature(sig *types.Signature, runtime runtimeContract) (c
 	return model, nil
 }
 
+// semanticTypeMemo remembers types whose whole transitive closure holds no
+// invalid type. A walk that returns false has visited every type reachable
+// from its root, each with no invalid type below it (a revisit of an
+// in-progress node is the only early false, and it adds nothing new), so
+// every type it saw is recorded as valid. A walk that returns true records
+// nothing. Types are immutable once checked; the memo lives for one
+// analysis, so it never outlives the types it holds.
+type semanticTypeMemo struct {
+	valid map[types.Type]bool
+}
+
+func newSemanticTypeMemo() *semanticTypeMemo {
+	return &semanticTypeMemo{valid: make(map[types.Type]bool)}
+}
+
+// invalid reports whether t contains an invalid semantic type, as
+// invalidSemanticTypeSeen with a fresh seen set. A nil memo memoizes nothing.
+func (memo *semanticTypeMemo) invalid(t types.Type) bool {
+	walk := &semanticTypeWalk{seen: make(map[types.Type]bool)}
+	if memo == nil {
+		return walk.invalid(t)
+	}
+	walk.valid = memo.valid
+	if walk.invalid(t) {
+		return true
+	}
+	for seen := range walk.seen {
+		memo.valid[seen] = true
+	}
+	return false
+}
+
+// semanticTypeWalk is one invalidSemanticTypeSeen walk. valid, when set, holds
+// types already proven to contain no invalid type, which the walk skips.
+type semanticTypeWalk struct {
+	seen  map[types.Type]bool
+	valid map[types.Type]bool
+}
+
 func invalidSemanticTypeSeen(t types.Type, seen map[types.Type]bool) bool {
+	return (&semanticTypeWalk{seen: seen}).invalid(t)
+}
+
+func (w *semanticTypeWalk) invalid(t types.Type) bool {
 	if t == nil {
 		return true
 	}
@@ -387,70 +432,70 @@ func invalidSemanticTypeSeen(t types.Type, seen map[types.Type]bool) bool {
 	if t == nil {
 		return true
 	}
-	if seen[t] {
+	if w.seen[t] || w.valid[t] {
 		return false
 	}
-	seen[t] = true
+	w.seen[t] = true
 
 	switch t := t.(type) {
 	case *types.Basic:
 		return t.Kind() == types.Invalid
 	case *types.Array:
-		return invalidSemanticTypeSeen(t.Elem(), seen)
+		return w.invalid(t.Elem())
 	case *types.Slice:
-		return invalidSemanticTypeSeen(t.Elem(), seen)
+		return w.invalid(t.Elem())
 	case *types.Struct:
 		for field := range t.Fields() {
-			if invalidSemanticTypeSeen(field.Type(), seen) {
+			if w.invalid(field.Type()) {
 				return true
 			}
 		}
 	case *types.Pointer:
-		return invalidSemanticTypeSeen(t.Elem(), seen)
+		return w.invalid(t.Elem())
 	case *types.Tuple:
 		for variable := range t.Variables() {
-			if invalidSemanticTypeSeen(variable.Type(), seen) {
+			if w.invalid(variable.Type()) {
 				return true
 			}
 		}
 	case *types.Signature:
-		if t.Recv() != nil && invalidSemanticTypeSeen(t.Recv().Type(), seen) {
+		if t.Recv() != nil && w.invalid(t.Recv().Type()) {
 			return true
 		}
-		if invalidTypeParamList(t.RecvTypeParams(), seen) || invalidTypeParamList(t.TypeParams(), seen) {
+		if w.invalidTypeParams(t.RecvTypeParams()) || w.invalidTypeParams(t.TypeParams()) {
 			return true
 		}
-		if t.Params() != nil && invalidSemanticTypeSeen(t.Params(), seen) {
+		if t.Params() != nil && w.invalid(t.Params()) {
 			return true
 		}
-		return t.Results() != nil && invalidSemanticTypeSeen(t.Results(), seen)
+		return t.Results() != nil && w.invalid(t.Results())
 	case *types.Interface:
 		for method := range t.Methods() {
-			if invalidSemanticTypeSeen(method.Type(), seen) {
+			if w.invalid(method.Type()) {
 				return true
 			}
 		}
 		for embedded := range t.EmbeddedTypes() {
-			if invalidSemanticTypeSeen(embedded, seen) {
+			if w.invalid(embedded) {
 				return true
 			}
 		}
 	case *types.Map:
-		return invalidSemanticTypeSeen(t.Key(), seen) || invalidSemanticTypeSeen(t.Elem(), seen)
+		return w.invalid(t.Key()) || w.invalid(t.Elem())
 	case *types.Chan:
-		return invalidSemanticTypeSeen(t.Elem(), seen)
+		return w.invalid(t.Elem())
 	case *types.Named:
 		for typeArg := range t.TypeArgs().Types() {
-			if invalidSemanticTypeSeen(typeArg, seen) {
+			if w.invalid(typeArg) {
 				return true
 			}
 		}
-		return invalidSemanticTypeSeen(t.Underlying(), seen)
+		return w.invalid(t.Underlying())
 	case *types.TypeParam:
-		return invalidSemanticTypeSeen(t.Constraint(), seen)
+		return w.invalid(t.Constraint())
 	case *types.Union:
 		for term := range t.Terms() {
-			if invalidSemanticTypeSeen(term.Type(), seen) {
+			if w.invalid(term.Type()) {
 				return true
 			}
 		}
@@ -458,12 +503,12 @@ func invalidSemanticTypeSeen(t types.Type, seen map[types.Type]bool) bool {
 	return false
 }
 
-func invalidTypeParamList(list *types.TypeParamList, seen map[types.Type]bool) bool {
+func (w *semanticTypeWalk) invalidTypeParams(list *types.TypeParamList) bool {
 	if list == nil {
 		return false
 	}
 	for typeParam := range list.TypeParams() {
-		if invalidSemanticTypeSeen(typeParam, seen) {
+		if w.invalid(typeParam) {
 			return true
 		}
 	}

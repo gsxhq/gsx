@@ -854,3 +854,57 @@ func TestAnalyzeComponentSignatureIgnoresReceiverAsValueParam(t *testing.T) {
 		t.Fatalf("receiver leaked into params: %#v", got.params)
 	}
 }
+
+// TestSemanticTypeMemoMatchesFreshWalk pins the memo's exactness: across one
+// shared memo, every answer equals a fresh invalidSemanticTypeSeen walk, in
+// any query order, including types that share subtrees with an invalid type
+// and recursive types whose cycle runs through the invalid one.
+func TestSemanticTypeMemoMatchesFreshWalk(t *testing.T) {
+	pkg := types.NewPackage("example.com/p", "p")
+	invalid := types.Typ[types.Invalid]
+	field := func(name string, typ types.Type) *types.Var {
+		return types.NewField(token.NoPos, pkg, name, typ, false)
+	}
+	named := func(name string) *types.Named {
+		return types.NewNamed(types.NewTypeName(token.NoPos, pkg, name, nil), nil, nil)
+	}
+
+	shared := types.NewStruct([]*types.Var{field("x", types.Typ[types.Int])}, nil)
+	bad := types.NewStruct([]*types.Var{field("s", shared), field("b", invalid)}, nil)
+	good := types.NewSlice(shared)
+
+	// List is valid and self-recursive.
+	list := named("List")
+	list.SetUnderlying(types.NewStruct([]*types.Var{field("next", types.NewPointer(list)), field("s", shared)}, nil))
+
+	// A and B form a cycle; the invalid field sits on B after the back edge,
+	// so a walk from A revisits A (in progress, an early false) before it
+	// reaches the invalid type.
+	a, b := named("A"), named("B")
+	a.SetUnderlying(types.NewStruct([]*types.Var{field("b", types.NewPointer(b))}, nil))
+	b.SetUnderlying(types.NewStruct([]*types.Var{field("a", types.NewPointer(a)), field("bad", invalid)}, nil))
+
+	roots := []types.Type{good, bad, list, a, types.NewPointer(b), shared, types.NewMap(types.Typ[types.String], list), types.NewSlice(a)}
+	fresh := make([]bool, len(roots))
+	for i, root := range roots {
+		fresh[i] = invalidSemanticTypeSeen(root, make(map[types.Type]bool))
+	}
+	for _, order := range [][]int{{0, 1, 2, 3, 4, 5, 6, 7}, {7, 6, 5, 4, 3, 2, 1, 0}, {3, 0, 4, 1, 2, 7, 5, 6}} {
+		memo := newSemanticTypeMemo()
+		for pass := range 2 {
+			for _, i := range order {
+				if got := memo.invalid(roots[i]); got != fresh[i] {
+					t.Fatalf("order %v pass %d: memo.invalid(%s) = %t, fresh walk = %t", order, pass, roots[i], got, fresh[i])
+				}
+			}
+		}
+		for _, mustNot := range []types.Type{bad, a, b, invalid} {
+			if memo.valid[mustNot] {
+				t.Errorf("order %v: memo records %s as valid", order, mustNot)
+			}
+		}
+	}
+	if !fresh[1] || !fresh[3] || !fresh[4] || fresh[0] || fresh[2] {
+		t.Fatalf("fixture lost its shape: fresh = %v", fresh)
+	}
+}
