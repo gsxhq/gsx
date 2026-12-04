@@ -102,6 +102,9 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 	}
 	claim, joined := joinLocked(&m.mu, &m.targetDeclTypes, dir, importer.walk)
 	m.mu.Unlock()
+	if joined == joinWaited {
+		m.work.declarationJoinWaits.Add(1)
+	}
 	switch joined {
 	case joinFilled, joinWaited:
 		return claim.value, claim.err

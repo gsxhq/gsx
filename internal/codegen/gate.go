@@ -21,8 +21,8 @@ type analysisGate struct {
 	// rw provides the ordering: sync.RWMutex blocks new readers once a writer
 	// waits, so a mutation is never starved by a stream of tasks.
 	rw sync.RWMutex
-	// pending counts mutations waiting to enter. A scheduler reads it before
-	// starting a task, to yield to the mutation (mutationPending).
+	// pending counts mutations waiting to enter or running. A scheduler reads
+	// it before starting a task, to yield to the mutation (mutationPending).
 	pending atomic.Int64
 	// epoch counts the mutations that have run: a plan made under one epoch
 	// may be stale under the next.
@@ -40,20 +40,27 @@ func (g *analysisGate) exitTask() { g.rw.RUnlock() }
 func (g *analysisGate) enterMutation() {
 	g.pending.Add(1)
 	g.rw.Lock()
-	g.pending.Add(-1)
 }
 
 // tryMutation enters g exclusive only if nothing holds it, and reports whether
 // it did.
-func (g *analysisGate) tryMutation() bool { return g.rw.TryLock() }
+func (g *analysisGate) tryMutation() bool {
+	if !g.rw.TryLock() {
+		return false
+	}
+	g.pending.Add(1)
+	return true
+}
 
 // exitMutation leaves an exclusive entry, advancing the epoch.
 func (g *analysisGate) exitMutation() {
 	g.epoch.Add(1)
+	g.pending.Add(-1)
 	g.rw.Unlock()
 }
 
-// mutationPending reports whether a mutation is waiting to enter.
+// mutationPending reports whether a mutation is waiting to enter or running:
+// a task started now would wait for it.
 func (g *analysisGate) mutationPending() bool { return g.pending.Load() > 0 }
 
 // mutations returns the gate's epoch: how many mutations have run.

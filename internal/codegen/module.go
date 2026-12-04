@@ -69,6 +69,11 @@ type Options struct {
 	// generate and watch paths never index, and a long-lived Module would hold
 	// them for nothing — and GoPackageIndex refuses.
 	IndexGoPackages bool
+	// AnalysisWorkers caps how many packages one walk (Packages,
+	// ReferenceShards) analyzes at once. 0 means GSX_ANALYSIS_WORKERS, else 8.
+	// Internal perf knob, like GSX_FSET_REBUILD_BYTES: it changes how fast a
+	// walk runs, never what it returns.
+	AnalysisWorkers int
 	// FilterPkgs is the module-wide filter set: it is both loaded into the
 	// external importer AND harvested into the default filter table.
 	FilterPkgs []string
@@ -151,6 +156,14 @@ type Options struct {
 // recursive path (typesPackageWith → analyze → moduleImporter.Import →
 // typesPackageWith) never enters the gate: it runs on its entry point's, and
 // entering again would deadlock behind a pending mutation.
+//
+// A walk — Packages, ReferenceShards — is planned (plan.go) and run by a
+// scheduler (scheduler.go): each package of the plan is a task of its own,
+// entering the gate as one and holding a token of the process-wide analysis
+// pool, so independent packages are analyzed side by side, up to
+// Options.AnalysisWorkers at a time. Tasks whose analysis could reach an
+// import cycle run one after another, in plan order. Generate's walks
+// (GenerateDirs, the watch batch) stay serial.
 //
 // Every per-package result is published through a slot (slot.go; parallel
 // analysis spec, section 4.1): pkgTypes, goPkgAnalyses, targetDeclTypes,
@@ -281,6 +294,8 @@ type Module struct {
 	gcImporter                types.Importer                      // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
 	mu                        sync.Mutex                          // guards overrides, ext, both type caches/results/facts, both import graphs, dirty, and gcImporter publication
 	gate                      analysisGate                        // orders analyses (shared tasks) against mutations (see concurrency contract)
+	workers                   int                                 // a walk's tasks in flight at most (Options.AnalysisWorkers, GSX_ANALYSIS_WORKERS)
+	beforeAnalysisTask        func(dir string)                    // test hook: called as each scheduler task starts, holding its token
 }
 
 // defaultFsetRebuildBytes bounds the module-lifetime FileSet's project re-parse
@@ -388,6 +403,7 @@ func Open(opts Options) (*Module, error) {
 		sourceDeclImportedBy:      map[string]map[string]bool{},
 		dirty:                     map[string]bool{},
 		fsetRebuildBytes:          fsetRebuildBytesFromEnv(),
+		workers:                   analysisWorkers(opts.AnalysisWorkers),
 	}, nil
 }
 
@@ -1338,11 +1354,17 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 		return nil, err
 	}
 	defer exit()
+	w := newWalk()
+	defer w.done()
+	return m.packageOn(dir, w)
+}
+
+// packageOn is Package on walk w, inside the gate: a scheduler task runs it
+// on its own walk.
+func (m *Module) packageOn(dir string, w *walk) (*PackageResult, error) {
 	if !m.isGsxPackage(dir) {
 		return nil, nil
 	}
-	w := newWalk()
-	defer w.done()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Only a full analysis is retained: a diagnostics-only shell reaches the

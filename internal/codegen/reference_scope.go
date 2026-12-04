@@ -48,6 +48,20 @@ type IndexCounters struct {
 	// (a high-water mark): 1 while analysis is serial. A walk counts once
 	// however deep its inline dependency analyses nest.
 	AnalysesInFlightMax int
+	// PlannedAnalyses counts the tasks walks planned (planShipping): one per
+	// package a walk analyzes as its own task.
+	PlannedAnalyses int
+	// UnplannedImports counts analyses a scheduler task ran for a package its
+	// plan did not schedule there: a dependency a stale plan missed. Zero
+	// when every plan is current.
+	UnplannedImports int
+	// SchedulerYields counts the times a walk's scheduler held back its next
+	// task for a pending mutation (an edit's prologue, an ephemeral analysis).
+	SchedulerYields int
+	// DeclarationJoinWaits counts declaration-universe joins that waited on
+	// another walk's in-flight check: how often declaration checks, which
+	// walks do not plan, land on a walk's critical path.
+	DeclarationJoinWaits int
 }
 
 // Add returns the counters of c and o together: sums, and the larger
@@ -66,6 +80,10 @@ func (c IndexCounters) Add(o IndexCounters) IndexCounters {
 		MaxPackagesInvalidated: max(c.MaxPackagesInvalidated, o.MaxPackagesInvalidated),
 		EphemeralLockDeclines:  c.EphemeralLockDeclines + o.EphemeralLockDeclines,
 		AnalysesInFlightMax:    max(c.AnalysesInFlightMax, o.AnalysesInFlightMax),
+		PlannedAnalyses:        c.PlannedAnalyses + o.PlannedAnalyses,
+		UnplannedImports:       c.UnplannedImports + o.UnplannedImports,
+		SchedulerYields:        c.SchedulerYields + o.SchedulerYields,
+		DeclarationJoinWaits:   c.DeclarationJoinWaits + o.DeclarationJoinWaits,
 	}
 }
 
@@ -87,6 +105,10 @@ func (m *Module) IndexCounters() IndexCounters {
 		MaxPackagesInvalidated: int(m.work.maxInvalidated.Load()),
 		AnalysesInFlightMax:    int(m.work.analysesInFlightMax.Load()),
 		EphemeralLockDeclines:  int(m.work.ephemeralDeclines.Load()),
+		PlannedAnalyses:        int(m.work.plannedAnalyses.Load()),
+		UnplannedImports:       int(m.work.unplannedImports.Load()),
+		SchedulerYields:        int(m.work.schedulerYields.Load()),
+		DeclarationJoinWaits:   int(m.work.declarationJoinWaits.Load()),
 	}
 }
 
@@ -106,12 +128,37 @@ func (m *Module) PackageShard(dir string) (*sourceintel.SymbolGraph, error) {
 	dir = filepath.Clean(dir)
 	if m.isGsxPackage(dir) {
 		result, err := m.Package(dir)
-		if err != nil || result == nil || result.SourceIndex == nil || result.Types == nil {
-			return nil, err
-		}
-		return m.cachedShard(&result.shard, result.SourceIndex, result.Types)
+		return m.resultShard(result, err)
 	}
 	analysis, err := m.goPackageIndexAnalysis(dir)
+	return m.analysisShard(analysis, err)
+}
+
+// packageShardOn is PackageShard on walk w, inside the gate: a scheduler task
+// builds its root's shard on its own walk.
+func (m *Module) packageShardOn(dir string, w *walk) (*sourceintel.SymbolGraph, error) {
+	if m.isGsxPackage(dir) {
+		result, err := m.packageOn(dir, w)
+		return m.resultShard(result, err)
+	}
+	if err := m.requireGoPackageIndex(dir); err != nil {
+		return nil, err
+	}
+	analysis, err := m.goPackageIndexAnalysisOn(dir, w)
+	return m.analysisShard(analysis, err)
+}
+
+// resultShard is the shard of a gsx package's retained analysis; nil for a
+// result with only diagnostics.
+func (m *Module) resultShard(result *PackageResult, err error) (*sourceintel.SymbolGraph, error) {
+	if err != nil || result == nil || result.SourceIndex == nil || result.Types == nil {
+		return nil, err
+	}
+	return m.cachedShard(&result.shard, result.SourceIndex, result.Types)
+}
+
+// analysisShard is the shard of a Go-only package's index.
+func (m *Module) analysisShard(analysis *goPackageAnalysis, err error) (*sourceintel.SymbolGraph, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -183,26 +230,24 @@ func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, erro
 }
 
 // ReferenceShards returns the shards of every ReferenceScope dir except
-// exclude (the caller's cursor package, whose shard it already holds). The
-// scope is analyzed dependencies-first (DependencyOrder) so each package is
-// type-checked once. A dir that cannot be analyzed contributes nothing:
-// references tolerate a partial answer.
+// exclude (the caller's cursor package, whose shard it already holds), in
+// scope order. The scope is planned and analyzed on the analysis pool
+// (Packages), dependencies first so each package is type-checked once, and
+// each shard is built inside its package's task. A dir that cannot be
+// analyzed contributes nothing: references tolerate a partial answer.
 func (m *Module) ReferenceShards(exclude, importPath string, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
 	dirs, err := m.ReferenceScope(importPath, gsxOnly)
 	if err != nil {
 		return nil, err
 	}
 	exclude = filepath.Clean(exclude)
-	shards := make([]*sourceintel.SymbolGraph, 0, len(dirs))
-	for _, dir := range m.DependencyOrder(dirs) {
-		if dir == exclude {
-			continue
-		}
-		if shard, err := m.PackageShard(dir); err == nil && shard != nil {
-			shards = append(shards, shard)
+	kept := dirs[:0:0]
+	for _, dir := range dirs {
+		if dir != exclude {
+			kept = append(kept, dir)
 		}
 	}
-	return shards, nil
+	return m.referenceShardsOf(kept), nil
 }
 
 // referenceGraph is the module's reverse import graph, built once from facts

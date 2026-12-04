@@ -73,8 +73,8 @@ func TestAnalysisGate(t *testing.T) {
 		}
 		g.exitTask() // the running task finishes: the mutation runs, alone
 		<-mutation
-		if g.mutationPending() {
-			t.Fatal("mutationPending is true once the mutation entered")
+		if !g.mutationPending() {
+			t.Fatal("mutationPending is false while the mutation runs")
 		}
 		if !blocked(late) {
 			t.Fatal("a task entered during the mutation")
@@ -84,6 +84,9 @@ func TestAnalysisGate(t *testing.T) {
 		<-late
 		if got := g.mutations(); got != before+1 {
 			t.Fatalf("mutations() = %d, want %d", got, before+1)
+		}
+		if g.mutationPending() {
+			t.Fatal("mutationPending is true once the mutation exited")
 		}
 		g.exitTask()
 	})

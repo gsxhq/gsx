@@ -36,7 +36,7 @@ type planNode struct {
 	// is still one node, with the root's purpose, so its importers bind to the
 	// retained analysis (claimShippingRoot) exactly as they do in serial order.
 	root bool
-	// order is dir's position in today's DependencyOrder visit (post-order):
+	// order is dir's position in DependencyOrder's visit (post-order):
 	// the scheduler's priority. At one worker the tasks run in this order.
 	order int
 	// deps are the nodes dir imports.
@@ -54,6 +54,8 @@ type planNode struct {
 	// member it enters first names the cycle. Serial tasks run one at a time,
 	// in plan order, so each enters the cycle exactly as serial order would.
 	serial bool
+	// imported: another node of the plan imports dir.
+	imported bool
 	// waits are the tasks that must finish before this one starts.
 	waits []int
 }
@@ -179,6 +181,7 @@ func (p *shippingPlan) components() {
 	for v := range p.nodes {
 		for _, w := range p.nodes[v].deps {
 			importers[w] = append(importers[w], v)
+			p.nodes[w].imported = true
 		}
 	}
 	var queue []int

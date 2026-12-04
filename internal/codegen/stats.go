@@ -59,14 +59,18 @@ func Counters() AnalysisCounters {
 // moduleWorkCounters are the IndexCounters incremented at choke points that
 // may or may not hold m.mu, so they are atomics rather than mu-guarded ints.
 type moduleWorkCounters struct {
-	gsxAnalyses         atomic.Int64 // analyze() runs, any purpose
-	declarationChecks   atomic.Int64 // component-target and renderer declaration checks
-	invalidations       atomic.Int64 // evictions of at least one retained package
-	packagesInvalidated atomic.Int64 // retained packages evicted, summed
-	maxInvalidated      atomic.Int64 // largest single eviction
-	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found the analysis gate held
-	analysesInFlight    atomic.Int64 // walks running an analysis now
-	analysesInFlightMax atomic.Int64 // high-water mark of analysesInFlight
+	gsxAnalyses          atomic.Int64 // analyze() runs, any purpose
+	declarationChecks    atomic.Int64 // component-target and renderer declaration checks
+	invalidations        atomic.Int64 // evictions of at least one retained package
+	packagesInvalidated  atomic.Int64 // retained packages evicted, summed
+	maxInvalidated       atomic.Int64 // largest single eviction
+	ephemeralDeclines    atomic.Int64 // TryAnalyzeEphemeral calls that found the analysis gate held
+	analysesInFlight     atomic.Int64 // walks running an analysis now
+	analysesInFlightMax  atomic.Int64 // high-water mark of analysesInFlight
+	plannedAnalyses      atomic.Int64 // scheduler tasks planned (shippingPlan.tasks)
+	unplannedImports     atomic.Int64 // analyses a scheduler task ran that its plan did not schedule there
+	schedulerYields      atomic.Int64 // task starts a scheduler held back for a pending mutation
+	declarationJoinWaits atomic.Int64 // declaration-universe joins that waited on another walk's claim
 }
 
 // enterAnalysis records that w runs an analysis until the returned func is

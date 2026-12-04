@@ -80,6 +80,7 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (a *goPac
 			panic(panicked)
 		}
 	}()
+	m.noteAnalysis(mi.walk, dir)
 	mi = mi.child() // this check's own error frame
 	defer m.enterAnalysis(mi.walk)()
 	mi.walk.shipStack[dir] = true
@@ -171,20 +172,36 @@ func (m *Module) GoPackageIndex(dir string) (*sourceintel.Index, *types.Package,
 // goPackageIndexAnalysis is GoPackageIndex returning the cached analysis that
 // owns the index, so PackageShard can cache its shard beside it.
 func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) {
-	if !m.opts.IndexGoPackages {
-		return nil, fmt.Errorf("codegen: Go package index of %s: the Module was not opened with IndexGoPackages", dir)
+	if err := m.requireGoPackageIndex(dir); err != nil {
+		return nil, err
 	}
 	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
 	if err != nil {
 		return nil, err
 	}
 	defer exit()
+	w := newWalk()
+	defer w.done()
+	return m.goPackageIndexAnalysisOn(dir, w)
+}
+
+// requireGoPackageIndex refuses a Go package index on a Module that does not
+// record one.
+func (m *Module) requireGoPackageIndex(dir string) error {
+	if !m.opts.IndexGoPackages {
+		return fmt.Errorf("codegen: Go package index of %s: the Module was not opened with IndexGoPackages", dir)
+	}
+	return nil
+}
+
+// goPackageIndexAnalysisOn is goPackageIndexAnalysis on walk w, inside the
+// gate.
+func (m *Module) goPackageIndexAnalysisOn(dir string, w *walk) (*goPackageAnalysis, error) {
 	ext, err := m.externalImporter()
 	if err != nil {
 		return nil, err
 	}
-	mi := newModuleImporter(m, ext)
-	defer mi.walk.done()
+	mi := newModuleImporterOn(m, ext, w)
 	a, err := m.goPackageAnalysisWith(dir, mi)
 	if err != nil {
 		return nil, err

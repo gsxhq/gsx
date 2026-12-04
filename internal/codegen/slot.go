@@ -34,6 +34,9 @@ type walk struct {
 	// depth counts the analyses running on this walk, nested inline
 	// (Module.enterAnalysis).
 	depth int
+	// task is the plan node a scheduler task runs on this walk; nil for an
+	// entry point's own walk.
+	task *walkTask
 }
 
 // newWalk starts an entry point's walk.

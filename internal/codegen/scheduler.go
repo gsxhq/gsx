@@ -1,0 +1,387 @@
+package codegen
+
+import (
+	"container/heap"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+
+	"github.com/gsxhq/gsx/internal/sourceintel"
+)
+
+// defaultAnalysisWorkers caps a walk's concurrent analyses when neither
+// Options.AnalysisWorkers nor GSX_ANALYSIS_WORKERS says otherwise (parallel
+// analysis design, decision 2).
+const defaultAnalysisWorkers = 8
+
+// analysisWorkers resolves a Module's workers: the option when set, else
+// analysisWorkersFromEnv.
+func analysisWorkers(option int) int {
+	if option > 0 {
+		return option
+	}
+	return analysisWorkersFromEnv()
+}
+
+// analysisWorkersFromEnv returns the GSX_ANALYSIS_WORKERS override if it is a
+// positive integer, else defaultAnalysisWorkers.
+func analysisWorkersFromEnv() int {
+	if v, ok := os.LookupEnv("GSX_ANALYSIS_WORKERS"); ok {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultAnalysisWorkers
+}
+
+// analysisPool is the process-wide pool of project analysis workers: a task
+// holds one token from its start to its end. It is sized by the largest
+// Module that has asked (grow), and each walk also caps its own tasks in
+// flight at its Module's workers, so a one-worker Module stays serial in a
+// process whose pool is larger. External package checks have their own limit
+// (externalCheckLimit): a task waits on them from inside the type checker,
+// which knows nothing of its token.
+//
+// A task keeps its token while it waits on another walk's slot. That is what
+// makes the pool deadlock-free: every token is held by a task that is running
+// or waiting on a slot, and a chain of slot waits always ends at a running
+// owner (waitCycle refuses the rest), which needs no new token to finish. A
+// wait therefore idles a worker; DeclarationJoinWaits shows how often.
+type analysisPool struct {
+	mu   sync.Mutex
+	cond sync.Cond
+	size int
+	busy int
+}
+
+var projectPool = newAnalysisPool()
+
+func newAnalysisPool() *analysisPool {
+	p := &analysisPool{}
+	p.cond.L = &p.mu
+	return p
+}
+
+// grow raises the pool to at least n tokens.
+func (p *analysisPool) grow(n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n > p.size {
+		p.size = n
+		p.cond.Broadcast()
+	}
+}
+
+func (p *analysisPool) acquire() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.busy >= p.size {
+		p.cond.Wait()
+	}
+	p.busy++
+}
+
+func (p *analysisPool) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.busy--
+	p.cond.Signal()
+}
+
+// walkTask is the plan node a scheduler task's walk runs.
+type walkTask struct {
+	plan *shippingPlan
+	node int
+}
+
+// noteAnalysis counts an analysis of dir on w that its plan did not schedule
+// there (UnplannedImports): a scheduler task analyzing a package other than
+// its own node or an inline cycle member it is meant to enter.
+func (m *Module) noteAnalysis(w *walk, dir string) {
+	t := w.task
+	if t == nil || t.plan.nodes[t.node].dir == dir {
+		return
+	}
+	if i, ok := t.plan.byDir[dir]; ok && t.plan.nodes[i].inline {
+		return
+	}
+	m.work.unplannedImports.Add(1)
+}
+
+// PackageOutcome is one dir's Package result in a walk.
+type PackageOutcome struct {
+	Result *PackageResult
+	Err    error
+}
+
+// Packages returns Package's result for every dir, keyed by the spelling it
+// was given. The walk is planned (planShipping) and its packages analyzed as
+// tasks on the analysis pool, dependencies first, so each package is
+// type-checked once; independent packages run side by side.
+func (m *Module) Packages(dirs []string) map[string]PackageOutcome {
+	byDir := make(map[string]PackageOutcome, len(dirs))
+	var mu sync.Mutex
+	set := func(dir string, outcome PackageOutcome) {
+		mu.Lock()
+		byDir[dir] = outcome
+		mu.Unlock()
+	}
+	m.runWalk(dirs, walkWork{
+		root: func(dir string, w *walk) {
+			res, err := m.packageOn(dir, w)
+			set(dir, PackageOutcome{res, err})
+		},
+		failed: func(dir string, err error) { set(dir, PackageOutcome{nil, err}) },
+	})
+	out := make(map[string]PackageOutcome, len(dirs))
+	for _, dir := range dirs {
+		out[dir] = byDir[filepath.Clean(dir)]
+	}
+	return out
+}
+
+// referenceShardsOf returns the shards of dirs, each built inside its task:
+// a dir that cannot be analyzed contributes nothing. The shards come back in
+// dirs' order.
+func (m *Module) referenceShardsOf(dirs []string) []*sourceintel.SymbolGraph {
+	byDir := map[string]*sourceintel.SymbolGraph{}
+	var mu sync.Mutex
+	m.runWalk(dirs, walkWork{
+		root: func(dir string, w *walk) {
+			if shard, err := m.packageShardOn(dir, w); err == nil && shard != nil {
+				mu.Lock()
+				byDir[dir] = shard
+				mu.Unlock()
+			}
+		},
+		failed: func(string, error) {},
+	})
+	shards := make([]*sourceintel.SymbolGraph, 0, len(byDir))
+	for _, dir := range dirs {
+		if shard := byDir[filepath.Clean(dir)]; shard != nil {
+			shards = append(shards, shard)
+		}
+	}
+	return shards
+}
+
+// walkWork is what a walk does with each root.
+type walkWork struct {
+	// root runs a root's purpose on its task's walk, inside the gate.
+	root func(dir string, w *walk)
+	// failed reports a root whose task could not enter: its prologue failed.
+	failed func(dir string, err error)
+}
+
+// runWalk plans dirs and runs the plan. A plan an eviction made stale is
+// planned again for the roots it had not finished.
+func (m *Module) runWalk(dirs []string, work walkWork) {
+	var roots []string
+	seen := map[string]bool{}
+	for _, dir := range dirs {
+		if clean := filepath.Clean(dir); !seen[clean] {
+			seen[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	for len(roots) > 0 {
+		roots = m.runPlan(m.planWalk(roots), work)
+	}
+}
+
+// planWalk plans roots under a task's entry, and starts typing the plan's
+// external closure. When the module cannot load, the plan is the roots alone,
+// in input order: each one's analysis then reports the error, as it always has.
+func (m *Module) planWalk(roots []string) *shippingPlan {
+	p := prologueRefresh
+	if m.opts.Bundle == nil && !m.opts.SourceOnly {
+		p |= prologueExternal
+	}
+	exit, err := m.enterTask(steps(p))
+	if err != nil {
+		return rootsOnlyPlan(roots, m.work.invalidations.Load())
+	}
+	defer exit()
+	plan := m.planShipping(roots)
+	m.prefetchExternal(plan.external)
+	return plan
+}
+
+// rootsOnlyPlan plans roots as independent tasks in input order.
+func rootsOnlyPlan(roots []string, invalidations int64) *shippingPlan {
+	p := &shippingPlan{byDir: map[string]int{}, invalidations: invalidations}
+	for _, dir := range roots {
+		p.byDir[dir] = len(p.nodes)
+		p.nodes = append(p.nodes, planNode{dir: dir, root: true, order: len(p.nodes)})
+		p.order = append(p.order, dir)
+	}
+	return p
+}
+
+// taskSteps is the prologue a task for dir needs: what its analysis reads.
+func (m *Module) taskSteps(dir string) func() prologue {
+	return func() prologue {
+		p := prologueRefresh | prologueExternal
+		if m.isGsxPackage(dir) {
+			p |= prologueMergers
+		}
+		return p
+	}
+}
+
+// taskDone reports a finished task to its walk's scheduler.
+type taskDone struct {
+	node     int
+	panicked any
+}
+
+// runPlan runs p's tasks on the analysis pool and returns the roots it did not
+// finish: none, unless an eviction made the plan stale, in which case it
+// drains the running tasks and returns the rest to be planned again.
+//
+// A task is ready once every task it waits on has finished; ready tasks start
+// in plan order, at most the Module's workers at a time. Before starting one,
+// the scheduler yields to a pending mutation (SchedulerYields): it starts
+// nothing until the running tasks have finished and the mutation has run.
+// A panic in a task is re-raised here once the running tasks have finished.
+func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
+	tasks := p.tasks()
+	m.work.plannedAnalyses.Add(int64(len(tasks)))
+	waiting := make([]int, len(p.nodes))
+	dependents := make([][]int, len(p.nodes))
+	ready := &taskQueue{plan: p}
+	for _, v := range tasks {
+		waiting[v] = len(p.nodes[v].waits)
+		for _, u := range p.nodes[v].waits {
+			dependents[u] = append(dependents[u], v)
+		}
+		if waiting[v] == 0 {
+			heap.Push(ready, v)
+		}
+	}
+	workers := m.workers
+	projectPool.grow(workers)
+	done := make(chan taskDone)
+	finished := make([]bool, len(p.nodes))
+	inFlight, remaining := 0, len(tasks)
+	var panicked any
+	yielding := false
+	for remaining > 0 {
+		stale := false
+		for inFlight < workers && ready.Len() > 0 && panicked == nil {
+			if m.gate.mutationPending() {
+				if !yielding {
+					yielding = true
+					m.work.schedulerYields.Add(1)
+				}
+				break
+			}
+			if m.work.invalidations.Load() != p.invalidations {
+				stale = true
+				break
+			}
+			yielding = false
+			v := heap.Pop(ready).(int)
+			inFlight++
+			go m.runTask(p, v, work, done)
+		}
+		if inFlight == 0 {
+			switch {
+			case panicked != nil:
+				panic(panicked)
+			case stale:
+				var rest []string
+				for v, node := range p.nodes {
+					if node.root && !finished[v] {
+						rest = append(rest, node.dir)
+					}
+				}
+				return rest
+			case yielding:
+				// Nothing runs: the mutation enters now. Wait it out.
+				m.gate.enterTask()
+				m.gate.exitTask()
+				continue
+			case ready.Len() == 0:
+				panic(fmt.Sprintf("codegen: walk scheduler stalled with %d task(s) never ready", remaining))
+			}
+			continue
+		}
+		result := <-done
+		inFlight--
+		remaining--
+		finished[result.node] = true
+		if result.panicked != nil && panicked == nil {
+			panicked = result.panicked
+		}
+		for _, v := range dependents[result.node] {
+			if waiting[v]--; waiting[v] == 0 {
+				heap.Push(ready, v)
+			}
+		}
+	}
+	if panicked != nil {
+		panic(panicked)
+	}
+	return nil
+}
+
+// runTask runs plan node v as a task: it enters the gate (running its
+// prologue as a mutation if due), takes a pool token, and runs the node's work
+// on a walk of its own. A root runs its purpose; a package that is imported
+// and that the purpose did not publish into its shipping slot — a dependency,
+// or a root that is not a gsx package — is type-checked into it, so its
+// importers bind to it instead of checking it inline.
+func (m *Module) runTask(p *shippingPlan, v int, work walkWork, done chan<- taskDone) {
+	result := taskDone{node: v}
+	defer func() {
+		result.panicked = recover()
+		done <- result
+	}()
+	node := p.nodes[v]
+	exit, err := m.enterTask(m.taskSteps(node.dir))
+	if err != nil {
+		if node.root {
+			work.failed(node.dir, err)
+		}
+		return
+	}
+	defer exit()
+	projectPool.acquire()
+	defer projectPool.release()
+	w := newWalk()
+	w.task = &walkTask{plan: p, node: v}
+	defer w.done()
+	if hook := m.beforeAnalysisTask; hook != nil {
+		hook(node.dir)
+	}
+	gsx := m.isGsxPackage(node.dir)
+	if node.root {
+		work.root(node.dir, w)
+	}
+	if !node.root || node.imported && !gsx {
+		if ext, err := m.externalImporter(); err == nil {
+			_, _ = m.typesPackageWith(node.dir, newModuleImporterOn(m, ext, w))
+		}
+	}
+}
+
+// taskQueue is a heap of ready plan nodes, lowest order first.
+type taskQueue struct {
+	plan  *shippingPlan
+	nodes []int
+}
+
+func (q *taskQueue) Len() int { return len(q.nodes) }
+func (q *taskQueue) Less(i, j int) bool {
+	return q.plan.nodes[q.nodes[i]].order < q.plan.nodes[q.nodes[j]].order
+}
+func (q *taskQueue) Swap(i, j int) { q.nodes[i], q.nodes[j] = q.nodes[j], q.nodes[i] }
+func (q *taskQueue) Push(x any)    { q.nodes = append(q.nodes, x.(int)) }
+func (q *taskQueue) Pop() any {
+	last := q.nodes[len(q.nodes)-1]
+	q.nodes = q.nodes[:len(q.nodes)-1]
+	return last
+}

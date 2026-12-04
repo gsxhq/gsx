@@ -1165,6 +1165,7 @@ func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose
 		}()
 	}
 	m.work.gsxAnalyses.Add(1)
+	m.noteAnalysis(mi.walk, dir)
 	mi = mi.child()
 	defer m.enterAnalysis(mi.walk)()
 	mi.walk.shipStack[dir] = true

@@ -82,6 +82,9 @@ func (r *sourceDeclResolver) packageForDir(dir string) (_ *types.Package, err er
 	}
 	claim, joined := joinLocked(&r.m.mu, r.table, dir, r.walk)
 	r.m.mu.Unlock()
+	if joined == joinWaited {
+		r.m.work.declarationJoinWaits.Add(1)
+	}
 	switch joined {
 	case joinFilled, joinWaited:
 		return claim.value, claim.err
