@@ -147,3 +147,16 @@ Every task compiles, passes its narrow tests and is reviewed before the next one
 - **Ordering audit:** a grep-backed audit showing nothing orders raw `token.Pos` across packages.
 - **Hidden order dependencies:** state the serial order made deterministic by accident: the import graph's recorded edges, `targetDeclProvenance` (last writer wins), and the `refGraph` rebuild.
 - **One worker equals today:** the plan's projection equals today's `DependencyOrder` on random fixtures with cycles.
+
+## As built (2026-12-04)
+
+T1–T8 landed as planned, with these departures, each found while building:
+
+1. **Cycles are not one task per SCC.** A cycle's error is not kept (`analyze`), so every analysis that reaches a cycle enters it again, and the member it enters first names the cycle. A per-SCC task fixes only the first entry: two importers running after it could still re-enter the cycle concurrently and race for the text. As built:
+   - A cycle member that is not a root is never a task (`planNode.inline`). The first analysis that imports it analyzes it inline, as serial order does.
+   - Every task whose analysis can reach a cycle (`planNode.serial`) waits on the serial task before it. These tasks run one at a time, in plan order, which is exactly serial order, so cycle text is unchanged at any worker count. Tasks that reach no cycle are unaffected.
+2. **A task keeps its token while it waits on a slot.** Releasing it is only deadlock-free if *every* wait releases. But the Module-wide once-cells (merger validation, the filter table, the reference graph, shards) wait on walks of their own, which hold no token. Keeping the token is provably deadlock-free: every token is held by a task that is running or waiting on a slot, and a chain of slot waits ends at a running owner that needs no new token. The cost is an idle worker per wait, which `DeclarationJoinWaits` measures.
+3. **The walk's planning prologue validates the mergers** when a root is a gsx package. Otherwise the first gsx task validates them as a mutation, which waits for every task already running. In production that stalls the walk's first tasks; the rendezvous test turned it into a deadlock.
+4. **`mutationPending` covers a running mutation too.** A mutation that has just entered no longer waits, so the scheduler could miss it, start a task that then blocks behind it, and count no yield.
+5. **Other once-cells:** the reference graph and each result's shard are once-cells, so concurrent scopes build them once. `GenerateDirs` validates its mergers through the gated `ValidateConfiguredMergers`, so the external load runs only in a mutation.
+6. **Tests:** `TestMain` pins one worker unless `GSX_ANALYSIS_WORKERS` is set, so the whole suite can be rerun at K. The rendezvous test is sequential, because it holds K pool tokens until all K tasks arrive. The two LSP tests that pinned `AnalysesInFlightMax == 1` now allow independent requests to overlap.

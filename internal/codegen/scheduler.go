@@ -192,14 +192,25 @@ func (m *Module) runWalk(dirs []string, work walkWork) {
 }
 
 // planWalk plans roots under a task's entry, and starts typing the plan's
-// external closure. When the module cannot load, the plan is the roots alone,
-// in input order: each one's analysis then reports the error, as it always has.
+// external closure. Its prologue is every step the walk's tasks need — the
+// merger validation too when a root is a gsx package — so no task's own
+// prologue has work left: a task running it would wait, as a mutation, for
+// every task already running. When the prologue fails, the plan is the roots
+// alone, in input order: each one's analysis then reports the error, as it
+// always has.
 func (m *Module) planWalk(roots []string) *shippingPlan {
-	p := prologueRefresh
-	if m.opts.Bundle == nil && !m.opts.SourceOnly {
-		p |= prologueExternal
-	}
-	exit, err := m.enterTask(steps(p))
+	exit, err := m.enterTask(func() prologue {
+		p := prologueRefresh
+		if m.opts.Bundle == nil && !m.opts.SourceOnly {
+			p |= prologueExternal
+		}
+		for _, dir := range roots {
+			if m.isGsxPackage(dir) {
+				return p | prologueMergers
+			}
+		}
+		return p
+	})
 	if err != nil {
 		return rootsOnlyPlan(roots, m.work.invalidations.Load())
 	}

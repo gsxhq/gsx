@@ -46,12 +46,15 @@ func workCounters(c IndexCounters) IndexCounters {
 // that ran fewer would time out — and the walk does exactly the work it does
 // at one worker, every package planned and none analyzed inline. The fixture
 // is run at S = K packages under a page that imports them all, and at 2S.
+//
+// Neither the test nor its subtests are parallel: the rendezvous holds K
+// tokens of the process-wide pool until all K tasks arrive, so it must run
+// while no other test holds any. Go runs a package's sequential top-level
+// tests before resuming the parallel ones, so this one runs alone.
 func TestAnalysisSchedulerRendezvous(t *testing.T) {
-	t.Parallel()
 	const k = 4
 	for _, size := range []int{k, 2 * k} {
 		t.Run(fmt.Sprintf("packages=%d", size), func(t *testing.T) {
-			t.Parallel()
 			root, dirs, page := schedulerFixture(t, fmt.Sprintf("gsxsched%d", size), size)
 			walkDirs := append(append([]string(nil), dirs...), page)
 			run := func(workers int, hook func(string)) IndexCounters {
