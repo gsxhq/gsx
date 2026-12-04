@@ -15,20 +15,14 @@ import (
 // survives its own errors — navigation publishes whatever resolved.
 type goPackageAnalysis struct {
 	pkg *types.Package
-	// info is populated only for the symbol-graph caller (GoPackageIndex): the
-	// importer path re-checks Go-only intermediaries on the generate/watch hot
-	// path and has no consumer for the maps, so it pays neither their heap nor
-	// the checker's recording cost. A cached analysis that was never checked
-	// with info (checkedWithInfo false) is re-checked in place when the graph
-	// later needs it.
-	//
-	// info is DROPPED once index is built: the identity index is everything the
-	// graph reads, and Defs+Uses over a whole package is the larger allocation
-	// by far. checkedWithInfo — not a nil info — is therefore the cache-hit
-	// predicate; it holds the invariant "info != nil || index != nil".
-	info            *types.Info
-	checkedWithInfo bool
-	files           []companionGoFile
+	// info holds the identifier maps the symbol graph indexes (Defs and Uses),
+	// recorded by every check when the Module indexes Go packages
+	// (Options.IndexGoPackages): the package importers bind to is then the one
+	// the graph indexes, checked once. info is DROPPED once index is built, since
+	// the index holds every object it needs and Defs+Uses over a whole package
+	// is the larger allocation by far.
+	info  *types.Info
+	files []companionGoFile
 	// typeErrs and sourceErr are the check's own verdict, retained so a cached
 	// analysis answers a soundness-demanding caller (shippingGoPackageWith)
 	// exactly as the original check did instead of silently promoting a broken
@@ -41,20 +35,20 @@ type goPackageAnalysis struct {
 
 // goPackageAnalysisWith type-checks one Go-only main-module package inside the
 // shipping declaration universe — retained cmd/go syntax + moduleImporter, no
-// packages.Load. withInfo asks for the types.Info the symbol graph indexes;
-// the importer path leaves it off (see goPackageAnalysis.info), and an analysis
-// cached by that path is re-checked when a later withInfo caller needs the maps.
+// packages.Load — recording the maps the symbol graph indexes
+// (goPackageAnalysis.info) when the Module indexes Go packages, and caches it
+// for every later caller.
 // Unlike shippingGoPackageWith's importer contract, the analysis is retained
 // even when the package has type errors or an import failed (navigation wants
 // whatever resolved); callers that need a sound *types.Package check typeErrs
 // and sourceErr.
-func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter, withInfo bool) (*goPackageAnalysis, error) {
+func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPackageAnalysis, error) {
 	dir = filepath.Clean(dir)
 	m.mu.Lock()
 	cached := m.goPkgAnalyses[dir]
 	gsxSource := m.sourceGsxDirs[dir]
 	m.mu.Unlock()
-	if cached != nil && (!withInfo || cached.checkedWithInfo) {
+	if cached != nil {
 		return cached, nil
 	}
 	if gsxSource {
@@ -95,12 +89,12 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter, withInfo 
 	// semantic package publication remains gated on the successful check in
 	// shippingGoPackageWith.
 	m.recordImports(dir, importPaths)
-	a := &goPackageAnalysis{files: files, checkedWithInfo: withInfo}
-	if withInfo {
-		// Exactly the two maps the symbol graph reads through
-		// sourceintel.BuildIndex: Defs and Uses carry every identifier occurrence.
-		// Types would only add Expression occurrences, which the graph drops and
-		// which exist for hover on .go buffers — a spec non-goal, gopls owns it.
+	// Exactly the two maps the symbol graph reads through sourceintel.BuildIndex:
+	// Defs and Uses carry every identifier occurrence. Types would only add
+	// Expression occurrences, which the graph drops and which exist for hover on
+	// .go buffers — a spec non-goal, gopls owns it.
+	a := &goPackageAnalysis{files: files}
+	if m.opts.IndexGoPackages {
 		a.info = &types.Info{
 			Defs: map[*goast.Ident]types.Object{},
 			Uses: map[*goast.Ident]types.Object{},
@@ -148,8 +142,6 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter, withInfo 
 	if m.goPkgAnalyses == nil {
 		m.goPkgAnalyses = map[string]*goPackageAnalysis{}
 	}
-	// Replaces an info-less entry checked earlier by the importer path; both were
-	// built from the same retained sources, so the richer one wins.
 	m.goPkgAnalyses[dir] = a
 	m.mu.Unlock()
 	return a, nil
@@ -177,6 +169,9 @@ func (m *Module) GoPackageIndex(dir string) (*sourceintel.Index, *types.Package,
 // goPackageIndexAnalysis is GoPackageIndex returning the cached analysis that
 // owns the index, so PackageShard can cache its shard beside it.
 func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) {
+	if !m.opts.IndexGoPackages {
+		return nil, fmt.Errorf("codegen: Go package index of %s: the Module was not opened with IndexGoPackages", dir)
+	}
 	m.analysisMu.Lock()
 	defer m.analysisMu.Unlock()
 	m.maybeRebuildFset()
@@ -185,7 +180,7 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 	if err != nil {
 		return nil, err
 	}
-	a, err := m.goPackageAnalysisWith(dir, newModuleImporter(m, ext), true)
+	a, err := m.goPackageAnalysisWith(dir, newModuleImporter(m, ext))
 	if err != nil {
 		return nil, err
 	}
@@ -212,8 +207,7 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 	// The index is the graph's only consumer of these maps, and it holds direct
 	// references to every object it needs: retaining Defs+Uses as well would
 	// keep a second, larger copy of the package's identifier table alive for the
-	// life of the Module. checkedWithInfo keeps the cache honest about why info
-	// is nil, so a later withInfo caller is not made to re-check this package.
+	// life of the Module.
 	a.info = nil
 	m.mu.Unlock()
 	return a, nil

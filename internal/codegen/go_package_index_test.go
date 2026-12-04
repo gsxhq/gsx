@@ -33,7 +33,7 @@ func writeReverseDepModule(t *testing.T) string {
 
 func TestReverseDependencyGoPackageIndex(t *testing.T) {
 	root := writeReverseDepModule(t)
-	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/rd", FilterPkgs: []string{StdImportPath}})
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/rd", FilterPkgs: []string{StdImportPath}, IndexGoPackages: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,8 +257,8 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if utilAnalysis.sourceErr != nil {
 			t.Fatalf("util inherited an unrelated package's import failure: %v", utilAnalysis.sourceErr)
 		}
-		if utilAnalysis.info != nil || utilAnalysis.checkedWithInfo {
-			t.Fatal("the importer path retained a types.Info nothing consumes")
+		if utilAnalysis.info == nil {
+			t.Fatal("the importer path checked util without the identifier maps the graph indexes")
 		}
 		if _, err := m.typesPackage(utilDir); err != nil {
 			t.Fatalf("util is not importable after an unrelated failure: %v", err)
@@ -276,12 +276,9 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if cmdAnalysis == nil || cmdAnalysis.sourceErr != nil || len(cmdAnalysis.typeErrs) != 0 {
 			t.Fatalf("cmd did not recover: %+v", cmdAnalysis)
 		}
-		// The graph path checked WITH info; the maps themselves are released as
-		// soon as the index that consumes them exists, so what must survive is the
-		// record that this analysis is graph-ready (info != nil || index != nil).
-		if !cmdAnalysis.checkedWithInfo {
-			t.Fatal("the symbol-graph path did not check with a types.Info")
-		}
+		// The maps are released as soon as the index that consumes them exists, so
+		// what must survive is that this analysis is graph-ready
+		// (info != nil || index != nil).
 		if cmdAnalysis.info != nil && cmdAnalysis.index != nil {
 			t.Fatal("the types.Info was retained after its index was built")
 		}
@@ -290,22 +287,30 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("info-less analysis is rechecked for the graph", func(t *testing.T) {
-		// util was last checked through the importer path, so its cached analysis
-		// has no Info; asking for its index must re-check it rather than index nil.
+	t.Run("the graph indexes the package importers bind to", func(t *testing.T) {
+		// util was last checked through the importer path. Its index must reuse
+		// that analysis rather than check util a second time into a second
+		// *types.Package: one package per import path is what importers bound to.
 		m.mu.Lock()
 		cached := m.goPkgAnalyses[utilDir]
 		m.mu.Unlock()
-		if cached == nil || cached.checkedWithInfo {
-			t.Fatalf("precondition: util should hold an info-less analysis, got %+v", cached)
+		if cached == nil || cached.index != nil {
+			t.Fatalf("precondition: util should hold an unindexed importer-path analysis, got %+v", cached)
+		}
+		imported, err := m.typesPackage(utilDir)
+		if err != nil {
+			t.Fatal(err)
 		}
 		before := m.goPackageAnalysisCount()
 		index, pkg, err := m.GoPackageIndex(utilDir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m.goPackageAnalysisCount() != before+1 {
-			t.Fatalf("info-less analysis was reused, count %d → %d", before, m.goPackageAnalysisCount())
+		if m.goPackageAnalysisCount() != before {
+			t.Fatalf("indexing util re-checked it, count %d → %d", before, m.goPackageAnalysisCount())
+		}
+		if pkg != imported || pkg != cached.pkg {
+			t.Fatal("the graph indexed a different *types.Package than importers bind to")
 		}
 		utilSrc := "package util\n\nfunc U() {}\n"
 		occurrence, ok := index.At(filepath.Join(utilDir, "util.go"), strings.Index(utilSrc, "U()"))
@@ -316,9 +321,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if string(key) != "example.com/rd/util U" {
 			t.Fatalf("U key = %q", key)
 		}
-		// …and the analysis whose info was released once the index existed is a
-		// cache HIT, not a re-check: a dropped types.Info must not read as "never
-		// had one".
+		// …and a second call is a cache hit on the index.
 		after := m.goPackageAnalysisCount()
 		again, _, err := m.GoPackageIndex(utilDir)
 		if err != nil {
@@ -337,7 +340,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 // author .gsx; and the declaring package's index alone holds the .gsx span.
 func TestDefinitionTargetedPackages(t *testing.T) {
 	root := writeReverseDepModule(t)
-	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/rd", FilterPkgs: []string{StdImportPath}})
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/rd", FilterPkgs: []string{StdImportPath}, IndexGoPackages: true})
 	if err != nil {
 		t.Fatal(err)
 	}

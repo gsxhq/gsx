@@ -216,6 +216,9 @@ func (a lspAnalyzer) module(root, modPath string, merged config) (*codegen.Modul
 		ClassMerger: merged.classMerger,
 		URLPresets:  merged.urlPresets,
 		Lint:        merged.lint,
+		// The symbol graph indexes Go-only packages: record their identifier
+		// maps on their one check.
+		IndexGoPackages: true,
 		// Decision 2 of the lazy-world design: the editor reads the graph
 		// cache generate fills.
 		MetadataGraph: moduleMetadataGraphSource(),

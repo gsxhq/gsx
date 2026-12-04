@@ -62,6 +62,13 @@ type Options struct {
 	// universe. It is reserved for Bundle-backed virtual generation where no
 	// host filesystem source may participate.
 	SourceOnly bool
+	// IndexGoPackages makes every check of a Go-only main-module package record
+	// the identifier maps the symbol graph indexes, so GoPackageIndex (and a
+	// Go-only PackageShard) indexes the very package importers bound to, checked
+	// once. The language server sets it. Without it no maps are recorded — the
+	// generate and watch paths never index, and a long-lived Module would hold
+	// them for nothing — and GoPackageIndex refuses.
+	IndexGoPackages bool
 	// FilterPkgs is the module-wide filter set: it is both loaded into the
 	// external importer AND harvested into the default filter table.
 	FilterPkgs []string
