@@ -959,7 +959,14 @@ func (m *Module) finishShipping(dir string, s *slot[*types.Package], pkg *types.
 // GoPackageIndex reads: goPackageAnalysisWith retains a package that failed to
 // check, this publishes one only when it did not.
 func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter, claim *slot[*types.Package]) (pkg *types.Package, err error) {
-	defer func() { m.finishShipping(dir, claim, pkg, err, err == nil) }()
+	defer func() {
+		panicked := recover()
+		finishErr, keep := claimOutcome(err, panicked, true)
+		m.finishShipping(dir, claim, pkg, finishErr, keep)
+		if panicked != nil {
+			panic(panicked)
+		}
+	}()
 	a, err := m.goPackageAnalysisWith(dir, mi)
 	if err != nil {
 		return nil, err
@@ -1145,8 +1152,13 @@ func sortedGsxFilePaths(gsxFiles map[string]*gsxast.File) []string {
 func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose, claim *slot[*types.Package]) (_ *analyzed, err error) {
 	if claim != nil {
 		defer func() {
+			panicked := recover()
 			if claim != nil {
-				m.finishShipping(dir, claim, nil, err, false)
+				finishErr, _ := claimOutcome(err, panicked, false)
+				m.finishShipping(dir, claim, nil, finishErr, false)
+			}
+			if panicked != nil {
+				panic(panicked)
 			}
 		}()
 	}
@@ -1995,7 +2007,10 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 			// prev until this one is kept.
 			claim = claimReplacingLocked(&m.parseCache, path, w)
 		default:
-			waitLocked(&m.mu, &s.slotHeader, w)
+			if !waitLocked(&m.mu, &s.slotHeader, w) {
+				m.mu.Unlock()
+				panic("codegen: a parse waited on itself")
+			}
 			if answers(s.value) && s.err != nil {
 				m.mu.Unlock()
 				return nil, nil, s.err

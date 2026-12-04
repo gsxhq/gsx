@@ -109,10 +109,15 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 		return nil, fmt.Errorf("import cycle through %s", dir)
 	}
 	defer func() {
+		panicked := recover()
 		if claim != nil {
+			finishErr, _ := claimOutcome(err, panicked, false)
 			m.mu.Lock()
-			finishLocked(&m.targetDeclTypes, dir, claim, nil, err, false)
+			finishLocked(&m.targetDeclTypes, dir, claim, nil, finishErr, false)
 			m.mu.Unlock()
+		}
+		if panicked != nil {
+			panic(panicked)
 		}
 	}()
 

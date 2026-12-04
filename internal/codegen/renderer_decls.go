@@ -89,10 +89,15 @@ func (r *sourceDeclResolver) packageForDir(dir string) (_ *types.Package, err er
 		return nil, fmt.Errorf("import cycle through %s", dir)
 	}
 	defer func() {
+		panicked := recover()
 		if claim != nil {
+			finishErr, _ := claimOutcome(err, panicked, false)
 			r.m.mu.Lock()
-			finishLocked(r.table, dir, claim, nil, err, false)
+			finishLocked(r.table, dir, claim, nil, finishErr, false)
 			r.m.mu.Unlock()
+		}
+		if panicked != nil {
+			panic(panicked)
 		}
 	}()
 

@@ -227,6 +227,17 @@ const cellKey = ""
 // waiters are released; the panic itself propagates to the claiming caller.
 var errComputationAbandoned = errors.New("codegen: memoized computation abandoned")
 
+// claimOutcome is a claim's finish verdict from its deferred finish: the
+// error to hand its waiters and whether to keep the result. A computation that
+// panicked (panicked != nil) is abandoned, never kept, whatever its named
+// results hold; the caller re-panics after finishing.
+func claimOutcome(err error, panicked any, keepOnSuccess bool) (error, bool) {
+	if panicked != nil {
+		return errComputationAbandoned, false
+	}
+	return err, keepOnSuccess && err == nil
+}
+
 // onceLocked returns key's kept result in *table, or computes it once: w
 // claims the slot and runs compute without mu. keep decides whether the result
 // is published; a result that is not is handed to the computation's waiters
@@ -241,7 +252,7 @@ func onceLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, w *walk,
 		return s.value, s.err
 	case joinCycle:
 		var zero V
-		return zero, fmt.Errorf("codegen: %q waits on itself", key)
+		return zero, fmt.Errorf("codegen: a memoized computation (key %q) waits on itself", key)
 	}
 	return runClaimedLocked(mu, table, key, s, compute, keep)
 }

@@ -1452,10 +1452,10 @@ func (m *Module) retainedPackage(dir string, w *walk) (res *PackageResult, shell
 // by src, WITHOUT recording the result: pkgResults is never written, the
 // analysis never claims dir's pkgTypes slot, and the targetDeclProvenance entry
 // analyze writes for dir is snapshotted and restored afterward. Dependency
-// packages analyzed (and cached) along the way use their real sources — that warmth is shared and desirable. Serialized
-// under analysisMu like Package/Generate. Source-level breakage returns a
-// diagnostics-only PackageResult (nil Info/Types), mirroring Package's shell
-// semantics.
+// packages analyzed (and cached) along the way use their real sources — that
+// warmth is shared and desirable. Serialized under analysisMu like
+// Package/Generate. Source-level breakage returns a diagnostics-only
+// PackageResult (nil Info/Types), mirroring Package's shell semantics.
 //
 // Cache-write audit (analyze's full body, module_importer.go:1032+, and every
 // function it calls with the analyzed dir): the ONLY module caches keyed by dir

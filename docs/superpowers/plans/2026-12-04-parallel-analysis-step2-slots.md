@@ -6,8 +6,9 @@ Spec: `docs/superpowers/specs/2026-12-04-parallel-analysis-design.md`, section 7
 
 1. **Per-package errors are accepted and pinned.** The walk-wide error latch goes away. In failing cases this changes diagnostics:
    - a clean sibling of a failing import is cached instead of poisoned;
-   - a target-only or configured-only failure loses one `could not import` line;
-   - a cached Go analysis carries its own import's error.
+   - after a target-only failure, each clean sibling imported later loses its `could not import` line and its `component target could not be resolved` line (a configured-only failure's text is unchanged: the configured resolver's errors never reached the latch);
+   - a cached Go analysis carries its own import's error;
+   - with two failing siblings, each `could not import` line carries that sibling's own error, not the first one's.
 
    Clean modules stay byte-identical. Each change is pinned by a fixture row.
 2. **The Go double check is fixed first, in its own PR.** The `withInfo` re-check publishes a second `*types.Package` for a Go-only package, which breaks invariant 4.4 #1.

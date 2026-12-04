@@ -71,9 +71,14 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (a *goPac
 		return nil, &importCycleError{dir: dir}
 	}
 	defer func() {
+		panicked := recover()
+		finishErr, keep := claimOutcome(err, panicked, true)
 		m.mu.Lock()
-		finishLocked(&m.goPkgAnalyses, dir, claim, a, err, err == nil)
+		finishLocked(&m.goPkgAnalyses, dir, claim, a, finishErr, keep)
 		m.mu.Unlock()
+		if panicked != nil {
+			panic(panicked)
+		}
 	}()
 	mi = mi.child() // this check's own error frame
 	defer m.enterAnalysis(mi.walk)()
