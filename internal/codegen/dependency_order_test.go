@@ -28,9 +28,7 @@ func TestCachedPackageKeptAcrossEntryPoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	cached := func() (decl, holder *types.Package) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		return m.pkgTypes[dirDecl], m.pkgTypes[dirHolder]
+		return m.shippingTypes(dirDecl), m.shippingTypes(dirHolder)
 	}
 
 	if _, err := m.Package(dirHolder); err != nil {

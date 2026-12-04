@@ -674,6 +674,19 @@ func TestReferencesCounterGates(t *testing.T) {
 			s.open("kit.gsx", navKit+"\n")
 			fromGo(s)
 		})
+		measure("syntax error in an unrelated gsx package", func(s *navSession) {
+			s.open("extra0.gsx", nav.files["extra0.gsx"]+"\ncomponent Broken( {\n")
+			fromGo(s)
+		})
+		measure("undo of the syntax error", func(s *navSession) {
+			s.open("extra0.gsx", nav.files["extra0.gsx"]+"\n")
+			fromGo(s)
+		})
+		// Analysis is serial (parallel analysis, step 2): one walk at a time,
+		// however its dependency analyses nest.
+		if got := nav.counters(t).AnalysesInFlightMax; got != 1 {
+			t.Fatalf("AnalysesInFlightMax = %d, want 1", got)
+		}
 		return steps
 	}
 
@@ -702,6 +715,12 @@ func TestReferencesCounterGates(t *testing.T) {
 		// deep and cmd: all five are re-analyzed (components by didOpen) and
 		// re-keyed. Only the edited file is re-parsed.
 		{"edit in the declaring package", codegen.IndexCounters{PackageAnalyses: 4, GoPackageAnalyses: 1, ShardBuilds: 5, ImportGraphBuilds: 1, GSXParses: 1}},
+		// A failed parse is never cached, so each consumer in the request parses
+		// the broken file again; the package is never analyzed.
+		{"syntax error in an unrelated gsx package", codegen.IndexCounters{ImportGraphBuilds: 1, GSXParses: 3}},
+		// …but it does not replace the last good parse: undoing the edit restores
+		// bytes the cache still holds, so nothing is parsed.
+		{"undo of the syntax error", codegen.IndexCounters{PackageAnalyses: 1, ImportGraphBuilds: 1}},
 	}
 	if !slices.Equal(small, want) {
 		t.Fatalf("counters at N:\n got %+v\nwant %+v", small, want)

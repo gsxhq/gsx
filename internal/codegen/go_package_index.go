@@ -5,6 +5,7 @@ import (
 	goast "go/ast"
 	"go/types"
 	"path/filepath"
+	"sync"
 
 	"github.com/gsxhq/gsx/internal/sourceintel"
 )
@@ -20,7 +21,7 @@ type goPackageAnalysis struct {
 	// (Options.IndexGoPackages): the package importers bind to is then the one
 	// the graph indexes, checked once. info is DROPPED once index is built, since
 	// the index holds every object it needs and Defs+Uses over a whole package
-	// is the larger allocation by far.
+	// is the larger allocation by far. Guarded by indexMu once published.
 	info  *types.Info
 	files []companionGoFile
 	// typeErrs and sourceErr are the check's own verdict, retained so a cached
@@ -29,29 +30,31 @@ type goPackageAnalysis struct {
 	// package to an importable one on the second call.
 	typeErrs  []types.Error
 	sourceErr error
-	index     *sourceintel.Index       // built lazily by GoPackageIndex
-	shard     *sourceintel.SymbolGraph // built lazily by PackageShard; guarded by Module.shardMu
+	// index is built lazily by GoPackageIndex, under indexMu so concurrent
+	// callers build it once; a failed build is retried by the next caller.
+	indexMu sync.Mutex
+	index   *sourceintel.Index
+	shard   *sourceintel.SymbolGraph // built lazily by PackageShard; guarded by Module.shardMu
 }
 
 // goPackageAnalysisWith type-checks one Go-only main-module package inside the
 // shipping declaration universe — retained cmd/go syntax + moduleImporter, no
 // packages.Load — recording the maps the symbol graph indexes
 // (goPackageAnalysis.info) when the Module indexes Go packages, and caches it
-// for every later caller.
+// for every later caller in dir's goPkgAnalyses slot.
 // Unlike shippingGoPackageWith's importer contract, the analysis is retained
 // even when the package has type errors or an import failed (navigation wants
 // whatever resolved); callers that need a sound *types.Package check typeErrs
-// and sourceErr.
-func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPackageAnalysis, error) {
+// and sourceErr. A cycle or a hard error is not retained.
+func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (a *goPackageAnalysis, err error) {
 	dir = filepath.Clean(dir)
 	m.mu.Lock()
-	cached := m.goPkgAnalyses[dir]
-	gsxSource := m.sourceGsxDirs[dir]
-	m.mu.Unlock()
-	if cached != nil {
+	if cached, ok := m.goPkgAnalyses.filled(dir); ok {
+		m.mu.Unlock()
 		return cached, nil
 	}
-	if gsxSource {
+	if m.sourceGsxDirs[dir] {
+		m.mu.Unlock()
 		// The exported entry point (GoPackageIndex) accepts any dir. A gsx package
 		// must never be reconstructed from companionGoSources: with no gsxFiles to
 		// pair against, its own generated .x.go output would enter as ordinary
@@ -59,8 +62,28 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPacka
 		// Checked here, once, for every caller.
 		return nil, fmt.Errorf("codegen: %s is a gsx package; use Package for its symbol index", dir)
 	}
-	mi.seen[dir] = true
-	defer delete(mi.seen, dir)
+	claim, joined := joinLocked(&m.mu, &m.goPkgAnalyses, dir, mi.walk)
+	m.mu.Unlock()
+	switch joined {
+	case joinFilled, joinWaited:
+		return claim.value, claim.err
+	case joinCycle:
+		return nil, &importCycleError{dir: dir}
+	}
+	defer func() {
+		panicked := recover()
+		finishErr, keep := claimOutcome(err, panicked, true)
+		m.mu.Lock()
+		finishLocked(&m.goPkgAnalyses, dir, claim, a, finishErr, keep)
+		m.mu.Unlock()
+		if panicked != nil {
+			panic(panicked)
+		}
+	}()
+	mi = mi.child() // this check's own error frame
+	defer m.enterAnalysis(mi.walk)()
+	mi.walk.shipStack[dir] = true
+	defer delete(mi.walk.shipStack, dir)
 	sourcePackage, found, ready := m.targetSourcePackage(dir)
 	if !ready || !found {
 		return nil, fmt.Errorf("codegen: shipping source inventory has no Go-only package for %s", dir)
@@ -93,7 +116,7 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPacka
 	// Defs and Uses carry every identifier occurrence. Types would only add
 	// Expression occurrences, which the graph drops and which exist for hover on
 	// .go buffers — a spec non-goal, gopls owns it.
-	a := &goPackageAnalysis{files: files}
+	a = &goPackageAnalysis{files: files}
 	if m.opts.IndexGoPackages {
 		a.info = &types.Info{
 			Defs: map[*goast.Ident]types.Object{},
@@ -111,39 +134,18 @@ func (m *Module) goPackageAnalysisWith(dir string, mi *moduleImporter) (*goPacka
 		},
 	}
 	a.pkg = types.NewPackage(sourcePackage.pkgPath, sourcePackage.name)
-	// mi is shared with everything else the current walk imports, and it LATCHES
-	// the first source error it sees (moduleImporter.Import). So a non-nil
-	// sourceErr on entry belongs to some earlier package, and this check cannot
-	// have contributed to it; attributing it here would cache a poisoned
-	// analysis that no invalidation edge of THIS package can ever clear. Only an
-	// error that appears across this check is ours. (The errors are compared to
-	// nil, never to each other: sourceDiagnosticsError is uncomparable.)
-	//
-	// The converse — our own import failing while the latch already holds someone
-	// else's error, so sourceErr stays unattributed — is caught by typeErrs: a
-	// failed import makes the checker report "could not import …" here, and
-	// shippingGoPackageWith refuses to publish a package with type errors.
-	sourceErrLatched := mi.sourceErr != nil
 	_ = types.NewChecker(&config, m.fset, a.pkg, a.info).Files(asts)
 	m.mu.Lock()
 	m.goPackageAnalyses++
 	m.mu.Unlock()
-	if !sourceErrLatched {
-		a.sourceErr = mi.sourceErr
-	}
+	// mi is this check's own frame: its source error is this package's imports'.
+	a.sourceErr = mi.sourceErr
 	if mi.cycleErr != nil {
 		// A cycle is a property of the importer stack that discovered it, not of
 		// this package's source, so it is reported without caching a partial
 		// analysis the next (differently rooted) check would disagree with.
 		return nil, mi.cycleErr
 	}
-
-	m.mu.Lock()
-	if m.goPkgAnalyses == nil {
-		m.goPkgAnalyses = map[string]*goPackageAnalysis{}
-	}
-	m.goPkgAnalyses[dir] = a
-	m.mu.Unlock()
 	return a, nil
 }
 
@@ -180,14 +182,15 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 	if err != nil {
 		return nil, err
 	}
-	a, err := m.goPackageAnalysisWith(dir, newModuleImporter(m, ext))
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.goPackageAnalysisWith(dir, mi)
 	if err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	index := a.index
-	m.mu.Unlock()
-	if index != nil {
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	if a.index != nil {
 		return a, nil
 	}
 	var mapped []sourceintel.MappedFile
@@ -201,15 +204,12 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 		}
 		mapped = append(mapped, mappedFile)
 	}
-	index = sourceintel.BuildIndex(a.info, mapped)
-	m.mu.Lock()
-	a.index = index
+	a.index = sourceintel.BuildIndex(a.info, mapped)
 	// The index is the graph's only consumer of these maps, and it holds direct
 	// references to every object it needs: retaining Defs+Uses as well would
 	// keep a second, larger copy of the package's identifier table alive for the
 	// life of the Module.
 	a.info = nil
-	m.mu.Unlock()
 	return a, nil
 }
 

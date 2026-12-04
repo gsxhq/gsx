@@ -77,11 +77,11 @@ func TestAffectedLockedOwnsWholeConfiguredSourceInvalidation(t *testing.T) {
 		imports:              map[string][]string{},
 		targetImports:        map[string][]string{},
 		sourceDeclImports:    map[string][]string{},
-		pkgTypes:             map[string]*types.Package{goOnly: nil},
-		targetDeclTypes:      map[string]*types.Package{},
-		configuredDeclTypes:  map[string]*types.Package{},
-		pkgResults:           map[string]*PackageResult{},
-		dirFuncTbls:          map[string]funcTables{},
+		pkgTypes:             slotTable[*types.Package]{goOnly: filledSlot[*types.Package](nil)},
+		targetDeclTypes:      slotTable[*types.Package]{},
+		configuredDeclTypes:  slotTable[*types.Package]{},
+		pkgResults:           slotTable[*PackageResult]{},
+		dirFuncTbls:          slotTable[funcTables]{},
 	}
 
 	scope := m.affectedLocked([]string{seed})

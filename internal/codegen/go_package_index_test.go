@@ -212,9 +212,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 
 	t.Run("go edit invalidates its own analysis", func(t *testing.T) {
 		before := m.goPackageAnalysisCount()
-		m.mu.Lock()
-		previous := m.goPkgAnalyses[dirs[0]]
-		m.mu.Unlock()
+		previous := m.goAnalysis(dirs[0])
 		if previous == nil {
 			t.Fatal("cmd has no cached analysis to invalidate")
 		}
@@ -222,9 +220,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if _, _, err := m.GoPackageIndex(dirs[0]); err != nil {
 			t.Fatal(err)
 		}
-		m.mu.Lock()
-		current := m.goPkgAnalyses[dirs[0]]
-		m.mu.Unlock()
+		current := m.goAnalysis(dirs[0])
 		// A .go override also reloads the cold source inventory, which resets every
 		// analysis, so the counter can advance by more than one; what this pins is
 		// that cmd's OWN analysis was redone rather than served from the cache.
@@ -248,9 +244,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if _, _, err := m.GoPackageIndex(dirs[0]); err != nil {
 			t.Fatal(err)
 		}
-		m.mu.Lock()
-		utilAnalysis := m.goPkgAnalyses[utilDir]
-		m.mu.Unlock()
+		utilAnalysis := m.goAnalysis(utilDir)
 		if utilAnalysis == nil {
 			t.Fatal("util was not analyzed during cmd's walk")
 		}
@@ -270,9 +264,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		if _, _, err := m.GoPackageIndex(dirs[0]); err != nil {
 			t.Fatal(err)
 		}
-		m.mu.Lock()
-		cmdAnalysis := m.goPkgAnalyses[dirs[0]]
-		m.mu.Unlock()
+		cmdAnalysis := m.goAnalysis(dirs[0])
 		if cmdAnalysis == nil || cmdAnalysis.sourceErr != nil || len(cmdAnalysis.typeErrs) != 0 {
 			t.Fatalf("cmd did not recover: %+v", cmdAnalysis)
 		}
@@ -291,9 +283,7 @@ func TestReverseDependencyGoPackageIndex(t *testing.T) {
 		// util was last checked through the importer path. Its index must reuse
 		// that analysis rather than check util a second time into a second
 		// *types.Package: one package per import path is what importers bound to.
-		m.mu.Lock()
-		cached := m.goPkgAnalyses[utilDir]
-		m.mu.Unlock()
+		cached := m.goAnalysis(utilDir)
 		if cached == nil || cached.index != nil {
 			t.Fatalf("precondition: util should hold an unindexed importer-path analysis, got %+v", cached)
 		}

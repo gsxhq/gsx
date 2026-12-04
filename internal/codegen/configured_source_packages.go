@@ -25,6 +25,7 @@ func (m *Module) configuredSourcePackages(requests []configuredPackageRequest) (
 		return nil, nil, err
 	}
 	resolver := newConfiguredSourceDeclResolver(m, external)
+	defer resolver.walk.done()
 	for _, request := range requests {
 		if request.path == "" {
 			return nil, nil, &ConfiguredPackageError{Where: request.where, Path: request.path, Reason: "has an empty package path"}

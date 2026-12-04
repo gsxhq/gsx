@@ -289,6 +289,10 @@ func measureLSPCounterGates(t *testing.T, preset string) lspGateMeasure {
 		// go.work or config change): evicting the warm Module folds its work
 		// into the totals instead of dropping it.
 		final := analyzer.Stats()
+		// Analysis is serial (parallel analysis, step 2): one walk at a time.
+		if got := final["AnalysesInFlightMax"]; got != 1 {
+			t.Fatalf("AnalysesInFlightMax = %d, want 1", got)
+		}
 		_, live := analyzer.mods.snapshot()
 		roots := map[string]bool{}
 		for root := range live {

@@ -14,20 +14,40 @@ import (
 
 // componentTargetImporter resolves module-local GSX packages from current
 // exact-signature declaration skeletons and delegates every other import to the
-// already-warm external importer. loading is a per-analysis recursion stack;
-// completed packages live only in Module.targetDeclTypes.
+// already-warm external importer. loading is the recursion stack of one root
+// analysis, shared by its frames; completed packages live only in
+// Module.targetDeclTypes slots, claimed on the root analysis's walk.
+//
+// Like moduleImporter, it is one package's error frame: each declaration check
+// runs through its own child, so sourceErr is the first source error of that
+// package's own imports (parallel analysis spec, section 4.6).
 type componentTargetImporter struct {
 	module    *Module
 	external  types.Importer
 	loading   map[string]bool
+	walk      *walk
 	sourceErr error
 }
 
+// child returns a fresh frame sharing importer's recursion stack and walk.
+func (importer *componentTargetImporter) child() *componentTargetImporter {
+	return &componentTargetImporter{module: importer.module, external: importer.external, loading: importer.loading, walk: importer.walk}
+}
+
+// newComponentTargetImporter starts a target-universe walk of its own.
 func newComponentTargetImporter(module *Module, external types.Importer) *componentTargetImporter {
+	return newComponentTargetImporterOn(module, external, &walk{})
+}
+
+// newComponentTargetImporterOn roots a target-universe recursion stack on the
+// running analysis's walk w: its claims and waits must be the walk's own for
+// cycle detection across universes to see them.
+func newComponentTargetImporterOn(module *Module, external types.Importer, w *walk) *componentTargetImporter {
 	return &componentTargetImporter{
 		module:   module,
 		external: external,
 		loading:  map[string]bool{},
+		walk:     w,
 	}
 }
 
@@ -68,19 +88,42 @@ func typeErrorsAsSourceError(typeErrs []types.Error) error {
 	return sourceDiagnosticsError{diags: diagnostics}
 }
 
-func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetImporter) (*types.Package, error) {
+// targetDeclarationPackage joins dir's exact-declaration slot, keeping only a
+// successful check.
+func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetImporter) (_ *types.Package, err error) {
 	m.mu.Lock()
-	if pkg := m.targetDeclTypes[dir]; pkg != nil {
+	if pkg, ok := m.targetDeclTypes.filled(dir); ok {
 		m.mu.Unlock()
 		return pkg, nil
 	}
-	m.mu.Unlock()
-
 	if importer.loading[dir] {
+		m.mu.Unlock()
 		return nil, fmt.Errorf("import cycle through %s", dir)
 	}
+	claim, joined := joinLocked(&m.mu, &m.targetDeclTypes, dir, importer.walk)
+	m.mu.Unlock()
+	switch joined {
+	case joinFilled, joinWaited:
+		return claim.value, claim.err
+	case joinCycle:
+		return nil, fmt.Errorf("import cycle through %s", dir)
+	}
+	defer func() {
+		panicked := recover()
+		if claim != nil {
+			finishErr, _ := claimOutcome(err, panicked, false)
+			m.mu.Lock()
+			finishLocked(&m.targetDeclTypes, dir, claim, nil, finishErr, false)
+			m.mu.Unlock()
+		}
+		if panicked != nil {
+			panic(panicked)
+		}
+	}()
+
 	importer.loading[dir] = true
 	defer delete(importer.loading, dir)
+	importer = importer.child() // this declaration check's own error frame
 
 	parsed, err := m.parsePackageWithFset(dir, m.fset)
 	if err != nil {
@@ -200,13 +243,11 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 	}
 
 	m.mu.Lock()
-	if m.targetDeclTypes == nil {
-		m.targetDeclTypes = map[string]*types.Package{}
-	}
 	if m.targetDeclProvenance == nil {
 		m.targetDeclProvenance = componentTargetProvenanceCache{}
 	}
-	m.targetDeclTypes[dir] = pkg
+	finishLocked(&m.targetDeclTypes, dir, claim, pkg, nil, true)
+	claim = nil
 	m.targetDeclProvenance[dir] = provenance
 	m.mu.Unlock()
 	return pkg, nil

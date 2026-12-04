@@ -2187,7 +2187,7 @@ component Good() { <div/> }
 	if err != nil {
 		t.Fatal(err)
 	}
-	analyzed, err := module.analyze(dir, &moduleImporter{m: module, external: external, seen: map[string]bool{}}, analysisTypeOnly)
+	analyzed, err := module.analyze(dir, newModuleImporter(module, external), analysisTypeOnly, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

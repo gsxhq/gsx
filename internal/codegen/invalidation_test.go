@@ -435,8 +435,9 @@ func rendererTableIdentities(t *testing.T, m *Module, dir string) (base, localiz
 	key := pkgPath + "\x00" + strings.Join(dedupFilterPkgs(filterPkgs), "\x00")
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	base = reflect.ValueOf(m.rendererTbl).Pointer()
-	table, ok := m.dirFuncTbls[key]
+	rendererTbl, _ := m.rendererTbl.filled(cellKey)
+	base = reflect.ValueOf(rendererTbl).Pointer()
+	table, ok := m.dirFuncTbls.filled(key)
 	if !ok {
 		t.Fatalf("localized func table for %s not cached; keys=%v", dir, slices.Sorted(maps.Keys(m.dirFuncTbls)))
 	}
@@ -492,8 +493,9 @@ func Timestamptz(v pg.Timestamptz) gsx.Node {
 		t.Fatalf("initial Package diags = %v", beforeResult.Diags)
 	}
 	m.mu.Lock()
-	beforeDecl := m.rendererPkgs["example.com/app/renderers"]
-	declDone := m.rendererPkgsDone && m.rendererTblDone
+	beforePkgs, _ := m.rendererPkgs.filled(cellKey)
+	beforeDecl := beforePkgs.byPath["example.com/app/renderers"]
+	declDone := m.rendererPkgs.has(cellKey) && m.rendererTbl.has(cellKey)
 	m.mu.Unlock()
 	if beforeDecl == nil || !declDone {
 		t.Fatal("initial Package did not populate renderer declaration/table caches")
@@ -532,8 +534,9 @@ component Show(sample pg.Timestamptz) {
 		t.Fatal("unrelated override retained the stale consumer PackageResult")
 	}
 	m.mu.Lock()
-	afterUnrelatedDecl := m.rendererPkgs["example.com/app/renderers"]
-	declStillDone := m.rendererPkgsDone && m.rendererTblDone
+	afterUnrelatedPkgs, _ := m.rendererPkgs.filled(cellKey)
+	afterUnrelatedDecl := afterUnrelatedPkgs.byPath["example.com/app/renderers"]
+	declStillDone := m.rendererPkgs.has(cellKey) && m.rendererTbl.has(cellKey)
 	m.mu.Unlock()
 	if afterUnrelatedDecl != beforeDecl || !declStillDone {
 		t.Fatal("unrelated override cleared the renderer declaration/table cache")
@@ -562,7 +565,8 @@ component Show(sample pg.Timestamptz) {
 		t.Fatal("renderer override retained the stale consumer PackageResult")
 	}
 	m.mu.Lock()
-	afterRendererDecl := m.rendererPkgs["example.com/app/renderers"]
+	afterRendererPkgs, _ := m.rendererPkgs.filled(cellKey)
+	afterRendererDecl := afterRendererPkgs.byPath["example.com/app/renderers"]
 	m.mu.Unlock()
 	if afterRendererDecl == nil || afterRendererDecl == beforeDecl {
 		t.Fatal("renderer override did not rebuild the renderer declaration package")
@@ -628,7 +632,8 @@ func Timestamptz(v pg.Timestamptz) string { return v.Label }
 			t.Fatalf("consumer dependencies = %v, want authored model plus Go-only renderer %v", got, want)
 		}
 		m.mu.Lock()
-		local := m.rendererLocal["example.com/app/gorender"]
+		resolved, _ := m.rendererPkgs.filled(cellKey)
+		local := resolved.local["example.com/app/gorender"]
 		m.mu.Unlock()
 		if local {
 			t.Fatal("module-local Go-only renderer classified as local GSX")
@@ -778,8 +783,9 @@ func Timestamptz(v pg.Timestamptz) string { return v.Label }
 			t.Fatalf("consumer dependencies = %v, want authored model plus only winning renderer %v", got, want)
 		}
 		m.mu.Lock()
-		_, shadowedResolved := m.rendererLocal["example.com/app/shadowed"]
-		winnerResolved := m.rendererLocal["example.com/app/renderers"]
+		resolved, _ := m.rendererPkgs.filled(cellKey)
+		_, shadowedResolved := resolved.local["example.com/app/shadowed"]
+		winnerResolved := resolved.local["example.com/app/renderers"]
 		m.mu.Unlock()
 		if shadowedResolved || !winnerResolved {
 			t.Fatalf("rendererLocal shadowed=%t winner=%t, want false,true", shadowedResolved, winnerResolved)

@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"fmt"
 	goast "go/ast"
 	"go/importer"
 	goparser "go/parser"
@@ -617,6 +618,31 @@ func TestModuleImporterRejectsImportCycle(t *testing.T) {
 	}
 	writeFile(t, aDir, "a.gsx", "package a\n\nimport \"example.com/cycle/b\"\n\ncomponent A() {\n\t<div>{ b.B() }</div>\n}\n")
 	writeFile(t, bDir, "b.gsx", "package b\n\nimport \"example.com/cycle/a\"\n\ncomponent B() {\n\t<div>{ a.A() }</div>\n}\n")
+	// Per-package error frames (parallel analysis, spec section 4.6): a root
+	// that imports a failing package and then a clean one reports the failure,
+	// and the clean sibling is analyzed and cached on its own merits instead of
+	// inheriting the walk's first error.
+	writeFile(t, root, "c/c.gsx", "package c\n\ncomponent C() {\n\t<p>c</p>\n}\n")
+	writeFile(t, root, "d/d.gsx", "package d\n\ncomponent D() {\n\t<p>d</p>\n}\n")
+	writeFile(t, root, "bad/bad.gsx", "package bad\n\ncomponent Bad( {\n")
+	writeFile(t, root, "r/r.gsx", "package r\n\nimport (\n\t\"example.com/cycle/a\"\n\t\"example.com/cycle/c\"\n)\n\ncomponent R() {\n\t<div>{ a.A() }{ c.C() }</div>\n}\n")
+	writeFile(t, root, "s/s.gsx", "package s\n\nimport (\n\t\"example.com/cycle/bad\"\n\t\"example.com/cycle/d\"\n)\n\ncomponent S() {\n\t<div>{ bad.Bad() }{ d.D() }</div>\n}\n")
+	// A target-only failure: tbad's shipping check passes (its top-level var is
+	// not part of the shipping skeleton) but its exact declaration check fails.
+	// Its clean sibling tclean, imported after it, is resolved and cached in
+	// the target universe instead of inheriting tbad's error: one "could not
+	// import" line and one unresolved target per clean sibling are gone.
+	writeFile(t, root, "tbad/tbad.gsx", "package tbad\n\ncomponent Card(title string) {\n\t<p>{ title }</p>\n}\n\nvar _ int = \"s\"\n")
+	writeFile(t, root, "tclean/tclean.gsx", "package tclean\n\ncomponent Clean() {\n\t<p>clean</p>\n}\n")
+	writeFile(t, root, "tr/tr.gsx", "package tr\n\nimport (\n\t\"example.com/cycle/tbad\"\n\t\"example.com/cycle/tclean\"\n)\n\ncomponent TR() {\n\t<div><tbad.Card title=\"x\"/><tclean.Clean/></div>\n}\n")
+	// A Go-only package checked after a failing sibling carries its OWN
+	// import's error: g's cached analysis records bad's diagnostics, not a
+	// "could not import" type error.
+	writeFile(t, root, "g/g.go", "package g\n\nimport \"example.com/cycle/bad\"\n\nvar _ = bad.Bad\n\nfunc G() string { return \"g\" }\n")
+	writeFile(t, root, "u/u.gsx", "package u\n\nimport (\n\t\"example.com/cycle/bad\"\n\t\"example.com/cycle/g\"\n)\n\ncomponent U() {\n\t<div>{ bad.Bad() }{ g.G() }</div>\n}\n")
+	// A Go-only package whose check panics (its external import does, below)
+	// must leave no slot behind: a panicked claim is abandoned, never kept.
+	writeFile(t, root, "gp/gp.go", "package gp\n\nimport \"strings\"\n\nvar _ = strings.ToUpper\n")
 
 	m, err := Open(Options{ModuleRoot: root, ModulePath: "example.com/cycle", FilterPkgs: []string{StdImportPath}})
 	if err != nil {
@@ -626,9 +652,87 @@ func TestModuleImporterRejectsImportCycle(t *testing.T) {
 	if err == nil {
 		t.Fatal("typesPackage(a) expected import cycle error, got nil")
 	}
-	if !strings.Contains(err.Error(), "import cycle") {
-		t.Fatalf("expected 'import cycle' in error, got: %v", err)
+	if want := "import cycle through " + aDir; err.Error() != want {
+		t.Fatalf("typesPackage(a) error = %q, want %q", err, want)
 	}
+
+	cached := func(dir string) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, ok := m.pkgTypes[dir]
+		return ok
+	}
+	if _, err := m.typesPackage(filepath.Join(root, "r")); err == nil || err.Error() != "import cycle through "+aDir {
+		t.Fatalf("typesPackage(r) error = %v, want the cycle through a", err)
+	}
+	if !cached(filepath.Join(root, "c")) || cached(filepath.Join(root, "r")) || cached(aDir) {
+		t.Fatal("after r's walk: want c cached, and neither r nor a")
+	}
+	_, err = m.typesPackage(filepath.Join(root, "s"))
+	if diags, ok := diagnosticsFromSourceError(err); !ok || len(diags) == 0 || !strings.Contains(diags[0].Start.Filename, "bad.gsx") {
+		t.Fatalf("typesPackage(s) error = %v, want bad's source diagnostics", err)
+	}
+	if !cached(filepath.Join(root, "d")) || cached(filepath.Join(root, "s")) {
+		t.Fatal("after s's walk: want d cached and s not")
+	}
+
+	tbadDir, tcleanDir := filepath.Join(root, "tbad"), filepath.Join(root, "tclean")
+	if _, err := m.typesPackage(tbadDir); err != nil {
+		t.Fatalf("typesPackage(tbad) = %v; the fixture needs a shipping check that passes", err)
+	}
+	res, err := m.Package(filepath.Join(root, "tr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range res.Diags {
+		got = append(got, fmt.Sprintf("%s:%d:%d: %s", filepath.Base(d.Start.Filename), d.Start.Line, d.Start.Column, strings.ReplaceAll(d.Message, root, "$ROOT")))
+	}
+	want := []string{
+		`tr.gsx:4:2: could not import example.com/cycle/tbad (types error in $ROOT/tbad/tbad.gsx:7:13: cannot use "s" (untyped string constant) as int value in variable declaration)`,
+		`tr.gsx:9:8: component target could not be resolved`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Package(tr) diagnostics:\n got %q\nwant %q", got, want)
+	}
+	if m.targetTypes(tcleanDir) == nil || m.targetTypes(tbadDir) != nil {
+		t.Fatal("after tr's walk: want tclean's exact declarations cached and tbad's not")
+	}
+
+	if _, err := m.typesPackage(filepath.Join(root, "u")); err == nil {
+		t.Fatal("typesPackage(u) succeeded; want bad's source error")
+	}
+	_, err = m.typesPackage(filepath.Join(root, "g"))
+	if diags, ok := diagnosticsFromSourceError(err); !ok || len(diags) != 1 || filepath.Base(diags[0].Start.Filename) != "bad.gsx" || diags[0].Message != "unterminated params" {
+		t.Fatalf("typesPackage(g) error = %v, want bad's own parse diagnostic carried by g's cached analysis", err)
+	}
+
+	gpDir := filepath.Join(root, "gp")
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the panicking import did not panic")
+			}
+		}()
+		_, _ = m.typesPackageWith(gpDir, newModuleImporter(m, panickingImporter{}))
+	}()
+	m.mu.Lock()
+	_, shipping := m.pkgTypes[gpDir]
+	_, analysis := m.goPkgAnalyses[gpDir]
+	m.mu.Unlock()
+	if shipping || analysis {
+		t.Fatalf("a panicked check left slots behind: pkgTypes %v, goPkgAnalyses %v", shipping, analysis)
+	}
+	if _, err := m.typesPackage(gpDir); err != nil {
+		t.Fatalf("typesPackage(gp) after the panic = %v; want a fresh, clean check", err)
+	}
+}
+
+// panickingImporter panics on every import.
+type panickingImporter struct{}
+
+func (panickingImporter) Import(path string) (*types.Package, error) {
+	panic("import " + path)
 }
 
 // TestModuleGenerateSkipsPackageOnScriptResolutionFailure verifies that when a

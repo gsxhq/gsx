@@ -139,19 +139,23 @@ type Options struct {
 // single analysis core consumed by generate, watch, the LSP, fmt, and the
 // playground.
 //
-// Concurrency contract (Phase 1): analysisMu serializes the three top-level
-// analysis entry points — Package, Generate, and typesPackage — so that only
-// one analysis runs on a given Module at a time. mu guards the overrides, ext,
-// pkgTypes, and targetDeclTypes map fields and is acquired independently of
-// analysisMu (it is
-// also acquired inside externalImporter and typesPackageWith, which are called
-// from within a held analysisMu). ResolveImportCandidates is a fourth top-level
-// analysis entry point: its complete authoritative enumeration and optional
-// source recheck are serialized by analysisMu too. The internal recursive path
-// (typesPackageWith → analyze → moduleImporter.Import → typesPackageWith) does
-// NOT acquire analysisMu — those functions run within a held analysisMu and
-// re-acquiring would deadlock. True fine-grained concurrent analysis (multiple
-// roots in parallel or partial invalidation) is deferred to Phase 2.
+// Concurrency contract: analysisMu serializes the top-level analysis entry
+// points — Package, Generate, typesPackage, AnalyzeEphemeral, GoPackageIndex
+// and ResolveImportCandidates — so that only one analysis runs on a given
+// Module at a time. The internal recursive path (typesPackageWith → analyze →
+// moduleImporter.Import → typesPackageWith) does NOT acquire analysisMu — it
+// runs within a held analysisMu and re-acquiring would deadlock.
+//
+// Every per-package result is published through a slot (slot.go; parallel
+// analysis spec, section 4.1): pkgTypes, goPkgAnalyses, targetDeclTypes,
+// configuredDeclTypes, pkgResults and parseCache are slot tables, and funcTbl,
+// rendererPkgs, rendererTbl, classMergers and dirFuncTbls are once-cells. mu
+// guards every table, and is never held while a slot is computed or waited
+// on. Each entry point starts a walk, which owns the slots it claims and
+// finishes every one of them on every path; each analysis checks through an
+// error frame of its own, so a package's errors are its own imports' (section
+// 4.6). Analysis is still serial — AnalysesInFlightMax stays 1 — and running
+// independent roots in parallel is step 3 of the design.
 //
 // TryAnalyzeEphemeral is a non-blocking variant of the AnalyzeEphemeral entry
 // point: it acquires analysisMu via TryLock and returns acquired=false rather
@@ -231,30 +235,22 @@ type Module struct {
 	goOverridesPending        map[string]bool                     // abs .go paths whose override transition is not yet reflected in helperGoSourceManifest or retained syntax; settled by settleGoOverridesLocked before the next analysis
 	reloadAttribution         reloadAttribution                   // persisted cause of a pending Go-source reload; goSourceReload has no per-path memory of its own. Cleared alongside goSourceReload (module.go landing sites)
 	extLoads                  int                                 // count of world (metadata) loads by externalImporter (observability; test hook)
-	funcTbl                   funcTables                          // lazily built filter-only fmt table (see cachedFuncTables)
-	funcTblErr                error                               // error from the func-tables load (cached alongside funcTbl)
-	funcTblDone               bool                                // true once the func tables have been loaded (success or error)
-	rendererPkgs              map[string]*types.Package           // final renderer packages, with module-local GSX packages replaced by declaration skeleton types
-	rendererLocal             map[string]bool                     // renderer package path -> module-local GSX ownership
-	rendererPkgsErr           error                               // cached renderer package resolution error
-	rendererPkgsDone          bool                                // true once renderer packages have been resolved (success or error)
-	rendererTbl               rendererTable                       // unlocalized, alias-free completed renderer table
-	rendererTblErr            error                               // cached renderer harvest/global-validation error
-	rendererTblDone           bool                                // true once the completed renderer table has been built (success or error)
+	funcTbl                   slotTable[funcTables]               // once-cell: lazily built filter-only fmt table, success or error (see cachedFuncTables)
+	rendererPkgs              slotTable[rendererPackages]         // once-cell: resolved renderer packages, success or error
+	rendererTbl               slotTable[rendererTable]            // once-cell: unlocalized, alias-free completed renderer table, success or error
 	rendererDirs              map[string]bool                     // configured module-owned renderer dirs; source kind is resolved lazily
 	configuredSourceDirs      map[string]bool                     // local configured filter/alias/renderer/merger roots resolved from authoritative source
 	filterLoads               int                                 // count of filter-table loads performed (observability; test hook)
-	dirFuncTbls               map[string]funcTables               // per-dir func-tables memo, keyed by consuming package + canonical FilterPkgs key
-	classMergersErr           error                               // cached result of validateConfiguredMergers
-	classMergersDone          bool                                // true once every configured merger has been validated
+	dirFuncTbls               slotTable[funcTables]               // per-dir func-tables memo, keyed by consuming package + canonical FilterPkgs key; successes only
+	classMergers              slotTable[mergerVerdict]            // once-cell: validateConfiguredMergers' verdict, unless transient
 	fset                      *token.FileSet                      // module-wide shared FileSet (see "FileSet" / "Growth" notes above)
-	pkgTypes                  map[string]*types.Package           // abs dir -> shipping-universe package cache, including retained Go-only intermediaries
-	targetDeclTypes           map[string]*types.Package           // abs dir -> exact-signature declarations; never aliases the shipping Props cache
+	pkgTypes                  slotTable[*types.Package]           // abs dir -> shipping-universe package slot, including retained Go-only intermediaries
+	targetDeclTypes           slotTable[*types.Package]           // abs dir -> exact-signature declaration slot; never aliases the shipping Props cache
 	targetDeclProvenance      componentTargetProvenanceCache      // abs dir -> logical component key -> exact authored declarations
-	configuredDeclTypes       map[string]*types.Package           // abs dir -> configured declaration-universe package cache
-	pkgResults                map[string]*PackageResult           // abs dir -> cached full analysis result (Package path only)
-	goPkgAnalyses             map[string]*goPackageAnalysis       // abs dir -> retained Go-only package analysis (types.Info + identity index + symbol-graph shard)
-	parseCache                map[string]parseCacheEntry          // abs .gsx path -> pristine per-file parse; served via ast.CloneFile so unchanged files skip re-parse. Flushed by rebuildFset (its token.Pos values live in m.fset).
+	configuredDeclTypes       slotTable[*types.Package]           // abs dir -> configured declaration-universe package slot
+	pkgResults                slotTable[*PackageResult]           // abs dir -> retained full analysis result slot (Package path only)
+	goPkgAnalyses             slotTable[*goPackageAnalysis]       // abs dir -> retained Go-only package analysis slot (types.Info + identity index + symbol-graph shard)
+	parseCache                slotTable[parseCacheEntry]          // abs .gsx path -> pristine per-file parse slot; served via ast.CloneFile so unchanged files skip re-parse. Flushed by rebuildFset (its token.Pos values live in m.fset).
 	imports                   map[string][]string                 // dir -> authoritative module-local shipping dependencies (forward edges)
 	importedBy                map[string]map[string]bool          // dep dir -> set of importer dirs (reverse edges)
 	targetImports             map[string][]string                 // exact-target declaration graph forward edges
@@ -362,12 +358,11 @@ func Open(opts Options) (*Module, error) {
 		bundleProjectImportChecks: map[string]bundleProjectImportCheck{},
 		overrides:                 map[string][]byte{},
 		fset:                      token.NewFileSet(),
-		dirFuncTbls:               map[string]funcTables{},
 		rendererDirs:              map[string]bool{},
 		configuredSourceDirs:      map[string]bool{},
-		targetDeclTypes:           map[string]*types.Package{},
+		targetDeclTypes:           slotTable[*types.Package]{},
 		targetDeclProvenance:      componentTargetProvenanceCache{},
-		configuredDeclTypes:       map[string]*types.Package{},
+		configuredDeclTypes:       slotTable[*types.Package]{},
 		sourcePackages:            map[string]projectSourcePackage{},
 		sourcePackageDirs:         map[string]string{},
 		sourceGsxDirs:             map[string]bool{},
@@ -378,8 +373,8 @@ func Open(opts Options) (*Module, error) {
 		directHelperGoViews:       map[string]helperGoView{},
 		externalImportPaths:       map[string]bool{},
 		externalBackedges:         map[string][]string{},
-		pkgResults:                map[string]*PackageResult{},
-		parseCache:                map[string]parseCacheEntry{},
+		pkgResults:                slotTable[*PackageResult]{},
+		parseCache:                slotTable[parseCacheEntry]{},
 		imports:                   map[string][]string{},
 		importedBy:                map[string]map[string]bool{},
 		targetImports:             map[string][]string{},
@@ -868,19 +863,21 @@ func (m *Module) cachedFuncTables() (funcTables, error) {
 		return m.opts.Bundle.tables(), nil
 	}
 	m.mu.Lock()
-	if m.funcTblDone {
-		defer m.mu.Unlock()
-		return m.funcTbl, m.funcTblErr
-	}
-	m.mu.Unlock()
-	filters, _, err := loadFilterTableMulti(m.opts.ModuleRoot, dedupFilterPkgs(m.opts.FilterPkgs), m.opts.Aliases, nil)
-	tbl := funcTables{filters: filters, renderers: rendererTable{}}
-	m.mu.Lock()
-	m.funcTbl, m.funcTblErr, m.funcTblDone = tbl, err, true
-	m.filterLoads++
-	m.mu.Unlock()
-	return tbl, err
+	defer m.mu.Unlock()
+	return onceLocked(&m.mu, &m.funcTbl, cellKey, &walk{}, func() (funcTables, error) {
+		filters, _, err := loadFilterTableMulti(m.opts.ModuleRoot, dedupFilterPkgs(m.opts.FilterPkgs), m.opts.Aliases, nil)
+		m.mu.Lock()
+		m.filterLoads++
+		m.mu.Unlock()
+		return funcTables{filters: filters, renderers: rendererTable{}}, err
+	}, keepAlways[funcTables])
 }
+
+// keepAlways keeps a once-cell's result, success or error.
+func keepAlways[V any](V, error) bool { return true }
+
+// keepSuccess keeps a once-cell's result only when it succeeded.
+func keepSuccess[V any](_ V, err error) bool { return err == nil }
 
 // filterTableLoads returns the number of filter-table loads performed (test hook).
 func (m *Module) filterTableLoads() int {
@@ -893,12 +890,17 @@ func (m *Module) filterTableLoads() int {
 // override from authoritative configured declaration packages.
 func (m *Module) validateConfiguredMergers() error {
 	m.mu.Lock()
-	if m.classMergersDone {
-		defer m.mu.Unlock()
-		return m.classMergersErr
-	}
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	_, err := onceLocked(&m.mu, &m.classMergers, cellKey, &walk{}, m.validateConfiguredMergersOnce,
+		func(verdict mergerVerdict, _ error) bool { return !verdict.transient })
+	return err
+}
 
+// mergerVerdict is validateConfiguredMergers' memoized outcome. A transient
+// verdict — an operational load failure, worth retrying — is not kept.
+type mergerVerdict struct{ transient bool }
+
+func (m *Module) validateConfiguredMergersOnce() (mergerVerdict, error) {
 	var refs []*ClassMergerRef
 	if m.opts.ClassMerger != nil {
 		refs = append(refs, m.opts.ClassMerger)
@@ -914,10 +916,7 @@ func (m *Module) validateConfiguredMergers() error {
 		}
 	}
 	if len(refs) == 0 {
-		m.mu.Lock()
-		m.classMergersDone = true
-		m.mu.Unlock()
-		return nil
+		return mergerVerdict{}, nil
 	}
 	requests := make([]configuredPackageRequest, 0, len(refs))
 	for _, ref := range refs {
@@ -928,22 +927,18 @@ func (m *Module) validateConfiguredMergers() error {
 	}
 	packages, _, err := m.configuredSourcePackages(requests)
 	if err != nil {
-		return err // not memoized: an operational load failure is worth retrying
+		return mergerVerdict{transient: true}, err
 	}
 	for _, ref := range refs {
 		pkg := packages[ref.PkgPath]
 		if pkg == nil {
-			err = fmt.Errorf("class_merger: package %q was not loaded", ref.PkgPath)
-			break
+			return mergerVerdict{}, fmt.Errorf("class_merger: package %q was not loaded", ref.PkgPath)
 		}
-		if err = validateClassMergerObj(pkg, ref); err != nil {
-			break
+		if err := validateClassMergerObj(pkg, ref); err != nil {
+			return mergerVerdict{}, err
 		}
 	}
-	m.mu.Lock()
-	m.classMergersErr, m.classMergersDone = err, true
-	m.mu.Unlock()
-	return err
+	return mergerVerdict{}, nil
 }
 
 // dirOptionsFor returns the PerDir entry for dir, if any.
@@ -1044,25 +1039,19 @@ func (m *Module) filterTableFor(dir string, withExt bool) (funcTables, error) {
 	key := pkgPath + "\x00" + strings.Join(pkgs, "\x00")
 
 	m.mu.Lock()
-	if tbl, hit := m.dirFuncTbls[key]; hit {
-		m.mu.Unlock()
+	defer m.mu.Unlock()
+	return onceLocked(&m.mu, &m.dirFuncTbls, key, &walk{}, func() (funcTables, error) {
+		// The importer's types are the harvest source, so it must be loaded
+		// first. Generate/Package already did this; the call is a cache hit there.
+		if _, err := m.externalImporter(); err != nil {
+			return funcTables{}, err
+		}
+		tbl, err := m.funcTablesFromSource(dir, pkgs)
+		if err != nil {
+			return funcTables{}, fmt.Errorf("codegen: filter table for %s: %w", dir, err)
+		}
 		return tbl, nil
-	}
-	m.mu.Unlock()
-
-	// The importer's types are the harvest source, so it must be loaded first.
-	// Generate/Package already did this; the call is a cache hit there.
-	if _, err := m.externalImporter(); err != nil {
-		return funcTables{}, err
-	}
-	tbl, err := m.funcTablesFromSource(dir, pkgs)
-	if err != nil {
-		return funcTables{}, fmt.Errorf("codegen: filter table for %s: %w", dir, err)
-	}
-	m.mu.Lock()
-	m.dirFuncTbls[key] = tbl
-	m.mu.Unlock()
-	return tbl, nil
+	}, keepSuccess[funcTables])
 }
 
 // filterTableFromSource harvests filters from configured declaration packages.
@@ -1134,12 +1123,20 @@ func finalRendererAliases(renderers []RendererAlias) []RendererAlias {
 // only source-independent dependencies come directly from the external load.
 func (m *Module) rendererPackagesFromExt() (map[string]*types.Package, map[string]bool, error) {
 	m.mu.Lock()
-	if m.rendererPkgsDone {
-		defer m.mu.Unlock()
-		return m.rendererPkgs, m.rendererLocal, m.rendererPkgsErr
-	}
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	resolved, err := onceLocked(&m.mu, &m.rendererPkgs, cellKey, &walk{}, m.resolveRendererPackages, keepAlways[rendererPackages])
+	return resolved.byPath, resolved.local, err
+}
 
+// rendererPackages is the renderer once-cell's value: the final renderer
+// packages, with module-local GSX packages replaced by declaration skeleton
+// types, and which of their paths are module-local GSX packages.
+type rendererPackages struct {
+	byPath map[string]*types.Package
+	local  map[string]bool
+}
+
+func (m *Module) resolveRendererPackages() (rendererPackages, error) {
 	winners := finalRendererAliases(m.opts.Renderers)
 	requests := make([]configuredPackageRequest, 0, len(winners))
 	seen := make(map[string]bool, len(winners))
@@ -1154,25 +1151,17 @@ func (m *Module) rendererPackagesFromExt() (map[string]*types.Package, map[strin
 		})
 	}
 	byPath, local, err := m.configuredSourcePackages(requests)
-	if err == nil {
-		m.mu.Lock()
-		for _, request := range requests {
-			if dir := m.sourcePackageDirs[request.path]; dir != "" {
-				m.rendererDirs[dir] = true
-			}
-		}
-		m.mu.Unlock()
-	}
 	if err != nil {
-		byPath = nil
-		local = nil
+		return rendererPackages{}, err
 	}
-
 	m.mu.Lock()
-	m.rendererPkgs, m.rendererLocal = byPath, local
-	m.rendererPkgsErr, m.rendererPkgsDone = err, true
+	for _, request := range requests {
+		if dir := m.sourcePackageDirs[request.path]; dir != "" {
+			m.rendererDirs[dir] = true
+		}
+	}
 	m.mu.Unlock()
-	return byPath, local, err
+	return rendererPackages{byPath: byPath, local: local}, nil
 }
 
 // rendererBaseTable resolves, harvests, and globally validates the completed
@@ -1181,25 +1170,18 @@ func (m *Module) rendererPackagesFromExt() (map[string]*types.Package, map[strin
 // cloned table by rendererTableFor.
 func (m *Module) rendererBaseTable() (rendererTable, error) {
 	m.mu.Lock()
-	if m.rendererTblDone {
-		defer m.mu.Unlock()
-		return m.rendererTbl, m.rendererTblErr
-	}
-	m.mu.Unlock()
-
-	byPath, _, err := m.rendererPackagesFromExt()
-	var table rendererTable
-	if err == nil {
-		table, err = harvestRendererEntries(byPath, finalRendererAliases(m.opts.Renderers), nil)
+	defer m.mu.Unlock()
+	return onceLocked(&m.mu, &m.rendererTbl, cellKey, &walk{}, func() (rendererTable, error) {
+		byPath, _, err := m.rendererPackagesFromExt()
+		var table rendererTable
 		if err == nil {
-			err = validateRendererTable(table)
+			table, err = harvestRendererEntries(byPath, finalRendererAliases(m.opts.Renderers), nil)
+			if err == nil {
+				err = validateRendererTable(table)
+			}
 		}
-	}
-	m.mu.Lock()
-	m.rendererTbl = table
-	m.rendererTblErr, m.rendererTblDone = err, true
-	m.mu.Unlock()
-	return table, err
+		return table, err
+	}, keepAlways[rendererTable])
 }
 
 // rendererTableFor clones the module-wide base registry for one consuming
@@ -1281,24 +1263,20 @@ func (m *Module) rebuildFset() {
 	m.goSourceReload = false
 	m.goOverridesPending = nil
 	m.reloadAttribution = reloadAttribution{}
-	m.funcTbl, m.funcTblErr, m.funcTblDone = funcTables{}, nil, false
-	m.rendererPkgs, m.rendererLocal = nil, nil
-	m.rendererPkgsErr, m.rendererPkgsDone = nil, false
-	m.rendererTbl, m.rendererTblErr, m.rendererTblDone = nil, nil, false
-	m.dirFuncTbls = map[string]funcTables{}
-	m.classMergersErr, m.classMergersDone = nil, false
-	m.pkgTypes = map[string]*types.Package{}
-	m.targetDeclTypes = map[string]*types.Package{}
+	m.funcTbl, m.rendererPkgs, m.rendererTbl = nil, nil, nil
+	m.dirFuncTbls, m.classMergers = nil, nil
+	m.pkgTypes = slotTable[*types.Package]{}
+	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
-	m.configuredDeclTypes = map[string]*types.Package{}
-	m.pkgResults = map[string]*PackageResult{}
-	m.goPkgAnalyses = map[string]*goPackageAnalysis{}
+	m.configuredDeclTypes = slotTable[*types.Package]{}
+	m.pkgResults = slotTable[*PackageResult]{}
+	m.goPkgAnalyses = slotTable[*goPackageAnalysis]{}
 	m.importDirs = nil
 	m.refGraph = nil
 	// The parse cache's token.Pos values reference token.File entries in the old
 	// fset; a fresh fset orphans them, so it must be flushed in the same critical
 	// section that replaces the fset.
-	m.parseCache = map[string]parseCacheEntry{}
+	m.parseCache = slotTable[parseCacheEntry]{}
 	m.fsetBaseline = 0
 	m.rebuildCount++
 }
@@ -1342,27 +1320,38 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 	if !m.isGsxPackage(dir) {
 		return nil, nil
 	}
+	w := newWalk()
+	defer w.done()
 	m.mu.Lock()
-	cached := m.pkgResults[dir]
-	m.mu.Unlock()
-	if cached != nil {
-		return cached, nil
-	}
+	defer m.mu.Unlock()
+	// Only a full analysis is retained: a diagnostics-only shell reaches the
+	// computation's waiters and is computed again by the next caller.
+	shell := false
+	return onceLocked(&m.mu, &m.pkgResults, dir, w, func() (res *PackageResult, err error) {
+		res, shell, err = m.retainedPackage(dir, w)
+		return res, err
+	}, func(_ *PackageResult, err error) bool { return err == nil && !shell })
+}
+
+// retainedPackage computes Package's result for dir on walk w; shell reports a
+// diagnostics-only result, which source breakage produces.
+func (m *Module) retainedPackage(dir string, w *walk) (res *PackageResult, shell bool, err error) {
 	if err := m.validateConfiguredMergers(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	ext, err := m.externalImporter()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	a, err := m.analyze(dir, newModuleImporter(m, ext), analysisRetainedPackage)
+	mi := newModuleImporterOn(m, ext, w)
+	a, err := m.analyze(dir, mi, analysisRetainedPackage, m.claimShippingRoot(dir, w))
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
-			return &PackageResult{Files: map[string][]byte{}, Diags: diags}, nil
+			return &PackageResult{Files: map[string][]byte{}, Diags: diags}, true, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
-	res := &PackageResult{
+	res = &PackageResult{
 		Files:               map[string][]byte{},
 		GSXFset:             a.gsxFset,
 		Fset:                a.skelFset,
@@ -1412,7 +1401,7 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 			a.compByKey, a.objKey, a.compsByXGo, a.goFiles, &a.componentPlan, a.info, a.gsxFset, a.pkg.Path(),
 		)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		res.ComponentParamRefs = componentParamReferenceFacts(res.ComponentCalls, res.ComponentParamDecls, a.gsxFset)
 		res.ComponentParamRefs = append(res.ComponentParamRefs, componentParamBodyReferenceFacts(
@@ -1456,25 +1445,23 @@ func (m *Module) Package(dir string) (*PackageResult, error) {
 	// AnalyzeEphemeral does NOT call this: its result is never cached, and the
 	// Go-completion scope walk (innermostScopeAt et al.) needs the full index.
 	retainFileScopesOnly(a.info)
-	m.mu.Lock()
-	m.pkgResults[dir] = res
-	m.mu.Unlock()
-	return res, nil
+	return res, false, nil
 }
 
 // AnalyzeEphemeral runs one warm analysis of dir with absPath's source replaced
-// by src, WITHOUT recording the result: pkgResults is never written, and the
-// pkgTypes/targetDeclProvenance entries analyze writes for dir are snapshotted
-// and restored afterward. Dependency packages analyzed (and cached) along the
-// way use their real sources — that warmth is shared and desirable. Serialized
-// under analysisMu like Package/Generate. Source-level breakage returns a
-// diagnostics-only PackageResult (nil Info/Types), mirroring Package's shell
-// semantics.
+// by src, WITHOUT recording the result: pkgResults is never written, the
+// analysis never claims dir's pkgTypes slot, and the targetDeclProvenance entry
+// analyze writes for dir is snapshotted and restored afterward. Dependency
+// packages analyzed (and cached) along the way use their real sources — that
+// warmth is shared and desirable. Serialized under analysisMu like
+// Package/Generate. Source-level breakage returns a diagnostics-only
+// PackageResult (nil Info/Types), mirroring Package's shell semantics.
 //
 // Cache-write audit (analyze's full body, module_importer.go:1032+, and every
 // function it calls with the analyzed dir): the ONLY module caches keyed by dir
-// that analyze writes from the patched source are pkgTypes[dir] (line ~1501)
-// and targetDeclProvenance[dir] (line ~1506); both are snapshot/restored below.
+// that analyze writes from the patched source is targetDeclProvenance[dir],
+// snapshot/restored below; pkgTypes[dir] is written only through a claimed
+// slot, and this root claims none.
 // goPkgAnalyses is keyed only by Go-only dirs (goPackageAnalysisWith rejects a
 // gsx dir outright), so the analyzed dir never has an entry; the entries its
 // Go-only dependencies get are checked from their own real sources, which the
@@ -1540,11 +1527,10 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 		return nil, err
 	}
 
-	// Install the one-shot overlay and snapshot the two cache entries analyze
-	// writes for dir (see the cache-write audit above).
+	// Install the one-shot overlay and snapshot the cache entry analyze writes
+	// for dir (see the cache-write audit above).
 	m.mu.Lock()
 	m.ephemeral = map[string][]byte{absPath: src}
-	prevTypes, hadTypes := m.pkgTypes[dir]
 	var prevProv map[string]componentTargetDeclarationProvenance
 	var hadProv bool
 	if m.targetDeclProvenance != nil {
@@ -1554,11 +1540,6 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 	defer func() {
 		m.mu.Lock()
 		m.ephemeral = nil
-		if hadTypes {
-			m.pkgTypes[dir] = prevTypes
-		} else {
-			delete(m.pkgTypes, dir)
-		}
 		if m.targetDeclProvenance != nil {
 			if hadProv {
 				m.targetDeclProvenance[dir] = prevProv
@@ -1569,7 +1550,11 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 		m.mu.Unlock()
 	}()
 
-	a, err := m.analyze(dir, newModuleImporter(m, ext), analysisRetainedPackage)
+	// The ephemeral root never claims dir's shipping slot: its package, checked
+	// from the patched source, stays private to its result.
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.analyze(dir, mi, analysisRetainedPackage, nil)
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return &PackageResult{Files: map[string][]byte{}, Diags: diags}, nil
@@ -1625,7 +1610,9 @@ func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, err
 	if err != nil {
 		return nil, nil, err
 	}
-	a, err := m.analyze(dir, newModuleImporter(m, ext), analysisGeneration)
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	a, err := m.analyze(dir, mi, analysisGeneration, m.claimShippingRoot(dir, mi.walk))
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return map[string][]byte{}, diags, nil

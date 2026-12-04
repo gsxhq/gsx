@@ -111,22 +111,37 @@ func retainFileScopesOnly(info *types.Info) {
 // authoritative module-local package. GSX directories are rebuilt from shipping
 // skeletons; Go-only directories are rebuilt from the retained compiled syntax
 // selected by the cold source inventory. Only packages outside that source
-// inventory are delegated to external. seen breaks recursion on import cycles;
-// cycleErr records the first cycle detected so typesPackageWith can propagate it.
+// inventory are delegated to external.
+//
+// A moduleImporter is one package's error FRAME on a walk: each analysis checks
+// through its own (child), so the errors it reads back are those of its own
+// imports (docs/superpowers/specs/2026-12-04-parallel-analysis-design.md,
+// section 4.6). sourceErr is the first source error an import returned;
+// cycleErr is the last import cycle one returned, the text the walk-wide latch
+// this replaces always reported. The walk's shipStack breaks recursion on
+// import cycles.
 type moduleImporter struct {
 	m         *Module
 	external  types.Importer
-	seen      map[string]bool
+	walk      *walk
 	cycleErr  error
 	sourceErr error
 }
 
+// newModuleImporter starts a walk: the frame of an entry point's root.
 func newModuleImporter(m *Module, external types.Importer) *moduleImporter {
-	return &moduleImporter{
-		m:        m,
-		external: external,
-		seen:     map[string]bool{},
-	}
+	return newModuleImporterOn(m, external, newWalk())
+}
+
+// newModuleImporterOn roots a frame on walk w, which an entry point started
+// (newWalk) and may already have claimed slots on.
+func newModuleImporterOn(m *Module, external types.Importer, w *walk) *moduleImporter {
+	return &moduleImporter{m: m, external: external, walk: w}
+}
+
+// child returns a fresh frame on mi's walk for one nested analysis.
+func (mi *moduleImporter) child() *moduleImporter {
+	return &moduleImporter{m: mi.m, external: mi.external, walk: mi.walk}
 }
 
 type sourceDiagnosticsError struct {
@@ -210,22 +225,18 @@ func skeletonParseError(err error) error {
 
 func (mi *moduleImporter) Import(path string) (*types.Package, error) {
 	if dir, ok := mi.m.sourcePackageDir(path); ok {
-		if mi.seen[dir] {
-			// cycle guard: return cached package if ready, else signal cycle error.
-			mi.m.mu.Lock()
-			pkg := mi.m.pkgTypes[dir]
-			mi.m.mu.Unlock()
-			if pkg != nil {
-				return pkg, nil
-			}
-			err := fmt.Errorf("import cycle through %s", dir)
-			mi.cycleErr = err
-			return nil, err
-		}
 		pkg, err := mi.m.typesPackageWith(dir, mi)
-		if err != nil && mi.sourceErr == nil {
-			if _, ok := diagnosticsFromSourceError(err); ok {
-				mi.sourceErr = err
+		if err != nil {
+			var cycle *importCycleError
+			switch {
+			case errors.As(err, &cycle):
+				// The import is part of a cycle this frame's package closes too:
+				// it must not be cached any more than the dependency was.
+				mi.cycleErr = err
+			case mi.sourceErr == nil:
+				if _, ok := diagnosticsFromSourceError(err); ok {
+					mi.sourceErr = err
+				}
 			}
 		}
 		return pkg, err
@@ -323,7 +334,7 @@ func (m *Module) affectedLocked(seeds []string) invalidationScope {
 			scope.dirs[filepath.Dir(path)] = true
 		}
 	}
-	for dir := range m.pkgTypes {
+	for dir := range m.pkgTypes { // in-flight slots too: invalidation detaches them
 		scope.dirs[dir] = true
 	}
 	for dir := range m.targetDeclTypes {
@@ -372,18 +383,14 @@ func addReverseGraphDirs(dirs map[string]bool, graph map[string]map[string]bool)
 // these signatures can alter emitted lowering. The external importer stays
 // warm. Assumes m.mu.
 func (m *Module) invalidateConfiguredSourceStateLocked() {
-	m.funcTbl, m.funcTblErr, m.funcTblDone = funcTables{}, nil, false
-	m.rendererPkgs, m.rendererLocal = nil, nil
-	m.rendererPkgsErr, m.rendererPkgsDone = nil, false
-	m.rendererTbl, m.rendererTblErr, m.rendererTblDone = nil, nil, false
-	m.dirFuncTbls = map[string]funcTables{}
-	m.classMergersErr, m.classMergersDone = nil, false
-	m.pkgTypes = map[string]*types.Package{}
-	m.targetDeclTypes = map[string]*types.Package{}
+	m.funcTbl, m.rendererPkgs, m.rendererTbl = nil, nil, nil
+	m.dirFuncTbls, m.classMergers = nil, nil
+	m.pkgTypes = slotTable[*types.Package]{}
+	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
-	m.configuredDeclTypes = map[string]*types.Package{}
-	m.pkgResults = map[string]*PackageResult{}
-	m.goPkgAnalyses = map[string]*goPackageAnalysis{}
+	m.configuredDeclTypes = slotTable[*types.Package]{}
+	m.pkgResults = slotTable[*PackageResult]{}
+	m.goPkgAnalyses = slotTable[*goPackageAnalysis]{}
 	m.importDirs = nil
 	m.refGraph = nil
 }
@@ -431,8 +438,10 @@ func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 //
 // Threading: Invalidate takes m.mu but is NOT serialized by analysisMu, so callers
 // must not invoke it concurrently with an in-flight Package/Generate on the same
-// Module (the recursive importer reads pkgTypes under analysisMu without m.mu). The
-// LSP never calls it; the normal incremental path is SetOverride → applyDirty.
+// Module. Deleting a key detaches an in-flight slot, which then never
+// republishes, but the rest of the analysis state makes no such promise yet.
+// The LSP never calls it; the normal incremental path is SetOverride →
+// applyDirty.
 func (m *Module) Invalidate(dirs ...string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -485,13 +494,15 @@ func (m *Module) applyDirty() {
 	m.dirty = map[string]bool{}
 }
 
-// cachedDirs returns the sorted set of dirs currently in pkgTypes (test hook).
+// cachedDirs returns the sorted set of dirs filled in pkgTypes (test hook).
 func (m *Module) cachedDirs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.pkgTypes))
 	for d := range m.pkgTypes {
-		out = append(out, d)
+		if m.pkgTypes.has(d) {
+			out = append(out, d)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -503,7 +514,9 @@ func (m *Module) cachedResultDirs() []string {
 	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.pkgResults))
 	for d := range m.pkgResults {
-		out = append(out, d)
+		if m.pkgResults.has(d) {
+			out = append(out, d)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -869,48 +882,91 @@ func (m *Module) typesPackage(dir string) (*types.Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.typesPackageWith(dir, newModuleImporter(m, ext))
+	mi := newModuleImporter(m, ext)
+	defer mi.walk.done()
+	return m.typesPackageWith(dir, mi)
 }
 
-// typesPackageWith does the work, threading the recursive importer through one
-// shipping source graph. GSX directories use analyze's shipping skeletons;
-// Go-only directories use their retained compiled syntax. Both are cached in
-// pkgTypes for package identity, cycle handling, and warm invalidation.
+// typesPackageWith joins dir's shipping slot, threading the recursive importer
+// through one shipping source graph. GSX directories use analyze's shipping
+// skeletons; Go-only directories use their retained compiled syntax. Both are
+// published in pkgTypes for package identity, cycle handling, and warm
+// invalidation.
 func (m *Module) typesPackageWith(dir string, mi *moduleImporter) (*types.Package, error) {
 	dir = filepath.Clean(dir)
 	m.mu.Lock()
-	if p, ok := m.pkgTypes[dir]; ok {
+	if p, ok := m.pkgTypes.filled(dir); ok {
 		m.mu.Unlock()
 		return p, nil
+	}
+	if mi.walk.shipStack[dir] {
+		m.mu.Unlock()
+		return nil, &importCycleError{dir: dir}
 	}
 	ready := m.sourceInventoryReady
 	_, sourceFound := m.sourcePackages[dir]
 	gsxSource := m.sourceGsxDirs[dir]
-	m.mu.Unlock()
-	if ready {
-		if !sourceFound {
-			return nil, fmt.Errorf("codegen: shipping source inventory has no package for %s", dir)
-		}
-		if !gsxSource {
-			return m.shippingGoPackageWith(dir, mi)
-		}
+	if ready && !sourceFound {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("codegen: shipping source inventory has no package for %s", dir)
 	}
-	a, err := m.analyze(dir, mi, analysisTypeOnly)
+	s, joined := joinLocked(&m.mu, &m.pkgTypes, dir, mi.walk)
+	m.mu.Unlock()
+	switch joined {
+	case joinFilled, joinWaited:
+		return s.value, s.err
+	case joinCycle:
+		return nil, &importCycleError{dir: dir}
+	}
+	if ready && !gsxSource {
+		return m.shippingGoPackageWith(dir, mi, s)
+	}
+	a, err := m.analyze(dir, mi, analysisTypeOnly, s)
 	if err != nil {
 		return nil, err
 	}
 	return a.pkg, nil
 }
 
+// claimShippingRoot claims dir's shipping slot for an entry point's root
+// analysis when no analysis has published or claimed it; otherwise the root
+// analyzes privately and its package stays private to its result, so one
+// import path never has two *types.Package values (#242). The returned claim,
+// nil for a private root, is analyze's to finish.
+func (m *Module) claimShippingRoot(dir string, w *walk) *slot[*types.Package] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pkgTypes[dir] != nil {
+		return nil
+	}
+	return claimLocked(&m.pkgTypes, dir, w, nil)
+}
+
+// finishShipping finishes a shipping claim on the Module's current table.
+func (m *Module) finishShipping(dir string, s *slot[*types.Package], pkg *types.Package, err error, keep bool) {
+	m.mu.Lock()
+	finishLocked(&m.pkgTypes, dir, s, pkg, err, keep)
+	m.mu.Unlock()
+}
+
 // shippingGoPackageWith reconstructs one authoritative Go-only package inside
-// the shipping declaration universe. The retained ASTs are the Go command's
-// active CompiledGoFiles selection from the Module's frozen environment; no
-// generated output, disk reparse, or export-data package participates here.
+// the shipping declaration universe and finishes its claimed slot. The
+// retained ASTs are the Go command's active CompiledGoFiles selection from the
+// Module's frozen environment; no generated output, disk reparse, or
+// export-data package participates here.
 //
 // It is the importer contract's soundness-demanding view of the same analysis
 // GoPackageIndex reads: goPackageAnalysisWith retains a package that failed to
 // check, this publishes one only when it did not.
-func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter) (*types.Package, error) {
+func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter, claim *slot[*types.Package]) (pkg *types.Package, err error) {
+	defer func() {
+		panicked := recover()
+		finishErr, keep := claimOutcome(err, panicked, true)
+		m.finishShipping(dir, claim, pkg, finishErr, keep)
+		if panicked != nil {
+			panic(panicked)
+		}
+	}()
 	a, err := m.goPackageAnalysisWith(dir, mi)
 	if err != nil {
 		return nil, err
@@ -921,13 +977,6 @@ func (m *Module) shippingGoPackageWith(dir string, mi *moduleImporter) (*types.P
 	if err := typeErrorsAsSourceError(a.typeErrs); err != nil {
 		return nil, err
 	}
-
-	m.mu.Lock()
-	if m.pkgTypes == nil {
-		m.pkgTypes = map[string]*types.Package{}
-	}
-	m.pkgTypes[filepath.Clean(dir)] = a.pkg
-	m.mu.Unlock()
 	return a.pkg, nil
 }
 
@@ -1095,11 +1144,29 @@ func sortedGsxFilePaths(gsxFiles map[string]*gsxast.File) []string {
 // source-map facts; generation and recursively imported packages use the same
 // skeleton bytes without paying for an index they cannot publish. It preserves
 // Task 4's cycle behaviour: a cycle detected during type-check is propagated
-// (without caching) via mi.cycleErr.
-func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose) (*analyzed, error) {
+// (without caching) via the analysis's own frame. mi is the importing frame;
+// the analysis checks through a child of it, so the errors it reads back are
+// its own imports'. claim is dir's shipping slot when this analysis owns it
+// (typesPackageWith, claimShippingRoot), nil for a private root: the analysis
+// publishes its package into the claim and finishes it on every path.
+func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose, claim *slot[*types.Package]) (_ *analyzed, err error) {
+	if claim != nil {
+		defer func() {
+			panicked := recover()
+			if claim != nil {
+				finishErr, _ := claimOutcome(err, panicked, false)
+				m.finishShipping(dir, claim, nil, finishErr, false)
+			}
+			if panicked != nil {
+				panic(panicked)
+			}
+		}()
+	}
 	m.work.gsxAnalyses.Add(1)
-	mi.seen[dir] = true
-	defer delete(mi.seen, dir)
+	mi = mi.child()
+	defer m.enterAnalysis(mi.walk)()
+	mi.walk.shipStack[dir] = true
+	defer delete(mi.walk.shipStack, dir)
 
 	// Use the Module-wide shared fset for parse + skeleton so //line directives
 	// from buildSkeleton reference valid positions, AND so this package's objects
@@ -1165,7 +1232,7 @@ func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose
 	if path, ok := importPathForDir(m.opts.ModuleRoot, m.opts.ModulePath, dir); ok {
 		pkgPath = path
 	}
-	targetImporter := newComponentTargetImporter(m, mi.external)
+	targetImporter := newComponentTargetImporterOn(m, mi.external, mi.walk)
 	// The root package is a transient preflight/discovery package, not a target
 	// declaration cache entry. Mark it active across both phases so an imported
 	// dependency cannot recursively construct a second root universe.
@@ -1605,22 +1672,20 @@ func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose
 		localComponentProvenance = nil
 	}
 
-	// Cache the type-checked package so every entry point — Package, Generate, and
-	// the recursive importer — sees one result. A cached entry is kept: every
-	// source change drops it through invalidation first, so it was checked from
-	// these same sources against these same dependencies, and importers may
-	// already be bound to it. Replacing it would give one import path two
-	// *types.Package values (#242). This analysis's own pkg stays private to its
-	// result.
+	// Publish the type-checked package into the claimed slot so every entry
+	// point — Package, Generate, and the recursive importer — sees one result. A
+	// private root (claim == nil) found the slot filled or in flight: that entry
+	// is kept, since every source change drops it through invalidation first and
+	// importers may already be bound to it. Replacing it would give one import
+	// path two *types.Package values (#242), so this analysis's own pkg stays
+	// private to its result.
 	//
 	// Lock discipline: release m.mu BEFORE calling m.recordImports, which acquires
 	// m.mu internally.
 	m.mu.Lock()
-	if m.pkgTypes == nil {
-		m.pkgTypes = map[string]*types.Package{}
-	}
-	if _, cached := m.pkgTypes[dir]; !cached {
-		m.pkgTypes[dir] = pkg
+	if claim != nil {
+		finishLocked(&m.pkgTypes, dir, claim, pkg, nil, true)
+		claim = nil
 	}
 	if localComponentProvenance != nil {
 		if m.targetDeclProvenance == nil {
@@ -1888,6 +1953,10 @@ func harvestProbeSpans(f *goast.File) []posSpan {
 // reference the token.File m.fset minted at parse time; re-serving them keeps
 // fset growth at zero for unchanged files (the entry stays alive until
 // rebuildFset, which flushes the whole cache in the same critical section).
+//
+// The cache holds one slot per path. A claim records the (hash, classifier) it
+// parses before releasing m.mu, so a caller finding the slot in flight can tell
+// whether the parse answers it.
 type parseCacheEntry struct {
 	hash       [sha256.Size]byte
 	classifier *attrclass.Classifier
@@ -1917,15 +1986,54 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 		panic("codegen: parsedGSXFile called with fset != m.fset; the per-file parse cache is keyed on m.fset-relative positions and a cache hit would silently return positions in the wrong FileSet")
 	}
 	hash := sha256.Sum256(src)
-	m.mu.Lock()
-	entry, ok := m.parseCache[path]
-	m.mu.Unlock()
-	if ok && entry.hash == hash && entry.classifier == classifier {
-		return gsxast.CloneFile(entry.file), entry.whitespace, nil
+	answers := func(entry parseCacheEntry) bool {
+		return entry.hash == hash && entry.classifier == classifier
 	}
+	// A parse joins nothing while in flight, so its claim is a leaf: a walk of
+	// its own is complete for cycle detection.
+	w := &walk{}
 	m.mu.Lock()
+	var claim *slot[parseCacheEntry]
+	for claim == nil {
+		s := m.parseCache[path]
+		switch {
+		case s == nil:
+			claim = claimLocked(&m.parseCache, path, w, nil)
+		case s.state == slotFilled && answers(s.value):
+			m.mu.Unlock()
+			return gsxast.CloneFile(s.value.file), s.value.whitespace, nil
+		case s.state == slotFilled:
+			// Stale bytes or classifier: the last good parse stays reachable as
+			// prev until this one is kept.
+			claim = claimReplacingLocked(&m.parseCache, path, w)
+		default:
+			if !waitLocked(&m.mu, &s.slotHeader, w) {
+				m.mu.Unlock()
+				panic("codegen: a parse waited on itself")
+			}
+			if answers(s.value) && s.err != nil {
+				m.mu.Unlock()
+				return nil, nil, s.err
+			}
+			// Kept or not, the table now says what to do: loop.
+		}
+	}
+	claim.value = parseCacheEntry{hash: hash, classifier: classifier}
 	m.gsxParses++
 	m.mu.Unlock()
+	finished := false
+	finish := func(entry parseCacheEntry, err error) {
+		m.mu.Lock()
+		finishLocked(&m.parseCache, path, claim, entry, err, err == nil)
+		m.mu.Unlock()
+		finished = true
+	}
+	defer func() {
+		if !finished {
+			finish(parseCacheEntry{hash: hash, classifier: classifier}, errComputationAbandoned)
+		}
+	}()
+
 	f, perrs := gsxparser.ParseFileWithClassifier(fset, path, src, 0, classifier)
 	if len(perrs) > 0 {
 		diags := make([]diag.Diagnostic, 0, len(perrs))
@@ -1944,7 +2052,11 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 				Source:   "parser",
 			})
 		}
-		return nil, nil, sourceDiagnosticsError{diags: diags}
+		err := sourceDiagnosticsError{diags: diags}
+		// Not kept: the last good parse (prev) is restored, and the error goes
+		// to this parse's waiters only.
+		finish(parseCacheEntry{hash: hash, classifier: classifier}, err)
+		return nil, nil, err
 	}
 	// The whitespace lints judge authored whitespace, so they read the tree
 	// before normalization rewrites it.
@@ -1952,9 +2064,7 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 	// Normalize the pristine tree ONCE (wsnorm is idempotent and deterministic);
 	// clones inherit the normalized structure.
 	wsnorm.Normalize(f)
-	m.mu.Lock()
-	m.parseCache[path] = parseCacheEntry{hash: hash, classifier: classifier, file: f, whitespace: whitespace}
-	m.mu.Unlock()
+	finish(parseCacheEntry{hash: hash, classifier: classifier, file: f, whitespace: whitespace}, nil)
 	return gsxast.CloneFile(f), whitespace, nil
 }
 

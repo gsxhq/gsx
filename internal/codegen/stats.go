@@ -65,6 +65,24 @@ type moduleWorkCounters struct {
 	packagesInvalidated atomic.Int64 // retained packages evicted, summed
 	maxInvalidated      atomic.Int64 // largest single eviction
 	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
+	analysesInFlight    atomic.Int64 // walks running an analysis now
+	analysesInFlightMax atomic.Int64 // high-water mark of analysesInFlight
+}
+
+// enterAnalysis records that w runs an analysis until the returned func is
+// called. Only a walk's outermost analysis counts: one walk is one analysis in
+// flight however deep its inline dependency analyses nest.
+func (m *Module) enterAnalysis(w *walk) func() {
+	w.depth++
+	if w.depth == 1 {
+		raiseHighWater(&m.work.analysesInFlightMax, m.work.analysesInFlight.Add(1))
+	}
+	return func() {
+		w.depth--
+		if w.depth == 0 {
+			m.work.analysesInFlight.Add(-1)
+		}
+	}
 }
 
 // recordInvalidation accounts one eviction of n retained packages.
@@ -92,9 +110,9 @@ func (m *Module) Retained() RetainedCounts {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return RetainedCounts{
-		PackageResults:   len(m.pkgResults),
-		GoAnalyses:       len(m.goPkgAnalyses),
-		TypesPackages:    len(m.pkgTypes),
+		PackageResults:   m.pkgResults.filledLen(),
+		GoAnalyses:       m.goPkgAnalyses.filledLen(),
+		TypesPackages:    m.pkgTypes.filledLen(),
 		ExternalPackages: m.extView.typed(),
 	}
 }
@@ -105,14 +123,13 @@ func (m *Module) retainedLocked(dir string) bool {
 	if m.retainedShippingLocked(dir) {
 		return true
 	}
-	if _, ok := m.targetDeclTypes[dir]; ok {
+	if m.targetDeclTypes.has(dir) {
 		return true
 	}
 	if _, ok := m.targetDeclProvenance[dir]; ok {
 		return true
 	}
-	_, ok := m.configuredDeclTypes[dir]
-	return ok
+	return m.configuredDeclTypes.has(dir)
 }
 
 // retainedInScopeLocked counts the dirs of scope that hold a retained
@@ -132,27 +149,27 @@ func (m *Module) retainedInScopeLocked(scope map[string]bool) int {
 // across the whole Module, without allocating: each cache counts the dirs no
 // earlier cache holds. Assumes m.mu.
 func (m *Module) retainedDirsLocked() int {
-	n := len(m.pkgTypes)
+	n := m.pkgTypes.filledLen()
 	for dir := range m.pkgResults {
-		if _, ok := m.pkgTypes[dir]; !ok {
+		if m.pkgResults.has(dir) && !m.pkgTypes.has(dir) {
 			n++
 		}
 	}
 	for dir := range m.goPkgAnalyses {
-		if _, ok := m.pkgTypes[dir]; ok {
+		if !m.goPkgAnalyses.has(dir) || m.pkgTypes.has(dir) {
 			continue
 		}
-		if _, ok := m.pkgResults[dir]; !ok {
+		if !m.pkgResults.has(dir) {
 			n++
 		}
 	}
 	for dir := range m.targetDeclTypes {
-		if !m.retainedShippingLocked(dir) {
+		if m.targetDeclTypes.has(dir) && !m.retainedShippingLocked(dir) {
 			n++
 		}
 	}
 	for dir := range m.targetDeclProvenance {
-		if _, ok := m.targetDeclTypes[dir]; ok {
+		if m.targetDeclTypes.has(dir) {
 			continue
 		}
 		if !m.retainedShippingLocked(dir) {
@@ -160,7 +177,7 @@ func (m *Module) retainedDirsLocked() int {
 		}
 	}
 	for dir := range m.configuredDeclTypes {
-		if _, ok := m.targetDeclTypes[dir]; ok {
+		if !m.configuredDeclTypes.has(dir) || m.targetDeclTypes.has(dir) {
 			continue
 		}
 		if _, ok := m.targetDeclProvenance[dir]; ok {
@@ -176,12 +193,11 @@ func (m *Module) retainedDirsLocked() int {
 // retainedShippingLocked reports whether dir is in the shipping caches
 // (types, results, Go analyses). Assumes m.mu.
 func (m *Module) retainedShippingLocked(dir string) bool {
-	if _, ok := m.pkgTypes[dir]; ok {
+	if m.pkgTypes.has(dir) {
 		return true
 	}
-	if _, ok := m.pkgResults[dir]; ok {
+	if m.pkgResults.has(dir) {
 		return true
 	}
-	_, ok := m.goPkgAnalyses[dir]
-	return ok
+	return m.goPkgAnalyses.has(dir)
 }
