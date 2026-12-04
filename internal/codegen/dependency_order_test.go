@@ -62,7 +62,9 @@ func TestCachedPackageKeptAcrossEntryPoints(t *testing.T) {
 // TestDependencyOrder pins that every dir follows the dirs it imports — through
 // .gsx imports, companion .go imports, and Go-only intermediaries outside the
 // input — that ties keep input order, that input spellings are returned as
-// given, and that an import cycle terminates.
+// given, and that an import cycle terminates. On the same Module it pins the
+// plan DependencyOrder projects (planShipping): its nodes, its import cycles,
+// and the waits the scheduler runs them by.
 func TestDependencyOrder(t *testing.T) {
 	t.Parallel()
 	tmp := tempModule(t, "gsxorder")
@@ -83,6 +85,11 @@ func TestDependencyOrder(t *testing.T) {
 	dirD := makeSubPkg(t, tmp, "d", comp("d", "import (\n\t\"gsxorder/a\"\n\t\"gsxorder/b\"\n)\n\n", "<a.C /><b.C />"))
 	dirX := makeSubPkg(t, tmp, "x", comp("x", "import \"gsxorder/y\"\n\n", "<y.C />"))
 	dirY := makeSubPkg(t, tmp, "y", comp("y", "import \"gsxorder/x\"\n\n", "<x.C />"))
+	// r imports p, and p and q, neither of them asked for, import each other.
+	dirP := makeSubPkg(t, tmp, "p", comp("p", "import \"gsxorder/q\"\n\n", "<q.C />"))
+	dirQ := makeSubPkg(t, tmp, "q", comp("q", "import \"gsxorder/p\"\n\n", "<p.C />"))
+	dirR := makeSubPkg(t, tmp, "r", comp("r", "import \"gsxorder/p\"\n\n", "<p.C />"))
+	dirShim := filepath.Join(tmp, "shim")
 
 	m, err := Open(Options{ModuleRoot: tmp, ModulePath: "gsxorder"})
 	if err != nil {
@@ -92,11 +99,70 @@ func TestDependencyOrder(t *testing.T) {
 	if spelledD == dirD {
 		t.Fatal("fixture: spelledD must differ from the clean dir")
 	}
-	input := []string{spelledD, dirC, dirX, dirY, dirZA, dirZB, dirZC, dirA, dirB}
+	input := []string{spelledD, dirC, dirX, dirY, dirZA, dirZB, dirZC, dirA, dirB, dirR}
 	got := m.DependencyOrder(input)
-	want := []string{dirZA, dirA, dirZB, dirB, spelledD, dirZC, dirC, dirY, dirX}
+	want := []string{dirZA, dirA, dirZB, dirB, spelledD, dirZC, dirC, dirY, dirX, dirR}
 	if !slices.Equal(got, want) {
 		t.Fatalf("DependencyOrder:\n got %v\nwant %v", got, want)
+	}
+
+	// The plan behind that order: every uncached package of the closure, the
+	// Go-only shim included, in DependencyOrder's post-order.
+	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := m.planShipping(input)
+	exit()
+	if !slices.Equal(plan.order, want) {
+		t.Fatalf("plan order:\n got %v\nwant %v", plan.order, want)
+	}
+	var nodes []string
+	for _, node := range plan.nodes {
+		nodes = append(nodes, node.dir)
+	}
+	wantNodes := []string{dirZA, dirA, dirZB, dirShim, dirB, dirD, dirZC, dirC, dirY, dirX, dirQ, dirP, dirR}
+	if !slices.Equal(nodes, wantNodes) {
+		t.Fatalf("plan nodes:\n got %v\nwant %v", nodes, wantNodes)
+	}
+	node := func(dir string) planNode { return plan.nodes[plan.byDir[dir]] }
+	dirsOf := func(ids []int) []string {
+		var out []string
+		for _, id := range ids {
+			out = append(out, plan.nodes[id].dir)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		dir                          string
+		root, cyclic, inline, serial bool
+		waits                        []string
+	}{
+		{dir: dirShim, waits: []string{dirZB}},
+		{dir: dirB, root: true, waits: []string{dirShim}},
+		{dir: dirD, root: true, waits: []string{dirA, dirB}},
+		// x and y import each other: one cycle of roots, run one at a time
+		// in order, so y enters the cycle first, as it always has.
+		{dir: dirY, root: true, cyclic: true, serial: true},
+		{dir: dirX, root: true, cyclic: true, serial: true, waits: []string{dirY}},
+		// p and q are a cycle no one asked for: never tasks, analyzed inline
+		// by r, the first package that imports them, which runs after the
+		// last task before it that reaches a cycle.
+		{dir: dirQ, cyclic: true, inline: true, serial: true},
+		{dir: dirP, cyclic: true, inline: true, serial: true},
+		{dir: dirR, root: true, serial: true, waits: []string{dirX}},
+	} {
+		got := node(tc.dir)
+		if got.root != tc.root || got.cyclic != tc.cyclic || got.inline != tc.inline || got.serial != tc.serial {
+			t.Errorf("%s: root=%v cyclic=%v inline=%v serial=%v, want %v %v %v %v",
+				filepath.Base(tc.dir), got.root, got.cyclic, got.inline, got.serial, tc.root, tc.cyclic, tc.inline, tc.serial)
+		}
+		if !tc.inline && !slices.Equal(dirsOf(got.waits), tc.waits) {
+			t.Errorf("%s waits on %v, want %v", filepath.Base(tc.dir), dirsOf(got.waits), tc.waits)
+		}
+	}
+	if tasks := dirsOf(plan.tasks()); slices.Contains(tasks, dirP) || slices.Contains(tasks, dirQ) {
+		t.Errorf("tasks %v include an inline cycle member", tasks)
 	}
 
 	// One distinct dir comes back as given, every spelling kept.
