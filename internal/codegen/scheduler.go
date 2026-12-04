@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -204,10 +205,8 @@ func (m *Module) planWalk(roots []string) *shippingPlan {
 		if m.opts.Bundle == nil && !m.opts.SourceOnly {
 			p |= prologueExternal
 		}
-		for _, dir := range roots {
-			if m.isGsxPackage(dir) {
-				return p | prologueMergers
-			}
+		if slices.ContainsFunc(roots, m.isGsxPackage) {
+			p |= prologueMergers
 		}
 		return p
 	})
