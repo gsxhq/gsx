@@ -123,7 +123,7 @@ func (m *Module) retainedLocked(dir string) bool {
 	if m.retainedShippingLocked(dir) {
 		return true
 	}
-	if _, ok := m.targetDeclTypes[dir]; ok {
+	if m.targetDeclTypes.has(dir) {
 		return true
 	}
 	if _, ok := m.targetDeclProvenance[dir]; ok {
@@ -165,12 +165,12 @@ func (m *Module) retainedDirsLocked() int {
 		}
 	}
 	for dir := range m.targetDeclTypes {
-		if !m.retainedShippingLocked(dir) {
+		if m.targetDeclTypes.has(dir) && !m.retainedShippingLocked(dir) {
 			n++
 		}
 	}
 	for dir := range m.targetDeclProvenance {
-		if _, ok := m.targetDeclTypes[dir]; ok {
+		if m.targetDeclTypes.has(dir) {
 			continue
 		}
 		if !m.retainedShippingLocked(dir) {
@@ -178,7 +178,7 @@ func (m *Module) retainedDirsLocked() int {
 		}
 	}
 	for dir := range m.configuredDeclTypes {
-		if _, ok := m.targetDeclTypes[dir]; ok {
+		if m.targetDeclTypes.has(dir) {
 			continue
 		}
 		if _, ok := m.targetDeclProvenance[dir]; ok {

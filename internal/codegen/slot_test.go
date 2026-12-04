@@ -221,3 +221,12 @@ func (m *Module) goAnalysis(dir string) *goPackageAnalysis {
 	a, _ := m.goPkgAnalyses.filled(dir)
 	return a
 }
+
+// targetTypes returns dir's exact-declaration package, nil when none is
+// filled.
+func (m *Module) targetTypes(dir string) *types.Package {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, _ := m.targetDeclTypes.filled(dir)
+	return p
+}

@@ -388,7 +388,7 @@ func (m *Module) invalidateConfiguredSourceStateLocked() {
 	m.dirFuncTbls = map[string]funcTables{}
 	m.classMergersErr, m.classMergersDone = nil, false
 	m.pkgTypes = slotTable[*types.Package]{}
-	m.targetDeclTypes = map[string]*types.Package{}
+	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
 	m.configuredDeclTypes = map[string]*types.Package{}
 	m.pkgResults = map[string]*PackageResult{}
@@ -1218,7 +1218,7 @@ func (m *Module) analyze(dir string, mi *moduleImporter, purpose analysisPurpose
 	if path, ok := importPathForDir(m.opts.ModuleRoot, m.opts.ModulePath, dir); ok {
 		pkgPath = path
 	}
-	targetImporter := newComponentTargetImporter(m, mi.external)
+	targetImporter := newComponentTargetImporterOn(m, mi.external, mi.walk)
 	// The root package is a transient preflight/discovery package, not a target
 	// declaration cache entry. Mark it active across both phases so an imported
 	// dependency cannot recursively construct a second root universe.

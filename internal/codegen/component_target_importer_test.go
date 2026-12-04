@@ -1241,7 +1241,7 @@ func Card(CardProps) gsx.Node { return nil }
 		t.Fatalf("imported Card params = %s, want exact authored signature", fact.raw.Params())
 	}
 	shipping := module.shippingTypes(uiDir)
-	exact := module.targetDeclTypes[uiDir]
+	exact := module.targetTypes(uiDir)
 	if shipping == nil || exact == nil || shipping == exact {
 		t.Fatalf("shipping/exact package caches = %p/%p, want distinct populated packages", shipping, exact)
 	}
@@ -1303,7 +1303,7 @@ func TestTargetInvalidationTraversesAlternatingAnalysisGraphs(t *testing.T) {
 	module.pkgTypes = slotTable[*types.Package]{}
 	for _, dir := range []string{leaf, middle, top} {
 		module.pkgTypes[dir] = filledSlot(types.NewPackage("example.com/app/"+filepath.Base(dir), filepath.Base(dir)))
-		module.targetDeclTypes[dir] = types.NewPackage("example.com/app/target/"+filepath.Base(dir), filepath.Base(dir))
+		module.targetDeclTypes[dir] = filledSlot(types.NewPackage("example.com/app/target/"+filepath.Base(dir), filepath.Base(dir)))
 		module.pkgResults[dir] = &PackageResult{}
 	}
 

@@ -249,7 +249,7 @@ type Module struct {
 	classMergersDone          bool                                // true once every configured merger has been validated
 	fset                      *token.FileSet                      // module-wide shared FileSet (see "FileSet" / "Growth" notes above)
 	pkgTypes                  slotTable[*types.Package]           // abs dir -> shipping-universe package slot, including retained Go-only intermediaries
-	targetDeclTypes           map[string]*types.Package           // abs dir -> exact-signature declarations; never aliases the shipping Props cache
+	targetDeclTypes           slotTable[*types.Package]           // abs dir -> exact-signature declaration slot; never aliases the shipping Props cache
 	targetDeclProvenance      componentTargetProvenanceCache      // abs dir -> logical component key -> exact authored declarations
 	configuredDeclTypes       map[string]*types.Package           // abs dir -> configured declaration-universe package cache
 	pkgResults                map[string]*PackageResult           // abs dir -> cached full analysis result (Package path only)
@@ -365,7 +365,7 @@ func Open(opts Options) (*Module, error) {
 		dirFuncTbls:               map[string]funcTables{},
 		rendererDirs:              map[string]bool{},
 		configuredSourceDirs:      map[string]bool{},
-		targetDeclTypes:           map[string]*types.Package{},
+		targetDeclTypes:           slotTable[*types.Package]{},
 		targetDeclProvenance:      componentTargetProvenanceCache{},
 		configuredDeclTypes:       map[string]*types.Package{},
 		sourcePackages:            map[string]projectSourcePackage{},
@@ -1288,7 +1288,7 @@ func (m *Module) rebuildFset() {
 	m.dirFuncTbls = map[string]funcTables{}
 	m.classMergersErr, m.classMergersDone = nil, false
 	m.pkgTypes = slotTable[*types.Package]{}
-	m.targetDeclTypes = map[string]*types.Package{}
+	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
 	m.configuredDeclTypes = map[string]*types.Package{}
 	m.pkgResults = map[string]*PackageResult{}
