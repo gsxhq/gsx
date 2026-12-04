@@ -22,8 +22,8 @@ var gsxDirWalks atomic.Int64
 // whole-module walk counters, the work counters of every Module the server has
 // held (codegen.IndexCounters), and what the warm Modules retain right now.
 // Names ending in "Retained" and ExternalClosureSize (summed over the warm
-// Modules) are gauges and PackagesInvalidatedMax is a high-water mark; the
-// rest are monotonic counters.
+// Modules) are gauges, PackagesInvalidatedMax and ExternalChecksInFlightMax
+// are high-water marks, and the rest are monotonic counters.
 func (a lspAnalyzer) Stats() map[string]int64 {
 	c := codegen.Counters()
 	w := a.mods.workCounters()
@@ -37,6 +37,7 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 		"ExternalPackagesChecked":    c.ExternalPackagesChecked,
 		"GoFilesParsed":              c.GoFilesParsed,
 		"ProjectGoFilesParsed":       c.ProjectGoFilesParsed,
+		"ExternalChecksInFlightMax":  c.ExternalChecksInFlightMax,
 		"GSXPackagesAnalyzed":        int64(w.GSXAnalyses),
 		"IndexedPackageAnalyses":     int64(w.PackageAnalyses),
 		"GoPackagesChecked":          int64(w.GoPackageAnalyses),

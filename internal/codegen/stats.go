@@ -35,20 +35,24 @@ type AnalysisCounters struct {
 	// main-module syntax for a Module's lazy store: a package's compiled
 	// files on its first use (project_syntax.go), and in-place swaps.
 	ProjectGoFilesParsed int64
+	// ExternalChecksInFlightMax is the most external-world package checks
+	// that have run at once in this process: a high-water mark, not a count.
+	ExternalChecksInFlightMax int64
 }
 
 // Counters returns the current process-wide analysis counters.
 func Counters() AnalysisCounters {
 	return AnalysisCounters{
-		ProjectLoadCalls:        int64(ProjectLoadCalls()),
-		ExternalWorldLoads:      ExternalWorldLoads(),
-		ExternalWorldHits:       ExternalWorldHits(),
-		MetadataLoads:           metadataLoads.Load(),
-		MetadataCacheHits:       metadataCacheHits.Load(),
-		TypedLoads:              typedLoads.Load(),
-		ExternalPackagesChecked: externalPackagesChecked.Load(),
-		GoFilesParsed:           goFilesParsed.Load(),
-		ProjectGoFilesParsed:    projectGoFilesParsed.Load(),
+		ProjectLoadCalls:          int64(ProjectLoadCalls()),
+		ExternalWorldLoads:        ExternalWorldLoads(),
+		ExternalWorldHits:         ExternalWorldHits(),
+		MetadataLoads:             metadataLoads.Load(),
+		MetadataCacheHits:         metadataCacheHits.Load(),
+		TypedLoads:                typedLoads.Load(),
+		ExternalPackagesChecked:   externalPackagesChecked.Load(),
+		GoFilesParsed:             goFilesParsed.Load(),
+		ProjectGoFilesParsed:      projectGoFilesParsed.Load(),
+		ExternalChecksInFlightMax: externalChecksInFlightMax.Load(),
 	}
 }
 
@@ -71,12 +75,7 @@ func (m *Module) recordInvalidation(n int) {
 	w := &m.work
 	w.invalidations.Add(1)
 	w.packagesInvalidated.Add(int64(n))
-	for {
-		cur := w.maxInvalidated.Load()
-		if int64(n) <= cur || w.maxInvalidated.CompareAndSwap(cur, int64(n)) {
-			return
-		}
-	}
+	raiseHighWater(&w.maxInvalidated, int64(n))
 }
 
 // RetainedCounts is what one Module holds in memory right now.
