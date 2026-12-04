@@ -54,7 +54,7 @@ type PackageName struct {
 // package at importPath — for auto-import completion of an UNIMPORTED qualifier
 // (`fmt.▮` where fmt is not yet imported). Like ResolveImportCandidates it is a
 // user-triggered slow path (never the Package() hot path) and serializes the
-// whole read on analysisMu against one analysis snapshot: candidate names,
+// whole read as a mutation (the analysis gate held exclusive) against one analysis snapshot: candidate names,
 // package identities, scopes, and the shared FileSet must all come from the same
 // generation.
 //
@@ -74,8 +74,8 @@ func (m *Module) PackageExportedSymbols(importPath string) []ExportedSymbol {
 	if importPath == "" {
 		return nil
 	}
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	m.maybeRebuildFset()
 	m.applyDirty()
 
@@ -110,8 +110,8 @@ func (m *Module) PackageExportedSymbols(importPath string) []ExportedSymbol {
 // same three sources ResolveImportCandidates's packageExports uses, in the same
 // precedence: an already-loaded external graph package (free, in-memory), a
 // main-module source package (rebuilt through the source declaration resolver),
-// or cached gc export data (the stdlib-table-only tail). Called under
-// analysisMu.
+// or cached gc export data (the stdlib-table-only tail). Called with the
+// analysis gate held exclusive.
 func (m *Module) exportSymbolPackage(importPath string) *types.Package {
 	graph := m.depGraphPackages()
 	if _, ok := graph.names[importPath]; ok {
@@ -180,12 +180,12 @@ func exportedSymbolDetail(obj types.Object, qf types.Qualifier) string {
 // stdlib table, filtered by Go's internal-visibility rule (stdpath.InternalVisible)
 // for dir and excluding dir's own package (a self-import would be invalid Go).
 //
-// User-triggered slow path (auto-import package-name completion), serialized on
-// analysisMu like ResolveImportCandidates. All lookups, never a filesystem scan.
+// User-triggered slow path (auto-import package-name completion), run as a
+// mutation like ResolveImportCandidates. All lookups, never a filesystem scan.
 // The result may be large (~1000 for a real module); the caller prefix-filters.
 func (m *Module) ImportablePackageNames(dir string) []PackageName {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	m.maybeRebuildFset()
 	m.applyDirty()
 

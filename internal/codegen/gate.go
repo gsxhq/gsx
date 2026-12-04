@@ -58,3 +58,83 @@ func (g *analysisGate) mutationPending() bool { return g.pending.Load() > 0 }
 
 // mutations returns the gate's epoch: how many mutations have run.
 func (g *analysisGate) mutations() uint64 { return g.epoch.Load() }
+
+// prologue names the work an entry point does before it analyzes: the steps
+// today's entry points ran first under the old analysis mutex. Each of them
+// changes what analysis reads, so it runs as a mutation, and only when it has
+// work to do (prologueDueLocked): a warm entry enters as a task directly and
+// never stalls the tasks already running.
+type prologue uint8
+
+const (
+	// prologueRefresh settles pending authored-Go overrides, rebuilds the
+	// FileSet when it is due (maybeRebuildFset), and applies the dirty set.
+	prologueRefresh prologue = 1 << iota
+	// prologueMergers validates the configured class mergers once.
+	prologueMergers
+	// prologueExternal loads the external importer.
+	prologueExternal
+)
+
+// steps returns a prologue whatever the Module's state.
+func steps(p prologue) func() prologue { return func() prologue { return p } }
+
+// enterTask enters the gate as a task once the prologue steps() names has
+// nothing left to do, running it as a mutation first when it has. steps is
+// evaluated inside the gate — shared, or exclusive after the refresh — so an
+// entry point can choose its steps from the Module's state, as Package does
+// from whether dir is a gsx package. An error from the prologue is the entry
+// point's, and it does not enter.
+func (m *Module) enterTask(steps func() prologue) (exit func(), err error) {
+	for {
+		m.gate.enterTask()
+		p := steps()
+		m.mu.Lock()
+		due := m.prologueDueLocked(p)
+		m.mu.Unlock()
+		if !due {
+			return m.gate.exitTask, nil
+		}
+		m.gate.exitTask()
+		m.gate.enterMutation()
+		err := m.runPrologue(steps)
+		m.gate.exitMutation()
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// prologueDueLocked reports whether any step of p has work to do. Assumes mu.
+func (m *Module) prologueDueLocked(p prologue) bool {
+	if p&prologueRefresh != 0 &&
+		(len(m.dirty) != 0 || len(m.goOverridesPending) != 0 || m.fsetRebuildDueLocked()) {
+		return true
+	}
+	if p&prologueMergers != 0 && !m.classMergers.has(cellKey) {
+		return true
+	}
+	return p&prologueExternal != 0 && m.opts.Bundle == nil && m.ext == nil
+}
+
+// runPrologue runs an entry point's prologue, in the order the entry points
+// always ran it: the refresh, then the steps chosen from the refreshed state.
+// Assumes the gate held exclusive.
+func (m *Module) runPrologue(steps func() prologue) error {
+	if steps()&prologueRefresh != 0 {
+		m.maybeRebuildFset()
+		m.applyDirty()
+	}
+	p := steps()
+	if p&prologueMergers != 0 {
+		if err := m.validateConfiguredMergers(); err != nil {
+			return err
+		}
+	}
+	if p&prologueExternal != 0 {
+		if _, err := m.externalImporter(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

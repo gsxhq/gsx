@@ -64,7 +64,7 @@ type moduleWorkCounters struct {
 	invalidations       atomic.Int64 // evictions of at least one retained package
 	packagesInvalidated atomic.Int64 // retained packages evicted, summed
 	maxInvalidated      atomic.Int64 // largest single eviction
-	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found analysisMu held
+	ephemeralDeclines   atomic.Int64 // TryAnalyzeEphemeral calls that found the analysis gate held
 	analysesInFlight    atomic.Int64 // walks running an analysis now
 	analysesInFlightMax atomic.Int64 // high-water mark of analysesInFlight
 }

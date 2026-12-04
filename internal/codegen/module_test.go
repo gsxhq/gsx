@@ -772,8 +772,9 @@ func TestModuleGenerateSkipsPackageOnScriptResolutionFailure(t *testing.T) {
 }
 
 // TestModuleConcurrentPackage verifies that concurrent calls to m.Package with
-// different dirs do not race. This test exercises the analysisMu fix that
-// serializes access to shared state (m.fset, m.pkgTypes, interpTemp via
+// different dirs do not race. Since parallel analysis step 3 the calls run as
+// concurrent tasks under the analysis gate, publishing through slots, so this
+// is a race probe of analysis itself (m.fset, m.pkgTypes, interpTemp via
 // generateFile). Multiple goroutines call m.Package concurrently on different
 // project packages within a single Module.
 func TestModuleConcurrentPackage(t *testing.T) {

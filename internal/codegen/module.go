@@ -139,29 +139,35 @@ type Options struct {
 // single analysis core consumed by generate, watch, the LSP, fmt, and the
 // playground.
 //
-// Concurrency contract: analysisMu serializes the top-level analysis entry
-// points — Package, Generate, typesPackage, AnalyzeEphemeral, GoPackageIndex
-// and ResolveImportCandidates — so that only one analysis runs on a given
-// Module at a time. The internal recursive path (typesPackageWith → analyze →
-// moduleImporter.Import → typesPackageWith) does NOT acquire analysisMu — it
-// runs within a held analysisMu and re-acquiring would deadlock.
+// Concurrency contract: the analysis gate (gate.go) orders every top-level
+// entry point. Analyses — Package, Generate, typesPackage, GoPackageIndex,
+// ReferenceScope and DependencyOrder — enter it shared, as tasks, and run side
+// by side. Everything that changes what analysis reads enters it exclusive, as
+// a mutation, and runs alone: an entry point's prologue (the fset rebuild,
+// applyDirty, the merger validation and the external importer's load, run
+// only when one of them has work to do), AnalyzeEphemeral, the source
+// refreshes, ResolveImportCandidates and the export-symbol reads. A pending
+// mutation stops new tasks; the running ones finish first. The internal
+// recursive path (typesPackageWith → analyze → moduleImporter.Import →
+// typesPackageWith) never enters the gate: it runs on its entry point's, and
+// entering again would deadlock behind a pending mutation.
 //
 // Every per-package result is published through a slot (slot.go; parallel
 // analysis spec, section 4.1): pkgTypes, goPkgAnalyses, targetDeclTypes,
 // configuredDeclTypes, pkgResults and parseCache are slot tables, and funcTbl,
-// rendererPkgs, rendererTbl, classMergers and dirFuncTbls are once-cells. mu
+// rendererPkgs, rendererTbl, classMergers, refGraph and dirFuncTbls are
+// once-cells. mu
 // guards every table, and is never held while a slot is computed or waited
 // on. Each entry point starts a walk, which owns the slots it claims and
 // finishes every one of them on every path; each analysis checks through an
 // error frame of its own, so a package's errors are its own imports' (section
-// 4.6). Analysis is still serial — AnalysesInFlightMax stays 1 — and running
-// independent roots in parallel is step 3 of the design.
+// 4.6). Tasks share those slots: two tasks joining one key compute it once.
 //
 // TryAnalyzeEphemeral is a non-blocking variant of the AnalyzeEphemeral entry
-// point: it acquires analysisMu via TryLock and returns acquired=false rather
-// than waiting when another entry point holds it. It composes with this
-// contract — the lock still serializes every entry point and stays
-// non-reentrant; TryLock only changes wait-vs-decline, never the invariant.
+// point: it enters the gate with tryMutation and returns acquired=false rather
+// than waiting when anything holds it. It composes with this contract — the
+// ephemeral analysis is still a mutation and the gate stays non-reentrant;
+// tryMutation only changes wait-vs-decline, never the invariant.
 //
 // Cache invalidation: SetOverride and ClearOverride compare against the frozen
 // saved-source state beneath the buffer and return the exact sorted affected
@@ -209,7 +215,7 @@ type Module struct {
 	goContext                 *GoCommandContext                   // complete Open-time Go command provenance; validated around every cold load
 	bundleProjectImportChecks map[string]bundleProjectImportCheck // Bundle local-Go transitive GSX guard, versioned by source membership epoch
 	overrides                 map[string][]byte                   // abs .gsx path -> in-memory source
-	ephemeral                 map[string][]byte                   // one-shot source overlay for AnalyzeEphemeral; non-nil only while it runs (under analysisMu)
+	ephemeral                 map[string][]byte                   // one-shot source overlay for AnalyzeEphemeral; non-nil only while it runs (a mutation)
 	ext                       types.Importer                      // lazily built external importer: extView behind the back-edge guard
 	extView                   *externalView                       // external packages typed on demand over metadata, into the external world
 	externalImportPaths       map[string]bool                     // exact path set of the metadata graph; safe retained superset for later GSX import edits
@@ -265,17 +271,16 @@ type Module struct {
 	sourceIndexBuildCount     int                                 // count of retained semantic index builds (observability; test hook)
 	goPackageAnalyses         int                                 // count of Go-only package analyses actually performed (observability; test hook)
 	shardBuilds               int                                 // count of package symbol-graph shards built (observability; IndexCounters)
-	refGraph                  *referenceGraph                     // reverse import graph for ReferenceScope; nil once any package's edges may have changed; guarded by mu
+	refGraph                  slotTable[*referenceGraph]          // once-cell: reverse import graph for ReferenceScope; nil once any package's edges may have changed
 	refGraphBuilds            int                                 // count of refGraph builds (observability; IndexCounters)
 	gsxParses                 int                                 // count of .gsx parse-cache misses (observability; IndexCounters)
 	work                      moduleWorkCounters                  // atomics; IndexCounters
 	factDirs                  map[string]int                      // dir -> number of sourceInventoryFacts entries in it, so isGsxPackage is a lookup; written only through setInventoryFactLocked, deleteInventoryFactLocked and replaceInventoryFactsLocked; guarded by mu
 	importDirs                map[string]importDirsEntry          // dir -> its module-local import dirs (referenceImportDirs), evicted with the dir's analysis; guarded by mu
-	shardMu                   sync.Mutex                          // serializes PackageShard's lazy build so a shard is built once per analysis
 	companionIndexSkips       int                                 // hand-written .go siblings left out of the package index because the retained syntax and the current bytes disagree (observability; test hook)
 	gcImporter                types.Importer                      // lazily built export-data importer for ResolveImportCandidates (see exportDataImporter); never used on the Package() hot path
 	mu                        sync.Mutex                          // guards overrides, ext, both type caches/results/facts, both import graphs, dirty, and gcImporter publication
-	analysisMu                sync.Mutex                          // serializes Package/Generate/typesPackage (see concurrency contract)
+	gate                      analysisGate                        // orders analyses (shared tasks) against mutations (see concurrency contract)
 }
 
 // defaultFsetRebuildBytes bounds the module-lifetime FileSet's project re-parse
@@ -668,6 +673,10 @@ func (m *Module) dirtyDirs() []string {
 // typed on first use, into the process-wide external world. Semantic
 // importers never use it for module-local packages: they re-check every local
 // directory from retained source in their own declaration universe.
+//
+// The load, and the rebuildFset a stale load retries through, run only in a
+// mutation: an entry point's prologue loads the importer before any of its
+// analysis runs (prologueExternal), so a task only ever finds it published.
 func (m *Module) externalImporter() (types.Importer, error) {
 	if m.opts.Bundle != nil {
 		// Bundle mode: the importer is prebuilt; no load. Returned directly
@@ -856,8 +865,7 @@ func (m *Module) externalLoads() int {
 // Lifetime/invalidation: cleared by rebuildFset (alongside ext), and a filter
 // package is Go source — any .go/go.mod change drives the watch loop
 // through reopen(), which builds fresh Modules, so an edit is naturally picked
-// up. Called only from analyze, which runs under analysisMu; the m.mu
-// double-check mirrors externalImporter.
+// up. Concurrent tasks asking for it share one load through the once-cell.
 func (m *Module) cachedFuncTables() (funcTables, error) {
 	if m.opts.Bundle != nil {
 		return m.opts.Bundle.tables(), nil
@@ -1216,15 +1224,22 @@ func (m *Module) rendererTableFor(dir string, filterPkgs []string) (rendererTabl
 // growth since the last load exceeds fsetRebuildBytes. Main-module syntax parsed
 // for the first time after the load is not growth: the load parsed it eagerly
 // before (project_syntax.go). A zero threshold disables it.
-// Called at the start of Package/Generate (under analysisMu), before applyDirty.
+// Called by an entry point's prologue (a mutation; runPrologue), before applyDirty.
 func (m *Module) maybeRebuildFset() {
 	m.settleGoOverrides()
 	m.mu.Lock()
-	over := m.sourceInventoryDirty || m.fsetRebuildBytes > 0 && m.fset.Base()-m.fsetBaseline-m.projectSyntax.firstParsed() > m.fsetRebuildBytes
+	over := m.fsetRebuildDueLocked()
 	m.mu.Unlock()
 	if over {
 		m.rebuildFset()
 	}
+}
+
+// fsetRebuildDueLocked reports whether maybeRebuildFset would rebuild: the
+// source inventory needs its atomic rebuild, or project re-parse growth is over
+// the threshold. Assumes mu.
+func (m *Module) fsetRebuildDueLocked() bool {
+	return m.sourceInventoryDirty || m.fsetRebuildBytes > 0 && m.fset.Base()-m.fsetBaseline-m.projectSyntax.firstParsed() > m.fsetRebuildBytes
 }
 
 // rebuildFset discards the grown project FileSet and the caches that hold positions
@@ -1234,7 +1249,7 @@ func (m *Module) maybeRebuildFset() {
 // and recaptures fsetBaseline; analyze re-parses into it. External types are not
 // dropped: they live in the external world, whose FileSet is never rebuilt. The import graph, dirty set, and overrides
 // survive (path/content-based), so reverse-dependency invalidation keeps working.
-// Assumes analysisMu held by the caller (Package/Generate); takes m.mu for the writes.
+// Assumes the analysis gate held exclusive (a mutation); takes m.mu for the writes.
 func (m *Module) rebuildFset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1313,10 +1328,16 @@ func (m *Module) companionIndexSkipCount() int {
 // loading anything: an editor opening a Go-only file must not pay for the
 // module-wide load.
 func (m *Module) Package(dir string) (*PackageResult, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	m.maybeRebuildFset()
-	m.applyDirty()
+	exit, err := m.enterTask(func() prologue {
+		if m.isGsxPackage(dir) {
+			return prologueRefresh | prologueMergers | prologueExternal
+		}
+		return prologueRefresh
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer exit()
 	if !m.isGsxPackage(dir) {
 		return nil, nil
 	}
@@ -1453,8 +1474,8 @@ func (m *Module) retainedPackage(dir string, w *walk) (res *PackageResult, shell
 // analysis never claims dir's pkgTypes slot, and the targetDeclProvenance entry
 // analyze writes for dir is snapshotted and restored afterward. Dependency
 // packages analyzed (and cached) along the way use their real sources — that
-// warmth is shared and desirable. Serialized under analysisMu like
-// Package/Generate. Source-level breakage returns a diagnostics-only
+// warmth is shared and desirable. Runs as a mutation: the overlay it installs
+// is read by every analysis, so no task runs beside it. Source-level breakage returns a diagnostics-only
 // PackageResult (nil Info/Types), mirroring Package's shell semantics.
 //
 // Cache-write audit (analyze's full body, module_importer.go:1032+, and every
@@ -1481,41 +1502,41 @@ func (m *Module) retainedPackage(dir string, w *walk) (res *PackageResult, shell
 // key on config/import-derived dirs whose real sources the overlay never
 // touches — shared warmth, not corruption.
 func (m *Module) AnalyzeEphemeral(dir, absPath string, src []byte) (*PackageResult, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	return m.analyzeEphemeralLocked(dir, absPath, src)
 }
 
 // TryAnalyzeEphemeral is the non-blocking sibling of AnalyzeEphemeral. It
-// attempts analysisMu.TryLock; if the lock is already held by an in-flight
-// top-level entry point (a background Package/Generate, or another ephemeral
-// run) it returns (nil, false, nil) immediately instead of blocking. On
-// acquisition (acquired == true) it runs the identical body as
-// AnalyzeEphemeral and returns the same (result, err) pair — when the Module
-// is uncontended TryLock succeeds at once, so the caller sees no difference.
+// enters the analysis gate with tryMutation; if anything already holds the
+// gate (a background Package/Generate task, a walk, or another mutation) it
+// returns (nil, false, nil) immediately instead of blocking. On entry
+// (acquired == true) it runs the identical body as AnalyzeEphemeral and
+// returns the same (result, err) pair — when the Module is uncontended the
+// entry succeeds at once, so the caller sees no difference.
 //
 // This is the insurance the LSP completion/nav handlers use unconditionally:
-// they run inline on the single dispatch goroutine, so blocking on analysisMu
-// behind a ~1 s background Package would stall the whole server. TryLock lets
+// they run inline on the single dispatch goroutine, so blocking on the gate
+// behind a ~1 s background Package would stall the whole server. Declining lets
 // them fall back to a retained-snapshot answer (or reply empty/null) instead.
-// TryLock composes cleanly with the concurrency contract above: analysisMu
-// still serializes every top-level entry point and is still non-reentrant —
+// It composes cleanly with the concurrency contract above: the ephemeral
+// analysis is still a mutation and the gate is still non-reentrant —
 // TryAnalyzeEphemeral simply declines to enter rather than waiting, and the
-// not-acquired path touches no analysisMu-guarded state at all.
+// not-acquired path touches no gate-ordered state at all.
 func (m *Module) TryAnalyzeEphemeral(dir, absPath string, src []byte) (*PackageResult, bool, error) {
-	if !m.analysisMu.TryLock() {
+	if !m.gate.tryMutation() {
 		m.work.ephemeralDeclines.Add(1)
 		return nil, false, nil
 	}
-	defer m.analysisMu.Unlock()
+	defer m.gate.exitMutation()
 	res, err := m.analyzeEphemeralLocked(dir, absPath, src)
 	return res, true, err
 }
 
 // analyzeEphemeralLocked is the shared body of AnalyzeEphemeral and
-// TryAnalyzeEphemeral. It assumes analysisMu is already held by the caller
-// (non-reentrant, per the concurrency contract) and does not acquire or
-// release it.
+// TryAnalyzeEphemeral. It assumes the caller holds the analysis gate exclusive
+// (non-reentrant, per the concurrency contract) and does not enter or leave
+// it.
 func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*PackageResult, error) {
 	m.maybeRebuildFset()
 	m.applyDirty()
@@ -1599,10 +1620,11 @@ func (m *Module) analyzeEphemeralLocked(dir, absPath string, src []byte) (*Packa
 // slice (analyze adds them to the bag). The golden corpus test drives this path
 // directly, so type-error corpus cases are validated byte-for-byte.
 func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	m.maybeRebuildFset()
-	m.applyDirty()
+	exit, err := m.enterTask(steps(prologueRefresh | prologueMergers | prologueExternal))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer exit()
 	if err := m.validateConfiguredMergers(); err != nil {
 		return nil, nil, err
 	}

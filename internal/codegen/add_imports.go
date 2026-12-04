@@ -264,8 +264,8 @@ func (m *Module) ResolveImportCandidates(dir, name, symbol string) []string {
 	// all come from one analysis generation. This is a user-triggered slow path,
 	// so serialize the complete operation with Package/Generate instead of
 	// capturing a split snapshot and trying to reconcile it after the fact.
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	m.maybeRebuildFset()
 	m.applyDirty()
 
@@ -443,7 +443,7 @@ func (m *Module) packageExports(graph depGraph, resolver *sourceDeclResolver, pa
 // only by ResolveImportCandidates (a user-triggered code-action path, never
 // Package()'s hot path) to answer "does this stdlib table candidate export
 // symbol X" without a fresh packages.Load. ResolveImportCandidates holds
-// analysisMu for the complete enumeration-and-filter operation; m.mu only
+// the analysis gate exclusive for the complete enumeration-and-filter operation; m.mu only
 // protects publication of the cached field.
 func (m *Module) exportDataImporter() types.Importer {
 	m.mu.Lock()
@@ -455,7 +455,7 @@ func (m *Module) exportDataImporter() types.Importer {
 }
 
 // importExportData calls Import on the cached gc export-data importer. Its sole
-// caller is ResolveImportCandidates, whose analysisMu critical section
+// caller is ResolveImportCandidates, whose exclusive gate entry
 // serializes the gc importer's mutable cache together with the authoritative
 // package snapshot.
 func (m *Module) importExportData(path string) (*types.Package, error) {

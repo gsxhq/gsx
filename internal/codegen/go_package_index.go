@@ -34,7 +34,7 @@ type goPackageAnalysis struct {
 	// callers build it once; a failed build is retried by the next caller.
 	indexMu sync.Mutex
 	index   *sourceintel.Index
-	shard   *sourceintel.SymbolGraph // built lazily by PackageShard; guarded by Module.shardMu
+	shard   slotTable[*sourceintel.SymbolGraph] // once-cell: built lazily by PackageShard; guarded by Module.mu
 }
 
 // goPackageAnalysisWith type-checks one Go-only main-module package inside the
@@ -174,10 +174,11 @@ func (m *Module) goPackageIndexAnalysis(dir string) (*goPackageAnalysis, error) 
 	if !m.opts.IndexGoPackages {
 		return nil, fmt.Errorf("codegen: Go package index of %s: the Module was not opened with IndexGoPackages", dir)
 	}
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	m.maybeRebuildFset()
-	m.applyDirty()
+	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
+	if err != nil {
+		return nil, err
+	}
+	defer exit()
 	ext, err := m.externalImporter()
 	if err != nil {
 		return nil, err

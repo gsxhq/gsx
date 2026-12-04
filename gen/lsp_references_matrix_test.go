@@ -682,10 +682,12 @@ func TestReferencesCounterGates(t *testing.T) {
 			s.open("extra0.gsx", nav.files["extra0.gsx"]+"\n")
 			fromGo(s)
 		})
-		// Analysis is serial (parallel analysis, step 2): one walk at a time,
-		// however its dependency analyses nest.
-		if got := nav.counters(t).AnalysesInFlightMax; got != 1 {
-			t.Fatalf("AnalysesInFlightMax = %d, want 1", got)
+		// Independent entry points (a buffer's diagnostics, a references walk)
+		// run side by side under the analysis gate (parallel analysis, step
+		// 3), so the high-water mark depends on timing; the work counts above
+		// do not. TestAnalysisSchedulerRendezvous pins the parallelism itself.
+		if got := nav.counters(t).AnalysesInFlightMax; got < 1 {
+			t.Fatalf("AnalysesInFlightMax = %d, want at least 1", got)
 		}
 		return steps
 	}

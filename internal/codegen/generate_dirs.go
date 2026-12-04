@@ -41,7 +41,7 @@ func GenerateDirs(moduleRoot string, dirs []string, opts Options, override map[s
 	// Validate the complete global + per-directory merger set only after every
 	// in-memory source override is installed, using the Module's one authoritative
 	// configured-declaration graph.
-	if err := m.validateConfiguredMergers(); err != nil {
+	if err := m.ValidateConfiguredMergers(); err != nil {
 		return nil, fmt.Errorf("codegen: GenerateDirs: %w", err)
 	}
 	result := make(map[string]DirResult, len(dirs))

@@ -118,20 +118,19 @@ func (m *Module) PackageShard(dir string) (*sourceintel.SymbolGraph, error) {
 	return m.cachedShard(&analysis.shard, analysis.index, analysis.pkg)
 }
 
-// cachedShard returns *slot, keying index into it on first use. slot is a
-// field of the analysis index and pkg come from, which is what ties the
-// shard's lifetime to that analysis.
-func (m *Module) cachedShard(slot **sourceintel.SymbolGraph, index *sourceintel.Index, pkg *types.Package) (*sourceintel.SymbolGraph, error) {
-	m.shardMu.Lock()
-	defer m.shardMu.Unlock()
-	if *slot != nil {
-		return *slot, nil
-	}
-	*slot = sourceintel.NewPackageShard(index, sourceintel.NewKeyer(pkg))
+// cachedShard returns cell's shard, keying index into it once: concurrent
+// callers share one build. cell is a field of the analysis index and pkg come
+// from, which is what ties the shard's lifetime to that analysis.
+func (m *Module) cachedShard(cell *slotTable[*sourceintel.SymbolGraph], index *sourceintel.Index, pkg *types.Package) (*sourceintel.SymbolGraph, error) {
 	m.mu.Lock()
-	m.shardBuilds++
-	m.mu.Unlock()
-	return *slot, nil
+	defer m.mu.Unlock()
+	return onceLocked(&m.mu, cell, cellKey, &walk{}, func() (*sourceintel.SymbolGraph, error) {
+		shard := sourceintel.NewPackageShard(index, sourceintel.NewKeyer(pkg))
+		m.mu.Lock()
+		m.shardBuilds++
+		m.mu.Unlock()
+		return shard, nil
+	}, keepAlways[*sourceintel.SymbolGraph])
 }
 
 // ReferenceScope returns the sorted dirs whose shards can hold an occurrence of
@@ -157,15 +156,11 @@ func (m *Module) cachedShard(slot **sourceintel.SymbolGraph, index *sourceintel.
 // gsxOnly keeps only packages that author .gsx: the caller answering a .go
 // cursor wants .gsx locations alone, and only gsx packages index .gsx files.
 func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	return m.referenceScopeLocked(importPath, gsxOnly)
-}
-
-// referenceScopeLocked is ReferenceScope. Assumes analysisMu.
-func (m *Module) referenceScopeLocked(importPath string, gsxOnly bool) ([]string, error) {
-	m.maybeRebuildFset()
-	m.applyDirty()
+	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
+	if err != nil {
+		return nil, err
+	}
+	defer exit()
 	if _, err := m.externalImporter(); err != nil {
 		return nil, err
 	}
@@ -251,14 +246,22 @@ func (g *referenceGraph) closure(seeds []string) []string {
 	return out
 }
 
-// cachedReferenceGraph returns the reverse import graph, building it when an
-// invalidation dropped it. Assumes analysisMu and a ready inventory.
+// cachedReferenceGraph returns the reverse import graph, building it once when
+// an invalidation dropped it: concurrent scopes share one build. Assumes a
+// task's entry and a ready inventory.
 func (m *Module) cachedReferenceGraph() *referenceGraph {
 	m.mu.Lock()
-	if graph := m.refGraph; graph != nil {
-		m.mu.Unlock()
-		return graph
-	}
+	defer m.mu.Unlock()
+	graph, _ := onceLocked(&m.mu, &m.refGraph, cellKey, &walk{}, func() (*referenceGraph, error) {
+		return m.buildReferenceGraph(), nil
+	}, keepAlways)
+	return graph
+}
+
+// buildReferenceGraph builds the reverse import graph from the source
+// inventory and every package's import dirs.
+func (m *Module) buildReferenceGraph() *referenceGraph {
+	m.mu.Lock()
 	gsxPaths := map[string][]string{}
 	incomplete := map[string]bool{}
 	// A dir is a gsx package exactly when isGsxPackage says so: it holds any
@@ -296,7 +299,6 @@ func (m *Module) cachedReferenceGraph() *referenceGraph {
 		}
 	}
 	m.mu.Lock()
-	m.refGraph = graph
 	m.refGraphBuilds++
 	m.mu.Unlock()
 	return graph
@@ -306,8 +308,9 @@ func (m *Module) cachedReferenceGraph() *referenceGraph {
 // with the dir's analysis (invalidateScopeLocked), which also drops the
 // reverse graph: only an edit to dir's own sources changes its import specs,
 // and an edit's affected set always contains the edited dir. A world reload
-// (rebuildFset) or a whole-scope invalidation drops every entry. Assumes
-// analysisMu.
+// (rebuildFset) or a whole-scope invalidation drops every entry. Assumes a
+// task's entry; concurrent tasks asking for one dir may both compute it, and
+// write the same answer.
 func (m *Module) cachedImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
 	m.mu.Lock()
 	entry, ok := m.importDirs[dir]
@@ -337,7 +340,7 @@ type importDirsEntry struct {
 // files' imports and its configured imports — what recordImports records once
 // the package is analyzed. For a Go-only package they are its retained syntax
 // imports. No .gsx is parsed; a package's Go syntax is parsed here if nothing
-// used it before (project_syntax.go). Assumes analysisMu.
+// used it before (project_syntax.go). Assumes a task's entry.
 func (m *Module) referenceImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
 	known := !factsIncomplete
 	var paths []string

@@ -436,7 +436,7 @@ func (m *Module) invalidateScopeLocked(scope invalidationScope) []string {
 // seed invalidates every retained package classification while preserving the
 // external importer/filter state. This supersedes the coarse whole-cache reset.
 //
-// Threading: Invalidate takes m.mu but is NOT serialized by analysisMu, so callers
+// Threading: Invalidate takes m.mu but does not enter the analysis gate, so callers
 // must not invoke it concurrently with an in-flight Package/Generate on the same
 // Module. Deleting a key detaches an in-flight slot, which then never
 // republishes, but the rest of the analysis state makes no such promise yet.
@@ -456,10 +456,9 @@ func (m *Module) Invalidate(dirs ...string) {
 // inventory exists (Bundle and graph-only tests), the complete closure is
 // returned because there is no authoritative source classification to apply.
 //
-// Threading: like Invalidate, Dependents takes m.mu but is NOT serialized by analysisMu,
-// so callers must not invoke it concurrently with an in-flight Package/Generate on the
-// same Module (the recursive importer reads the graph under analysisMu without m.mu). The
-// watch loop is single-goroutine, so this holds.
+// Threading: like Invalidate, Dependents takes m.mu but does not enter the analysis
+// gate, so it reads the graph as it stands: an in-flight Package/Generate may still be
+// recording edges. The watch loop is single-goroutine, so it never overlaps one.
 func (m *Module) Dependents(dir string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -479,7 +478,7 @@ func (m *Module) Dependents(dir string) []string {
 // applyDirty consumes the pending-dirty set (populated by SetOverride): it drops
 // the ordinary reverse-closure, or all renderer-dependent analysis state when a
 // seed is a configured module-local renderer dir, then clears the set. Called at
-// the start of each Package/Generate run (under analysisMu).
+// the start of each Package/Generate run (a prologue mutation).
 func (m *Module) applyDirty() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -876,8 +875,11 @@ const (
 // typesPackage type-checks dir's skeletons (building a fresh importer rooted at
 // dir) and returns/caches the *types.Package. Entry point for external callers.
 func (m *Module) typesPackage(dir string) (*types.Package, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	exit, err := m.enterTask(steps(prologueExternal))
+	if err != nil {
+		return nil, err
+	}
+	defer exit()
 	ext, err := m.externalImporter()
 	if err != nil {
 		return nil, err

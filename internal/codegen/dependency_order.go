@@ -38,17 +38,17 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 		return append([]string(nil), dirs...)
 	}
 
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	m.maybeRebuildFset()
-	m.applyDirty()
+	p := prologueRefresh
 	if m.opts.Bundle == nil && !m.opts.SourceOnly {
 		// Companion imports need the source inventory. If it cannot load, the
 		// first analysis reports that; one failed load here is enough.
-		if _, err := m.externalImporter(); err != nil {
-			return append([]string(nil), dirs...)
-		}
+		p |= prologueExternal
 	}
+	exit, err := m.enterTask(steps(p))
+	if err != nil {
+		return append([]string(nil), dirs...)
+	}
+	defer exit()
 
 	order := make([]string, 0, len(dirs))
 	visited := map[string]bool{}
@@ -107,8 +107,8 @@ func (m *Module) prefetchExternal(roots map[string]bool) {
 // typesPackageWith does, and adds the external packages its analysis imports to
 // external: its own non-local imports and, for a GSX package, the runtime and
 // the configured packages, which are checked with bodies (configured). A
-// main-module path among them is skipped by externalView.prefetch. Assumes
-// analysisMu.
+// main-module path among them is skipped by externalView.prefetch. Assumes a
+// task's entry.
 func (m *Module) shippingImports(dir string, external map[string]bool) []string {
 	m.mu.Lock()
 	ready := m.sourceInventoryReady

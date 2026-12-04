@@ -163,7 +163,7 @@ func TestGoOverrideEditsMatchFreshAnalysis(t *testing.T) {
 }
 
 // TestGoOverrideSurvivesWithdrawnGSXReload replays an interleaving the LSP
-// can produce, since it calls SetOverride without analysisMu: a .go edit is
+// can produce, since it calls SetOverride outside the analysis gate: a .go edit is
 // pending while a .gsx import edit has already scheduled a reload; the next
 // analysis settles the .go edit into that reload; then, before the reload
 // runs, a concurrent .gsx edit withdraws its reason. The .go edit must still
@@ -190,9 +190,9 @@ func TestGoOverrideSurvivesWithdrawnGSXReload(t *testing.T) {
 	// An import outside the loaded world schedules a reload for a .gsx reason.
 	m.SetOverride(pageGsx, []byte("package page\n\nimport (\n\t\"encoding/xml\"\n\t\"example.com/app/model\"\n)\n\nvar _ = xml.Header\n\ncomponent Page(label model.Label) { <p>{model.Format(label)}</p> }\n"))
 	m.SetOverride(filepath.Join(root, "model", "model.go"), []byte("package model\n\ntype Label string\n\nfunc Format(l Label, n int) string { return string(l) }\n"))
-	m.analysisMu.Lock()
+	m.gate.enterMutation()
 	m.settleGoOverrides() // the first half of maybeRebuildFset
-	m.analysisMu.Unlock()
+	m.gate.exitMutation()
 	m.SetOverride(pageGsx, []byte(pageSrc)) // withdraws the .gsx reason
 	r, err := m.Package(pageDir)
 	if err != nil {

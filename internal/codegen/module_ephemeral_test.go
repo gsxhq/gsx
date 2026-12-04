@@ -206,11 +206,11 @@ func TestTryAnalyzeEphemeralUncontended(t *testing.T) {
 	}
 }
 
-// TestTryAnalyzeEphemeralContended proves the insurance: while analysisMu is
-// held (modeling an in-flight background Package/Generate), TryAnalyzeEphemeral
-// declines rather than blocks — acquired=false, nil result, no error, and it
-// returns promptly. The test holds the real analysisMu directly (same-package
-// access, no export needed and no sleep-based synchronization).
+// TestTryAnalyzeEphemeralContended proves the insurance: while a task holds
+// the analysis gate (modeling an in-flight background Package/Generate),
+// TryAnalyzeEphemeral declines rather than blocks — acquired=false, nil result,
+// no error, and it returns promptly. The test enters the real gate directly
+// (same-package access, no export needed and no sleep-based synchronization).
 func TestTryAnalyzeEphemeralContended(t *testing.T) {
 	m, dir, pagePath := newEphemeralTestModule(t)
 	src := []byte("package page\n\ncomponent Home(user User) {\n\t<div>{ user.Name }</div>\n}\n")
@@ -219,12 +219,12 @@ func TestTryAnalyzeEphemeralContended(t *testing.T) {
 		t.Fatalf("baseline Package: %v", err)
 	}
 
-	// Hold the same lock every top-level entry point takes.
-	m.analysisMu.Lock()
+	// Hold the gate as a running task would.
+	m.gate.enterTask()
 	start := time.Now()
 	res, acquired, err := m.TryAnalyzeEphemeral(dir, pagePath, src)
 	elapsed := time.Since(start)
-	m.analysisMu.Unlock()
+	m.gate.exitTask()
 
 	if acquired {
 		t.Fatal("TryAnalyzeEphemeral acquired the lock while it was held; want acquired=false")
