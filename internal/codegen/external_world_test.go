@@ -753,7 +753,7 @@ func TestDependencyOrderPrefetchesExternalClosure(t *testing.T) {
 	// than index a package without them.
 	m.mu.Lock()
 	for _, dir := range dirs {
-		if a := m.goPkgAnalyses[dir]; a == nil || a.info != nil {
+		if a, _ := m.goPkgAnalyses.filled(dir); a == nil || a.info != nil {
 			m.mu.Unlock()
 			t.Fatalf("%s: analysis %+v, want one with no identifier maps", dir, a)
 		}

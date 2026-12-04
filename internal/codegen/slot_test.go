@@ -213,3 +213,11 @@ func (m *Module) shippingTypes(dir string) *types.Package {
 	p, _ := m.pkgTypes.filled(dir)
 	return p
 }
+
+// goAnalysis returns dir's retained Go-only analysis, nil when none is filled.
+func (m *Module) goAnalysis(dir string) *goPackageAnalysis {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, _ := m.goPkgAnalyses.filled(dir)
+	return a
+}

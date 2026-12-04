@@ -392,7 +392,7 @@ func (m *Module) invalidateConfiguredSourceStateLocked() {
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
 	m.configuredDeclTypes = map[string]*types.Package{}
 	m.pkgResults = map[string]*PackageResult{}
-	m.goPkgAnalyses = map[string]*goPackageAnalysis{}
+	m.goPkgAnalyses = slotTable[*goPackageAnalysis]{}
 	m.importDirs = nil
 	m.refGraph = nil
 }

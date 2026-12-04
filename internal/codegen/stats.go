@@ -111,7 +111,7 @@ func (m *Module) Retained() RetainedCounts {
 	defer m.mu.Unlock()
 	return RetainedCounts{
 		PackageResults:   len(m.pkgResults),
-		GoAnalyses:       len(m.goPkgAnalyses),
+		GoAnalyses:       m.goPkgAnalyses.filledLen(),
 		TypesPackages:    m.pkgTypes.filledLen(),
 		ExternalPackages: m.extView.typed(),
 	}
@@ -157,7 +157,7 @@ func (m *Module) retainedDirsLocked() int {
 		}
 	}
 	for dir := range m.goPkgAnalyses {
-		if m.pkgTypes.has(dir) {
+		if !m.goPkgAnalyses.has(dir) || m.pkgTypes.has(dir) {
 			continue
 		}
 		if _, ok := m.pkgResults[dir]; !ok {
@@ -200,6 +200,5 @@ func (m *Module) retainedShippingLocked(dir string) bool {
 	if _, ok := m.pkgResults[dir]; ok {
 		return true
 	}
-	_, ok := m.goPkgAnalyses[dir]
-	return ok
+	return m.goPkgAnalyses.has(dir)
 }
