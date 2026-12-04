@@ -1,6 +1,6 @@
 # Parallel package analysis
 
-Status: draft for maintainer review, 2026-12-04. The parallel-analysis half of the lazy world spec's open risk ("C5 cold stays unmet", `2026-12-02-lazy-world-loading-design.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
+Status: accepted 2026-12-04 (decisions in section 8); the serial fixes (decision 7) come first. The parallel-analysis half of the lazy world spec's open risk ("C5 cold stays unmet", `2026-12-02-lazy-world-loading-design.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
 
 ## 1. Goal, non-goals, verdict
 
@@ -235,16 +235,16 @@ CI cannot observe concurrency by timing. The gates use a **rendezvous hook**: a 
 - **Memory.** Peak RSS with N workers is unmeasured, and GC stops being free once workers use the idle cores.
 - **Plan drift.** A new import source the plan does not know costs parallelism silently in production; only the `UnplannedImports` gate sees it.
 
-**Decisions for the maintainer.**
-1. C5 cold p50 is 2 s and this design's floor is 2.6–2.9 s. Keep the target and schedule persisted shards, or re-set it after step 3's measurement?
-2. Pool size: `GOMAXPROCS`, as gopls and the external world do, or a fixed cap (8, where returns flatten), given gsx runs beside gopls? Is an environment override wanted?
-3. Do `generate`, `watch` and `dev` move in the same release as the LSP (step 5), or after the LSP has run on the scheduler for a release?
-4. Cancellation at package boundaries leaves up to 0.5 s of running work on eos-shape. Is that enough, or should `analyze` take a context?
-5. Failed analyses are not memoized today, so each importer repeats them. Keep that exactly, or memoize failures until the next mutation (fewer analyses in broken states, different counters)?
-6. Does the 564 MB cold-session ceiling (C8) bind the parallel steps, or is it re-set after step 3 as it was after lazy world step 2?
-7. Should the serial findings in 2.5 (`invalidSemanticTypeSeen`, double Go checks, the declaration-universe re-check, the graph-cache miss) be fixed before step 3? They shorten both the total and the critical path, and they need no concurrency.
-8. Should Module-backed tests pin the pool to one worker by default, with concurrency tests opting in, to keep the suite's cost profile as it is?
-9. The largest package is 0.47 s of the 1.0 s critical path. Is intra-package parallelism (per-file skeleton and discovery work) worth a later spec, or is that package an outlier to ignore?
+**Decisions** (settled by the maintainer, 2026-12-04).
+1. **C5 target:** re-set after step 3 is measured; persisted shards stay deferred with the on-disk cache.
+2. **Pool:** one process-wide pool capped at 8 workers, with an environment override.
+3. **generate, watch, dev:** one release after the LSP runs on the scheduler.
+4. **Cancellation:** at package boundaries; `analyze` stays context-free.
+5. **Failed analyses:** not memoized, exactly as today.
+6. **C8:** measured at step 3 and re-set then, as after lazy world step 2.
+7. **Serial fixes first:** `invalidSemanticTypeSeen`, the double Go checks and the declaration-universe re-check land before step 3. The graph-cache miss is fixed (#295: an excluded cgo file no longer disables the cache).
+8. **Tests:** Module-backed tests default to one worker; concurrency tests opt in.
+9. **Intra-package parallelism:** not now; revisit if the largest package still dominates after step 3.
 
 ## Sources
 
