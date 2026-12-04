@@ -14,13 +14,23 @@ import (
 
 // componentTargetImporter resolves module-local GSX packages from current
 // exact-signature declaration skeletons and delegates every other import to the
-// already-warm external importer. loading is a per-analysis recursion stack;
-// completed packages live only in Module.targetDeclTypes.
+// already-warm external importer. loading is the recursion stack of one root
+// analysis, shared by its frames; completed packages live only in
+// Module.targetDeclTypes.
+//
+// Like moduleImporter, it is one package's error frame: each declaration check
+// runs through its own child, so sourceErr is the first source error of that
+// package's own imports (parallel analysis spec, section 4.6).
 type componentTargetImporter struct {
 	module    *Module
 	external  types.Importer
 	loading   map[string]bool
 	sourceErr error
+}
+
+// child returns a fresh frame sharing importer's recursion stack.
+func (importer *componentTargetImporter) child() *componentTargetImporter {
+	return &componentTargetImporter{module: importer.module, external: importer.external, loading: importer.loading}
 }
 
 func newComponentTargetImporter(module *Module, external types.Importer) *componentTargetImporter {
@@ -81,6 +91,7 @@ func (m *Module) targetDeclarationPackage(dir string, importer *componentTargetI
 	}
 	importer.loading[dir] = true
 	defer delete(importer.loading, dir)
+	importer = importer.child() // this declaration check's own error frame
 
 	parsed, err := m.parsePackageWithFset(dir, m.fset)
 	if err != nil {
