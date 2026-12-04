@@ -28,7 +28,7 @@ type ClassMergerRef struct {
 // second, differently-keyed world at session startup instead of sharing the
 // one this Module is about to load anyway — exactly the duplicate cold load
 // gen.TestWatchSession_ConfiguredModuleWorldBudget pins against. The result is
-// memoized on m (classMergersDone), so a later Generate's own defense-in-depth
+// memoized on m (the classMergers once-cell), so a later Generate's own defense-in-depth
 // call is a no-op.
 //
 // Holds analysisMu, like every other top-level entry point and like the

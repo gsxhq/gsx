@@ -112,7 +112,7 @@ func TestFmtPathDoesNotResolveLocalRenderer(t *testing.T) {
 		t.Fatalf("filterTableLoads = %d; want one cached filter-only load", got)
 	}
 	m.mu.Lock()
-	resolved := m.rendererPkgsDone || m.rendererTblDone
+	resolved := m.rendererPkgs[cellKey] != nil || m.rendererTbl[cellKey] != nil
 	m.mu.Unlock()
 	if resolved {
 		t.Fatal("fmt path resolved the module renderer registry")

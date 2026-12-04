@@ -78,7 +78,7 @@ func TestLocalFilterUsesAuthoritativeSourceGraphAndInvalidatesWarm(t *testing.T)
 		t.Fatalf("cold output did not classify FilterContext as context.Context:\n%s", generated)
 	}
 	key := "example.com/app/page\x00" + strings.Join(dedupFilterPkgs([]string{"example.com/app/filters"}), "\x00")
-	if !m.dirFuncTbls[key].filters["fresh"].wantsCtx {
+	if !m.dirFuncTbls[key].value.filters["fresh"].wantsCtx {
 		t.Fatal("cold filter table did not retain ctx-taking classification")
 	}
 	var watchesPage bool
@@ -97,7 +97,7 @@ type Classes = []string
 component Card(title string) { <span>{title}</span> }
 `))
 	_, _, _ = m.Generate(pageDir)
-	if m.dirFuncTbls[key].filters["fresh"].wantsCtx {
+	if m.dirFuncTbls[key].value.filters["fresh"].wantsCtx {
 		t.Fatal("leaf edit retained the stale ctx-taking filter table through the Go-only package")
 	}
 	if got := m.externalLoads(); got != 1 {
@@ -139,7 +139,7 @@ component Card(title string) { <span>{title}</span> }
 `))
 	_, _, _ = m.Generate(pageDir)
 	key := "example.com/app/page\x00" + strings.Join(dedupFilterPkgs(nil), "\x00")
-	if m.dirFuncTbls[key].filters["fresh"].wantsCtx {
+	if m.dirFuncTbls[key].value.filters["fresh"].wantsCtx {
 		t.Fatal("leaf edit retained stale ctx classification for explicit alias")
 	}
 	if got := m.externalLoads(); got != 1 {

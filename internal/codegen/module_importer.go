@@ -381,12 +381,8 @@ func addReverseGraphDirs(dirs map[string]bool, graph map[string]map[string]bool)
 // these signatures can alter emitted lowering. The external importer stays
 // warm. Assumes m.mu.
 func (m *Module) invalidateConfiguredSourceStateLocked() {
-	m.funcTbl, m.funcTblErr, m.funcTblDone = funcTables{}, nil, false
-	m.rendererPkgs, m.rendererLocal = nil, nil
-	m.rendererPkgsErr, m.rendererPkgsDone = nil, false
-	m.rendererTbl, m.rendererTblErr, m.rendererTblDone = nil, nil, false
-	m.dirFuncTbls = map[string]funcTables{}
-	m.classMergersErr, m.classMergersDone = nil, false
+	m.funcTbl, m.rendererPkgs, m.rendererTbl = nil, nil, nil
+	m.dirFuncTbls, m.classMergers = nil, nil
 	m.pkgTypes = slotTable[*types.Package]{}
 	m.targetDeclTypes = slotTable[*types.Package]{}
 	m.targetDeclProvenance = componentTargetProvenanceCache{}
@@ -2013,7 +2009,7 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 	}
 	defer func() {
 		if !finished {
-			finish(parseCacheEntry{hash: hash, classifier: classifier}, errParseAbandoned)
+			finish(parseCacheEntry{hash: hash, classifier: classifier}, errComputationAbandoned)
 		}
 	}()
 
@@ -2050,10 +2046,6 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 	finish(parseCacheEntry{hash: hash, classifier: classifier, file: f, whitespace: whitespace}, nil)
 	return gsxast.CloneFile(f), whitespace, nil
 }
-
-// errParseAbandoned finishes a parse claim whose parser panicked, so its
-// waiters are released; the panic itself propagates to the claiming caller.
-var errParseAbandoned = errors.New("codegen: gsx parse abandoned")
 
 // parsePackageWithFset parses every .gsx in dir into the provided fset and
 // returns the private package owner for the one preprocessing transition. The

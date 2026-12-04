@@ -317,11 +317,12 @@ func Bad(value Missing) gsx.Node { return <span/> }
 	if err == nil {
 		t.Fatal("renderer package resolution succeeded; want bad registration failure")
 	}
-	if len(packages) != 0 || len(local) != 0 || len(m.rendererPkgs) != 0 || len(m.rendererLocal) != 0 {
-		t.Fatalf("partial renderer state escaped: returned packages=%v local=%v cached packages=%v local=%v", packages, local, m.rendererPkgs, m.rendererLocal)
+	cell := m.rendererPkgs[cellKey]
+	if cell == nil || cell.state != slotFilled || cell.err == nil {
+		t.Fatalf("failure cache = %+v, want atomic cached failure", cell)
 	}
-	if !m.rendererPkgsDone || m.rendererPkgsErr == nil {
-		t.Fatalf("failure cache done=%t err=%v, want atomic cached failure", m.rendererPkgsDone, m.rendererPkgsErr)
+	if len(packages) != 0 || len(local) != 0 || len(cell.value.byPath) != 0 || len(cell.value.local) != 0 {
+		t.Fatalf("partial renderer state escaped: returned packages=%v local=%v cached packages=%v local=%v", packages, local, cell.value.byPath, cell.value.local)
 	}
 }
 
@@ -587,15 +588,16 @@ func TestModuleRendererCachesClearWithFileSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	before := m.rendererPkgs["example.com/app/renderers"]
-	populated := m.rendererPkgsDone && m.rendererTblDone
+	resolved, _ := m.rendererPkgs.filled(cellKey)
+	before := resolved.byPath["example.com/app/renderers"]
+	populated := m.rendererPkgs.has(cellKey) && m.rendererTbl.has(cellKey)
 	m.mu.Unlock()
 	if before == nil || !populated {
 		t.Fatal("renderer caches were not populated")
 	}
 	m.rebuildFset()
 	m.mu.Lock()
-	cleared := m.rendererPkgs == nil && m.rendererTbl == nil && !m.rendererPkgsDone && !m.rendererTblDone
+	cleared := len(m.rendererPkgs) == 0 && len(m.rendererTbl) == 0
 	m.mu.Unlock()
 	if !cleared {
 		t.Fatal("rebuildFset retained renderer types tied to the old FileSet")
@@ -604,7 +606,8 @@ func TestModuleRendererCachesClearWithFileSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	after := m.rendererPkgs["example.com/app/renderers"]
+	rebuilt, _ := m.rendererPkgs.filled(cellKey)
+	after := rebuilt.byPath["example.com/app/renderers"]
 	m.mu.Unlock()
 	if after == nil || after == before {
 		t.Fatal("renderer declarations were not rebuilt into the fresh FileSet")

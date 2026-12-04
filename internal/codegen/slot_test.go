@@ -174,6 +174,46 @@ func TestSlotJoinProtocol(t *testing.T) {
 		w.done()
 	})
 
+	t.Run("once-cell: kept result is reused, dropped one is recomputed", func(t *testing.T) {
+		defer lock()()
+		var table slotTable[int]
+		calls := 0
+		compute := func() (int, error) { calls++; return calls, errors.New("transient") }
+		for range 2 {
+			if _, err := onceLocked(&mu, &table, cellKey, compute, keepSuccess[int]); err == nil {
+				t.Fatal("want the transient error")
+			}
+		}
+		if calls != 2 || len(table) != 0 {
+			t.Fatalf("dropped results: %d computations, table %v; want 2, empty", calls, table)
+		}
+		for range 2 {
+			if v, _ := onceLocked(&mu, &table, cellKey, compute, keepAlways[int]); v != 3 {
+				t.Fatalf("kept result = %d, want 3", v)
+			}
+		}
+		if calls != 3 {
+			t.Fatalf("a kept result was recomputed: %d computations", calls)
+		}
+	})
+
+	t.Run("once-cell: a panicking computation releases its slot", func(t *testing.T) {
+		var table slotTable[int]
+		func() {
+			defer lock()()
+			defer func() {
+				if recover() == nil {
+					t.Fatal("the panic did not propagate")
+				}
+			}()
+			onceLocked(&mu, &table, cellKey, func() (int, error) { panic("boom") }, keepAlways[int])
+		}()
+		defer lock()()
+		if len(table) != 0 {
+			t.Fatal("an abandoned computation stayed in the table")
+		}
+	})
+
 	if got := (&importCycleError{dir: "/m/a"}).Error(); got != "import cycle through /m/a" {
 		t.Fatalf("importCycleError text = %q", got)
 	}

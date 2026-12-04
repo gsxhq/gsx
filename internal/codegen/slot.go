@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -213,6 +214,47 @@ func finishLocked[V any](table *slotTable[V], key string, s *slot[V], value V, e
 		s.prev = nil
 	}
 	close(s.done)
+}
+
+// cellKey is the one key of a once-cell: a slot table memoizing a single
+// Module-wide computation.
+const cellKey = ""
+
+// errComputationAbandoned finishes a claim whose computation panicked, so its
+// waiters are released; the panic itself propagates to the claiming caller.
+var errComputationAbandoned = errors.New("codegen: memoized computation abandoned")
+
+// onceLocked returns key's kept result in *table, or computes it once: the
+// caller claims the slot on a walk of its own and runs compute without mu. keep
+// decides whether the result is published; a result that is not is handed to
+// the computation's waiters only, and a later caller computes again. compute
+// must not join a slot of a computation that waits on this one. mu must be
+// held on entry; it is held on return, panics included.
+func onceLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, compute func() (V, error), keep func(V, error) bool) (V, error) {
+	s, joined := joinLocked(mu, table, key, &walk{})
+	switch joined {
+	case joinFilled, joinWaited:
+		return s.value, s.err
+	case joinCycle:
+		panic("codegen: a fresh walk joined its own computation")
+	}
+	return runClaimedLocked(mu, table, key, s, compute, keep)
+}
+
+func runClaimedLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, s *slot[V], compute func() (V, error), keep func(V, error) bool) (value V, err error) {
+	mu.Unlock()
+	completed := false
+	defer func() {
+		mu.Lock()
+		if !completed {
+			finishLocked(table, key, s, value, errComputationAbandoned, false)
+			return
+		}
+		finishLocked(table, key, s, value, err, keep(value, err))
+	}()
+	value, err = compute()
+	completed = true
+	return value, err
 }
 
 // importCycleError reports an import cycle through dir, in the text the
