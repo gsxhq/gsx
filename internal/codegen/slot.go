@@ -126,15 +126,25 @@ func joinLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, w *walk)
 	if s.state == slotFilled {
 		return s, joinFilled
 	}
-	if waitCycle(w, &s.slotHeader) {
+	if !waitLocked(mu, &s.slotHeader, w) {
 		return s, joinCycle
 	}
-	w.waitingOn = &s.slotHeader
+	return s, joinWaited
+}
+
+// waitLocked blocks w until the in-flight slot h finishes, releasing mu
+// meanwhile. It reports false, without waiting, when the wait would never end
+// (waitCycle). mu must be held on entry; it is held on return.
+func waitLocked(mu *sync.Mutex, h *slotHeader, w *walk) bool {
+	if waitCycle(w, h) {
+		return false
+	}
+	w.waitingOn = h
 	mu.Unlock()
-	<-s.done
+	<-h.done
 	mu.Lock()
 	w.waitingOn = nil
-	return s, joinWaited
+	return true
 }
 
 // claimReplacingLocked claims key for w over a filled slot that no longer

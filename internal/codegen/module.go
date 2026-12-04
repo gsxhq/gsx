@@ -254,7 +254,7 @@ type Module struct {
 	configuredDeclTypes       slotTable[*types.Package]           // abs dir -> configured declaration-universe package slot
 	pkgResults                map[string]*PackageResult           // abs dir -> cached full analysis result (Package path only)
 	goPkgAnalyses             slotTable[*goPackageAnalysis]       // abs dir -> retained Go-only package analysis slot (types.Info + identity index + symbol-graph shard)
-	parseCache                map[string]parseCacheEntry          // abs .gsx path -> pristine per-file parse; served via ast.CloneFile so unchanged files skip re-parse. Flushed by rebuildFset (its token.Pos values live in m.fset).
+	parseCache                slotTable[parseCacheEntry]          // abs .gsx path -> pristine per-file parse slot; served via ast.CloneFile so unchanged files skip re-parse. Flushed by rebuildFset (its token.Pos values live in m.fset).
 	imports                   map[string][]string                 // dir -> authoritative module-local shipping dependencies (forward edges)
 	importedBy                map[string]map[string]bool          // dep dir -> set of importer dirs (reverse edges)
 	targetImports             map[string][]string                 // exact-target declaration graph forward edges
@@ -379,7 +379,7 @@ func Open(opts Options) (*Module, error) {
 		externalImportPaths:       map[string]bool{},
 		externalBackedges:         map[string][]string{},
 		pkgResults:                map[string]*PackageResult{},
-		parseCache:                map[string]parseCacheEntry{},
+		parseCache:                slotTable[parseCacheEntry]{},
 		imports:                   map[string][]string{},
 		importedBy:                map[string]map[string]bool{},
 		targetImports:             map[string][]string{},
@@ -1298,7 +1298,7 @@ func (m *Module) rebuildFset() {
 	// The parse cache's token.Pos values reference token.File entries in the old
 	// fset; a fresh fset orphans them, so it must be flushed in the same critical
 	// section that replaces the fset.
-	m.parseCache = map[string]parseCacheEntry{}
+	m.parseCache = slotTable[parseCacheEntry]{}
 	m.fsetBaseline = 0
 	m.rebuildCount++
 }

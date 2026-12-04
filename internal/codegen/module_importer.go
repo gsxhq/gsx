@@ -1939,6 +1939,10 @@ func harvestProbeSpans(f *goast.File) []posSpan {
 // reference the token.File m.fset minted at parse time; re-serving them keeps
 // fset growth at zero for unchanged files (the entry stays alive until
 // rebuildFset, which flushes the whole cache in the same critical section).
+//
+// The cache holds one slot per path. A claim records the (hash, classifier) it
+// parses before releasing m.mu, so a caller finding the slot in flight can tell
+// whether the parse answers it.
 type parseCacheEntry struct {
 	hash       [sha256.Size]byte
 	classifier *attrclass.Classifier
@@ -1968,15 +1972,51 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 		panic("codegen: parsedGSXFile called with fset != m.fset; the per-file parse cache is keyed on m.fset-relative positions and a cache hit would silently return positions in the wrong FileSet")
 	}
 	hash := sha256.Sum256(src)
-	m.mu.Lock()
-	entry, ok := m.parseCache[path]
-	m.mu.Unlock()
-	if ok && entry.hash == hash && entry.classifier == classifier {
-		return gsxast.CloneFile(entry.file), entry.whitespace, nil
+	answers := func(entry parseCacheEntry) bool {
+		return entry.hash == hash && entry.classifier == classifier
 	}
+	// A parse joins nothing while in flight, so its claim is a leaf: a walk of
+	// its own is complete for cycle detection.
+	w := &walk{}
 	m.mu.Lock()
+	var claim *slot[parseCacheEntry]
+	for claim == nil {
+		s := m.parseCache[path]
+		switch {
+		case s == nil:
+			claim = claimLocked(&m.parseCache, path, w, nil)
+		case s.state == slotFilled && answers(s.value):
+			m.mu.Unlock()
+			return gsxast.CloneFile(s.value.file), s.value.whitespace, nil
+		case s.state == slotFilled:
+			// Stale bytes or classifier: the last good parse stays reachable as
+			// prev until this one is kept.
+			claim = claimReplacingLocked(&m.parseCache, path, w)
+		default:
+			waitLocked(&m.mu, &s.slotHeader, w)
+			if answers(s.value) && s.err != nil {
+				m.mu.Unlock()
+				return nil, nil, s.err
+			}
+			// Kept or not, the table now says what to do: loop.
+		}
+	}
+	claim.value = parseCacheEntry{hash: hash, classifier: classifier}
 	m.gsxParses++
 	m.mu.Unlock()
+	finished := false
+	finish := func(entry parseCacheEntry, err error) {
+		m.mu.Lock()
+		finishLocked(&m.parseCache, path, claim, entry, err, err == nil)
+		m.mu.Unlock()
+		finished = true
+	}
+	defer func() {
+		if !finished {
+			finish(parseCacheEntry{hash: hash, classifier: classifier}, errParseAbandoned)
+		}
+	}()
+
 	f, perrs := gsxparser.ParseFileWithClassifier(fset, path, src, 0, classifier)
 	if len(perrs) > 0 {
 		diags := make([]diag.Diagnostic, 0, len(perrs))
@@ -1995,7 +2035,11 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 				Source:   "parser",
 			})
 		}
-		return nil, nil, sourceDiagnosticsError{diags: diags}
+		err := sourceDiagnosticsError{diags: diags}
+		// Not kept: the last good parse (prev) is restored, and the error goes
+		// to this parse's waiters only.
+		finish(parseCacheEntry{hash: hash, classifier: classifier}, err)
+		return nil, nil, err
 	}
 	// The whitespace lints judge authored whitespace, so they read the tree
 	// before normalization rewrites it.
@@ -2003,11 +2047,13 @@ func (m *Module) parsedGSXFile(path string, src []byte, classifier *attrclass.Cl
 	// Normalize the pristine tree ONCE (wsnorm is idempotent and deterministic);
 	// clones inherit the normalized structure.
 	wsnorm.Normalize(f)
-	m.mu.Lock()
-	m.parseCache[path] = parseCacheEntry{hash: hash, classifier: classifier, file: f, whitespace: whitespace}
-	m.mu.Unlock()
+	finish(parseCacheEntry{hash: hash, classifier: classifier, file: f, whitespace: whitespace}, nil)
 	return gsxast.CloneFile(f), whitespace, nil
 }
+
+// errParseAbandoned finishes a parse claim whose parser panicked, so its
+// waiters are released; the panic itself propagates to the claiming caller.
+var errParseAbandoned = errors.New("codegen: gsx parse abandoned")
 
 // parsePackageWithFset parses every .gsx in dir into the provided fset and
 // returns the private package owner for the one preprocessing transition. The
