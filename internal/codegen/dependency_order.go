@@ -21,6 +21,11 @@ import (
 // the uncached part of the closure. Import cycles
 // are cut where the walk meets them. Ties keep the input order, and every
 // input spelling of a dir is returned as given.
+//
+// The same walk collects the external packages the uncached closure imports
+// and starts typing them all in the background (prefetchExternal), so the
+// analyses that follow find their imports typed or in flight instead of
+// typing one import's closure at a time.
 func (m *Module) DependencyOrder(dirs []string) []string {
 	// Callers key results by the spelling they passed, so each clean dir maps
 	// back to every input spelling of it.
@@ -47,6 +52,7 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 
 	order := make([]string, 0, len(dirs))
 	visited := map[string]bool{}
+	external := map[string]bool{} // external roots of the uncached closure; true: checked with bodies
 	var visit func(string)
 	visit = func(dir string) {
 		if visited[dir] {
@@ -60,7 +66,8 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 		_, cached := m.pkgTypes[dir]
 		m.mu.Unlock()
 		if !cached {
-			for _, dep := range m.shippingImportDirs(dir) {
+			deps := m.shippingImports(dir, external)
+			for _, dep := range deps {
 				visit(dep)
 			}
 		}
@@ -69,13 +76,40 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 	for _, dir := range dirs {
 		visit(filepath.Clean(dir))
 	}
+	m.prefetchExternal(external)
 	return order
 }
 
-// shippingImportDirs returns the sorted module-local dirs dir imports in the
+// prefetchExternal starts typing roots' external closure in the background
+// (externalView.prefetch): the analyses that follow in dependency order then
+// find their imports typed or in flight. When the walk analyzes every dir, it
+// checks the same packages the walk would; a walk that stops early (a failed
+// configuration or analysis) leaves the rest of the plan typed, once per view.
+// A configured package is checked with bodies on its first check even when
+// another root reaches it first, which configured() would do next anyway.
+func (m *Module) prefetchExternal(roots map[string]bool) {
+	m.mu.Lock()
+	view := m.extView
+	m.mu.Unlock()
+	if view == nil || len(roots) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(roots))
+	for path := range roots {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	view.prefetch(paths, roots)
+}
+
+// shippingImports returns the sorted module-local dirs dir imports in the
 // shipping universe, choosing the GSX or Go-only source exactly as
-// typesPackageWith does. Assumes analysisMu.
-func (m *Module) shippingImportDirs(dir string) []string {
+// typesPackageWith does, and adds the external packages its analysis imports to
+// external: its own non-local imports and, for a GSX package, the runtime and
+// the configured packages, which are checked with bodies (configured). A
+// main-module path among them is skipped by externalView.prefetch. Assumes
+// analysisMu.
+func (m *Module) shippingImports(dir string, external map[string]bool) []string {
 	m.mu.Lock()
 	ready := m.sourceInventoryReady
 	source, found := m.sourcePackages[dir]
@@ -109,11 +143,24 @@ func (m *Module) shippingImportDirs(dir string) []string {
 		}
 	}
 
+	addExternal := func(path string, bodies bool) {
+		external[path] = external[path] || bodies
+	}
+	if gsxSource {
+		addExternal(gsxRuntimePath, false)
+		for _, path := range m.configuredImportPaths(dir) {
+			addExternal(path, true)
+		}
+	}
 	seen := map[string]bool{}
 	var deps []string
 	for _, path := range paths {
 		dep, ok := m.sourcePackageDir(path)
-		if !ok || dep == dir || seen[dep] {
+		if !ok {
+			addExternal(path, false)
+			continue
+		}
+		if dep == dir || seen[dep] {
 			continue
 		}
 		seen[dep] = true

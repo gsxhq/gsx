@@ -309,6 +309,38 @@ func (v *externalView) ensure(root string, bodies bool) *viewEntry {
 	return e
 }
 
+// prefetch plans the closure of every root the view has not planned and
+// starts typing it, dependencies first and concurrently, without waiting: a
+// scope walk names its whole external closure up front so the serial checker
+// finds it typed or in flight instead of planning one import at a time. A root
+// in bodies is checked with bodies, as configured would check it. Roots that
+// Import would refuse are skipped. Planning is exactly ensure's, so a later
+// Import or configured of a prefetched path waits on the same entry.
+func (v *externalView) prefetch(roots []string, bodies map[string]bool) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	var order []string
+	for _, root := range roots {
+		if v.entries[root] != nil || v.graph.packages[root] == nil || !v.graph.isExternalChecked(root) {
+			continue
+		}
+		order = append(order, v.planLocked(root)...)
+	}
+	for _, path := range order {
+		v.keyLocked(path)
+	}
+	planned := make([]*viewEntry, len(order))
+	for i, path := range order {
+		planned[i] = v.entries[path]
+	}
+	v.mu.Unlock()
+	for i, path := range order {
+		go v.fill(path, planned[i], bodies[path])
+	}
+}
+
 // planLocked creates an entry for root and every package of its closure the
 // view has not planned, and returns them in post-order (root last). Plans are
 // made whole under v.mu, so a planned package's dependencies are all planned
@@ -508,6 +540,25 @@ func (v *externalView) stamps(meta *sourceview.PackageMetadata) []fileStamp {
 // cpuLimit does.
 var externalCheckLimit = make(chan struct{}, runtime.GOMAXPROCS(0))
 
+// externalChecksInFlight is the number of check calls running now, and
+// externalChecksInFlightMax its high-water mark (ExternalChecksInFlightMax).
+var externalChecksInFlight, externalChecksInFlightMax atomic.Int64
+
+// beforeExternalCheck, when set by a test, runs inside every check once it
+// counts as in flight, with the checked package's path. Atomic: a prefetch's
+// fills may still be checking when the test that set it returns.
+var beforeExternalCheck atomic.Pointer[func(path string)]
+
+// raiseHighWater raises mark to n if n is higher.
+func raiseHighWater(mark *atomic.Int64, n int64) {
+	for {
+		cur := mark.Load()
+		if n <= cur || mark.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
 // check parses and type-checks one external package into the world FileSet,
 // as go/packages' loadPackage does for a source package (packages.go, x/tools
 // v0.52.0), with comments kept, object resolution skipped and, unless bodies,
@@ -515,6 +566,11 @@ var externalCheckLimit = make(chan struct{}, runtime.GOMAXPROCS(0))
 func (v *externalView) check(meta *sourceview.PackageMetadata, e *viewEntry, deps map[string]externalPackage, bodies bool) externalPackage {
 	externalCheckLimit <- struct{}{}
 	defer func() { <-externalCheckLimit }()
+	defer externalChecksInFlight.Add(-1)
+	raiseHighWater(&externalChecksInFlightMax, externalChecksInFlight.Add(1))
+	if hook := beforeExternalCheck.Load(); hook != nil {
+		(*hook)(meta.ImportPath)
+	}
 	fset := v.world.fset
 	errs := listErrors(meta)
 	appendError := func(err error) {

@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gsxhq/gsx/internal/diag"
 )
@@ -677,4 +679,83 @@ func (v *externalView) typedPackage(path string) (*types.Package, bool) {
 	}
 	<-e.done
 	return e.result.pkg, true
+}
+
+// TestDependencyOrderPrefetchesExternalClosure is parallel analysis step 1's
+// gate (docs/superpowers/specs/2026-12-04-parallel-analysis-design.md,
+// section 7). Two Go-only packages import one independent external leaf each.
+// Analyzed serially, each analysis types its own import and waits for it, so
+// the two leaves never check at once. DependencyOrder plans the scope's whole
+// external closure before the walk, so both leaves are in flight together: a
+// rendezvous at check entry reaches 2. The walk still types exactly the
+// external closure of what it analyzes.
+func TestDependencyOrderPrefetchesExternalClosure(t *testing.T) {
+	root := newTinyModule(t, "prefetch")
+	deps := t.TempDir()
+	write := func(dir, rel, content string) {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(deps, "go.mod", "module example.com/deps\n\ngo 1.26.1\n")
+	write(deps, "a/a.go", "package a\n\nconst A = 1\n")
+	write(deps, "b/b.go", "package b\n\nconst B = 2\n")
+	appendFile(t, filepath.Join(root, "go.mod"), "\nrequire example.com/deps v0.0.0\n\nreplace example.com/deps => "+deps+"\n"+uniqueOrigin(t))
+	write(root, "p1/p1.go", "package p1\n\nimport \"example.com/deps/a\"\n\nconst X = a.A\n")
+	write(root, "p2/p2.go", "package p2\n\nimport \"example.com/deps/b\"\n\nconst Y = b.B\n")
+	m := openTiny(t, root, "example.com/prefetch")
+
+	// A leaf's check waits until the other leaf is in flight too. A serial
+	// walk's lone check gives up and leaves, so the two never meet.
+	const want = 2
+	var mu sync.Mutex
+	entered, waiting := 0, 0
+	all := make(chan struct{})
+	reached := false
+	hook := func(path string) {
+		if !strings.HasPrefix(path, "example.com/deps/") {
+			return
+		}
+		mu.Lock()
+		entered++
+		waiting++
+		if waiting == want {
+			reached = true
+			close(all)
+		}
+		mu.Unlock()
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+			mu.Lock()
+			waiting--
+			mu.Unlock()
+		}
+	}
+	beforeExternalCheck.Store(&hook)
+	defer beforeExternalCheck.Store(nil)
+
+	if _, err := m.externalImporter(); err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{filepath.Join(root, "p1"), filepath.Join(root, "p2")}
+	for _, dir := range m.DependencyOrder(dirs) {
+		if _, err := m.PackageShard(dir); err != nil {
+			t.Fatalf("PackageShard(%s): %v", dir, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reached {
+		t.Fatalf("the scope's %d independent external packages were never in flight at once (%d checks entered)", want, entered)
+	}
+	// Per Module, not the process-wide ExternalPackagesChecked: another test's
+	// prefetch may still be filling.
+	if got, closure := m.Retained().ExternalPackages, m.ExternalClosureSize(); got != closure || entered != want {
+		t.Fatalf("the walk typed %d external packages (%d of the leaves checked), want its closure %d (%d)", got, entered, closure, want)
+	}
 }
