@@ -1,6 +1,6 @@
 # Persisted reference shards
 
-Status: draft 2026-12-05, not yet accepted (open decisions in section 8). This is the second half of C5 cold: the parallel analysis spec reaches p95 and leaves p50 to persisted shards (`2026-12-04-parallel-analysis-design.md`, sections 1 and 6). It is also the on-disk cache that criteria decision 2 deferred "until the lazy world and index shards land, then decide with measured cold cost" (`2026-12-02-lsp-performance-criteria.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
+Status: draft 2026-12-05; decisions 1 and 2 settled by the maintainer 2026-12-05, 3 and 4 open (section 8). This is the second half of C5 cold: the parallel analysis spec reaches p95 and leaves p50 to persisted shards (`2026-12-04-parallel-analysis-design.md`, sections 1 and 6). It is also the on-disk cache that criteria decision 2 deferred "until the lazy world and index shards land, then decide with measured cold cost" (`2026-12-02-lsp-performance-criteria.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
 
 ## 1. Goal, non-goals, verdict
 
@@ -102,7 +102,7 @@ A task that builds a shard writes it after publishing it to its slot, off the re
 
 Entries are content-addressed, so two gsx processes writing one key write identical bytes and the rename race is harmless. Shards of open buffers that differ from disk are not written. They would be keyed by unsaved content and rarely read again.
 
-Whether `generate` writes shards too is decision 2 (section 8).
+`generate` does not write shards (decision 2).
 
 ### 4.5 Errors
 
@@ -116,7 +116,7 @@ With deep keys, an edit to a package changes the key of every package that reach
 
 gopls narrows this with `typerefs`: a package's key covers only the packages its declarations can reach through type references (`check.go:1322–1355`, section 4.9). An importer whose declarations do not mention the edited package keeps its key.
 
-This spec starts with deep keys, which are exact and need no new analysis. Step 4 measures the hit rate across real edit and reopen sequences before any narrowing is designed (decision 1).
+This spec uses deep keys (decision 1), which are exact and need no new analysis. Step 4 measures the hit rate across real edit and reopen sequences before any narrowing is designed (decision 1).
 
 ### 4.7 Size
 
@@ -141,7 +141,7 @@ The analysis gate is unchanged. Key computation and lookups happen inside the wa
 
 ## 5. What stays as it is
 
-- `generate`, `watch` and `dev` analyze as today; whether they write shards is decision 2. Their output never depends on the store.
+- `generate`, `watch` and `dev` analyze as today and do not write shards (decision 2). Their output never depends on the store.
 - Warm requests read in-memory slots and never touch the disk.
 - The first open of an editor still pays the scope step. The cursor package is analyzed when its buffer differs from disk.
 
@@ -185,9 +185,9 @@ The adversarial reviewer probes:
 - **Disk use before eviction lands** (4.7). Hence the ordering.
 - **A key bug serves wrong references silently.** Verification against source versions (4.3) catches a file mismatch but not a wrong dependency key. Step 1's gate and the reviewer's edit probes are the defence.
 
-**Open decisions.**
-1. **Key granularity.** Deep keys first (recommended), or `typerefs`-narrowed keys from the start. Narrowing needs a declaration reference graph that gsx does not have.
-2. **Does `generate` write shards?** It analyzes every package, so writing shards would make the first LSP session after a `generate` warm. The cost is building shards it does not need: 0.90 s for 288 shards in the parallel spec's profile (section 2.2), plus 34 MB of writes. Recommend no in step 3, revisited with step 4's numbers.
+**Decisions** (1 and 2 settled by the maintainer, 2026-12-05; 3 and 4 open).
+1. **Key granularity: deep keys first.** `typerefs`-narrowed keys need a declaration reference graph that gsx does not have; step 4's hit-rate measurement decides whether to build one.
+2. **Does `generate` write shards?** It analyzes every package, so writing shards would make the first LSP session after a `generate` warm. The cost is building shards it does not need: 0.90 s for 288 shards in the parallel spec's profile (section 2.2), plus 34 MB of writes. **Settled: no in step 3**; revisited with step 4's numbers.
 3. **Persisted facts for workspace/symbol and parameter families.** Out of scope here. They need typed results today.
 4. **C5 target.** Re-set after step 4, as after parallel step 3.
 
