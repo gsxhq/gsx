@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"context"
 	"go/types"
 	"path/filepath"
 	"slices"
@@ -62,6 +63,9 @@ type IndexCounters struct {
 	// another walk's in-flight check: how often declaration checks, which
 	// walks do not plan, land on a walk's critical path.
 	DeclarationJoinWaits int
+	// AnalysesNotStarted counts the planned tasks cancelled walks dropped:
+	// the tasks still unstarted when their walk's context was done.
+	AnalysesNotStarted int
 }
 
 // Add returns the counters of c and o together: sums, and the larger
@@ -84,6 +88,7 @@ func (c IndexCounters) Add(o IndexCounters) IndexCounters {
 		UnplannedImports:       c.UnplannedImports + o.UnplannedImports,
 		SchedulerYields:        c.SchedulerYields + o.SchedulerYields,
 		DeclarationJoinWaits:   c.DeclarationJoinWaits + o.DeclarationJoinWaits,
+		AnalysesNotStarted:     c.AnalysesNotStarted + o.AnalysesNotStarted,
 	}
 }
 
@@ -109,6 +114,7 @@ func (m *Module) IndexCounters() IndexCounters {
 		UnplannedImports:       int(m.work.unplannedImports.Load()),
 		SchedulerYields:        int(m.work.schedulerYields.Load()),
 		DeclarationJoinWaits:   int(m.work.declarationJoinWaits.Load()),
+		AnalysesNotStarted:     int(m.work.analysesNotStarted.Load()),
 	}
 }
 
@@ -234,8 +240,11 @@ func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, erro
 // scope order. The scope is planned and analyzed on the analysis pool
 // (Packages), dependencies first so each package is type-checked once, and
 // each shard is built inside its package's task. A dir that cannot be
-// analyzed contributes nothing: references tolerate a partial answer.
-func (m *Module) ReferenceShards(exclude, importPath string, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+// analyzed contributes nothing: references tolerate a partial answer. Once ctx
+// is done no new package is started and ctx.Err() is returned: the packages
+// that finished stay retained, but the shards are not a complete answer.
+// progress, when not nil, receives the walk's progress.
+func (m *Module) ReferenceShards(ctx context.Context, exclude, importPath string, gsxOnly bool, progress Progress) ([]*sourceintel.SymbolGraph, error) {
 	dirs, err := m.ReferenceScope(importPath, gsxOnly)
 	if err != nil {
 		return nil, err
@@ -247,7 +256,11 @@ func (m *Module) ReferenceShards(exclude, importPath string, gsxOnly bool) ([]*s
 			kept = append(kept, dir)
 		}
 	}
-	return m.referenceShardsOf(kept), nil
+	shards := m.referenceShardsOf(ctx, kept, progress)
+	if err := ctx.Err(); err != nil {
+		return nil, err // a cancelled walk's shards are partial
+	}
+	return shards, nil
 }
 
 // referenceGraph is the module's reverse import graph, built once from facts

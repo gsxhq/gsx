@@ -76,7 +76,7 @@ func (s *snapshot) referenceSpans(dir, path string, source []byte, off int, gsxO
 	if key.IsPackageLocal() {
 		return definitions, references, true
 	}
-	shards, err := s.analyzer.ReferenceShards(dir, key, gsxOnly)
+	shards, err := s.analyzer.ReferenceShards(s.ctx(), s.progress(), dir, key, gsxOnly)
 	if err != nil {
 		return definitions, references, true
 	}

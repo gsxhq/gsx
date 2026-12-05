@@ -681,15 +681,15 @@ func (v *externalView) typedPackage(path string) (*types.Package, bool) {
 	return e.result.pkg, true
 }
 
-// TestDependencyOrderPrefetchesExternalClosure is parallel analysis step 1's
+// TestPlanWalkPrefetchesExternalClosure is parallel analysis step 1's
 // gate (docs/superpowers/specs/2026-12-04-parallel-analysis-design.md,
 // section 7). Two Go-only packages import one independent external leaf each.
 // Analyzed serially, each analysis types its own import and waits for it, so
-// the two leaves never check at once. DependencyOrder plans the scope's whole
-// external closure before the walk, so both leaves are in flight together: a
+// the two leaves never check at once. A walk's planning (planWalk) types the
+// scope's whole external closure before the walk, so both leaves are in flight together: a
 // rendezvous at check entry reaches 2. The walk still types exactly the
 // external closure of what it analyzes.
-func TestDependencyOrderPrefetchesExternalClosure(t *testing.T) {
+func TestPlanWalkPrefetchesExternalClosure(t *testing.T) {
 	root := newTinyModule(t, "prefetch")
 	deps := t.TempDir()
 	write := func(dir, rel, content string) {
@@ -743,7 +743,7 @@ func TestDependencyOrderPrefetchesExternalClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 	dirs := []string{filepath.Join(root, "p1"), filepath.Join(root, "p2")}
-	for _, dir := range m.DependencyOrder(dirs) {
+	for _, dir := range m.planWalk(dirs).order {
 		if _, err := m.typesPackage(dir); err != nil {
 			t.Fatalf("typesPackage(%s): %v", dir, err)
 		}

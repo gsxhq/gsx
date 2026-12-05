@@ -71,6 +71,7 @@ type moduleWorkCounters struct {
 	unplannedImports     atomic.Int64 // analyses a scheduler task ran that its plan did not schedule there
 	schedulerYields      atomic.Int64 // task starts a scheduler held back for a pending mutation
 	declarationJoinWaits atomic.Int64 // declaration-universe joins that waited on another walk's claim
+	analysesNotStarted   atomic.Int64 // planned tasks cancelled walks dropped
 }
 
 // enterAnalysis records that w runs an analysis until the returned func is

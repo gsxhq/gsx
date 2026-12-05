@@ -452,18 +452,18 @@ func waitHealthy(ctx context.Context, url string, timeout time.Duration) bool {
 
 // aggregateEvent marshals a batch of cycle results into one `generated` event
 // (the shape the vite plugin's /__gsx/event consumes): ok = all OK, diagnostics
-// = concat, written = concat base names, durationMs = sum.
-func aggregateEvent(results []cycleResult) []byte {
+// = concat, written = concat base names, durationMs = the batch's wall time.
+// It is the caller's measure, not the results' summed DurMs: dirs generate side
+// by side on the analysis pool, so their own times overlap.
+func aggregateEvent(results []cycleResult, wall time.Duration) []byte {
 	ok := true
 	written := []string{}
 	removed := []string{}
 	diags := []json.RawMessage{}
-	var dur int64
 	for _, r := range results {
 		ok = ok && r.OK
 		written = append(written, baseNames(r.Written)...)
 		removed = append(removed, baseNames(r.Removed)...)
-		dur += r.durationMs()
 		raw := rawDiagnostics(r.Diags) // a JSON array
 		var arr []json.RawMessage
 		if json.Unmarshal(raw, &arr) == nil {
@@ -484,7 +484,7 @@ func aggregateEvent(results []cycleResult) []byte {
 	ev := map[string]any{
 		"event":       "generated",
 		"ok":          ok,
-		"durationMs":  dur,
+		"durationMs":  wall.Milliseconds(),
 		"written":     written,
 		"removed":     removed,
 		"diagnostics": diags,

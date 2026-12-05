@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,7 +60,13 @@ type Analyzer interface {
 	// caller already holds. gsxOnly keeps only packages that author .gsx. Used
 	// by find-references; failure is non-fatal (the server answers from the
 	// cursor's package alone).
-	ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error)
+	//
+	// ReferenceShards, ComponentParamFamilies and ModuleSymbols are the
+	// module-wide walks. Once ctx is done a walk starts no new package and
+	// returns ctx.Err(), never a partial answer a caller could cache; the
+	// request was answered cancelled already. progress, when not nil, receives
+	// the walk's packages done and planned.
+	ReferenceShards(ctx context.Context, progress Progress, dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error)
 	// PackageSymbolGraph returns the symbol graph of the one package in dir — a
 	// gsx package's retained analysis or a Go-only package's index — without
 	// analyzing the rest of the module. The graph is a per-package shard: it is
@@ -79,10 +86,10 @@ type Analyzer interface {
 	// offset) names, joined over that component's declaring package and its
 	// reverse dependencies (no other package can invoke it). It returns nil
 	// when the cursor names no parameter, and never partial families.
-	ComponentParamFamilies(path string, offset int) ([]ComponentParamRenameFact, error)
+	ComponentParamFamilies(ctx context.Context, progress Progress, path string, offset int) ([]ComponentParamRenameFact, error)
 	// ModuleSymbols returns every symbol (component + top-level Go decl) declared
 	// in every .gsx package in the module containing dir. Used by workspace/symbol.
-	ModuleSymbols(dir string, override map[string][]byte) ([]Symbol, error)
+	ModuleSymbols(ctx context.Context, progress Progress, dir string, override map[string][]byte) ([]Symbol, error)
 	// FormatSettings returns the effective layout settings for path (defaults
 	// Width 80, TabWidth pretty.DefaultTabWidth), applying gsx.toml [formatter] >
 	// .editorconfig > built-in precedence. path must be absolute. Used by

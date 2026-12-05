@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"go/token"
@@ -23,7 +24,7 @@ type fakeAnalyzer struct {
 func (a fakeAnalyzer) ClearOverride(string) ([]string, error)       { return nil, nil }
 func (a fakeAnalyzer) SetOverride(string, []byte) ([]string, error) { return nil, nil }
 
-func (a fakeAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a fakeAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a fakeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -32,11 +33,13 @@ func (a fakeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, erro
 func (a fakeAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a fakeAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a fakeAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 
-func (a fakeAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) { return nil, nil }
+func (a fakeAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
+	return nil, nil
+}
 
 func (a fakeAnalyzer) Analyze(dir string, override map[string][]byte) (*Package, error) {
 	if _, ok := override[a.file]; !ok {

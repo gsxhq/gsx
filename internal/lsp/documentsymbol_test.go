@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"go/token"
@@ -42,7 +43,7 @@ func (symbolFileAnalyzer) Analyze(_ string, override map[string][]byte) (*Packag
 func (symbolFileAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errors.New("not implemented")
 }
-func (symbolFileAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (symbolFileAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (symbolFileAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -51,10 +52,10 @@ func (symbolFileAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, 
 func (symbolFileAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (symbolFileAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (symbolFileAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
-func (symbolFileAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (symbolFileAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	return nil, nil
 }
 func (symbolFileAnalyzer) FormatSettings(string) gsxfmt.FormatSettings {

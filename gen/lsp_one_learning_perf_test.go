@@ -2,6 +2,7 @@ package gen
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -358,7 +359,7 @@ func reflectStringSlice(value reflect.Value, field string) []string {
 
 func diagnoseOneLearningPerfPackages(t *testing.T, analyzer lspAnalyzer, root string) {
 	t.Helper()
-	symbols, symbolErr := analyzer.ModuleSymbols(root, nil)
+	symbols, symbolErr := analyzer.ModuleSymbols(context.Background(), nil, root, nil)
 	t.Logf("diagnostic direct ModuleSymbols: symbols=%d error=%v", len(symbols), symbolErr)
 	for index, symbol := range symbols {
 		if index == 10 {

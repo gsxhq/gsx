@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -32,7 +33,7 @@ func BenchmarkColdModuleWorkspaceSymbols(b *testing.B) {
 	for index := range 3 {
 		write(fmt.Sprintf("pkg%d/page.gsx", index), fmt.Sprintf("package pkg%d\n\ntype Model struct{}\nfunc helper() int { return %d }\ncomponent Page() { <p>{helper()}</p> }\n", index, index))
 	}
-	prime, err := newLSPAnalyzer(config{}, io.Discard).ModuleSymbols(root, nil)
+	prime, err := newLSPAnalyzer(config{}, io.Discard).ModuleSymbols(context.Background(), nil, root, nil)
 	if err != nil || len(prime) == 0 {
 		b.Fatalf("prime ModuleSymbols = (%d symbols, %v)", len(prime), err)
 	}
@@ -40,7 +41,7 @@ func BenchmarkColdModuleWorkspaceSymbols(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		analyzer := newLSPAnalyzer(config{}, io.Discard)
-		symbols, err := analyzer.ModuleSymbols(root, nil)
+		symbols, err := analyzer.ModuleSymbols(context.Background(), nil, root, nil)
 		if err != nil {
 			b.Fatal(err)
 		}

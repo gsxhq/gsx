@@ -1,7 +1,10 @@
 package codegen
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -64,7 +67,7 @@ func TestAnalysisSchedulerRendezvous(t *testing.T) {
 					t.Fatal(err)
 				}
 				m.beforeAnalysisTask = hook
-				for dir, outcome := range m.Packages(walkDirs) {
+				for dir, outcome := range m.Packages(context.Background(), walkDirs, nil) {
 					if outcome.Err != nil || outcome.Result == nil || hasDiagErrors(outcome.Result.Diags) {
 						t.Fatalf("workers=%d: %s: err=%v result=%v", workers, filepath.Base(dir), outcome.Err, outcome.Result)
 					}
@@ -129,7 +132,7 @@ func TestAnalysisSchedulerYieldsToEdit(t *testing.T) {
 		}
 	}
 	walk := make(chan map[string]PackageOutcome)
-	go func() { walk <- m.Packages(dirs) }()
+	go func() { walk <- m.Packages(context.Background(), dirs, nil) }()
 	<-started
 
 	// The walk holds its first task. An edit lands, and a hover asks for the
@@ -207,8 +210,9 @@ func TestAnalysisSchedulerReplansAfterEdit(t *testing.T) {
 				<-release
 			}
 		}
+		var reports progressLog
 		walk := make(chan map[string]PackageOutcome)
-		go func() { walk <- m.Packages([]string{a, x, y}) }()
+		go func() { walk <- m.Packages(context.Background(), []string{a, x, y}, reports.record) }()
 		<-started
 		m.SetOverride(filepath.Join(x, "views.gsx"), []byte(src("x", "import \"gsxreplan/y\"\n\n", "<y.C />")))
 		go m.UnusedImports(a) // a mutation: its prologue applies the edit
@@ -229,6 +233,9 @@ func TestAnalysisSchedulerReplansAfterEdit(t *testing.T) {
 		if c := m.IndexCounters(); c.UnplannedImports != 0 {
 			t.Errorf("UnplannedImports = %d, want 0", c.UnplannedImports)
 		}
+		// Planned again: a's finished task still counts, and the walk ends
+		// with every task of both plans done.
+		reports.check(t, 3)
 	}
 }
 
@@ -279,10 +286,184 @@ func TestImportCycleCanonicalMember(t *testing.T) {
 			})
 		}
 		wg.Go(func() {
-			for dir, o := range m.Packages([]string{a, b, c}) {
+			for dir, o := range m.Packages(context.Background(), []string{a, b, c}, nil) {
 				check("walk "+filepath.Base(dir), o)
 			}
 		})
 		wg.Wait()
+	}
+}
+
+// progressLog records a walk's progress reports.
+type progressLog struct {
+	mu      sync.Mutex
+	reports [][2]int
+}
+
+func (l *progressLog) record(done, planned int) {
+	l.mu.Lock()
+	l.reports = append(l.reports, [2]int{done, planned})
+	l.mu.Unlock()
+}
+
+// check pins a finished walk's reports: done never decreases and never passes
+// planned, and the last report is (want, want).
+func (l *progressLog) check(t *testing.T, want int) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.reports) == 0 {
+		t.Fatal("no progress reported")
+	}
+	for i, r := range l.reports {
+		if r[0] > r[1] || (i > 0 && r[0] < l.reports[i-1][0]) {
+			t.Fatalf("progress %v: done went back or past planned at report %d", l.reports, i)
+		}
+	}
+	if last := l.reports[len(l.reports)-1]; last != [2]int{want, want} {
+		t.Fatalf("progress %v ends at %v, want [%d %d]", l.reports, last, want, want)
+	}
+}
+
+// TestAnalysisSchedulerCancel pins a cancelled walk (parallel analysis step
+// 4): at K workers, K of P independent packages enter their tasks and wait;
+// the walk's context is cancelled; they are released. Nothing else starts:
+// AnalysesNotStarted = P - K, the K packages are retained, the others report
+// the cancellation, and the same walk on a fresh context analyzes exactly the
+// P - K it dropped. Its progress still counts all P roots: a retained root is a
+// task too, one that finds its result.
+//
+// Not parallel, for the reason TestAnalysisSchedulerRendezvous gives: the
+// held tasks hold K tokens of the process-wide pool.
+func TestAnalysisSchedulerCancel(t *testing.T) {
+	const k, p = 2, 6
+	root, dirs, _ := schedulerFixture(t, "gsxcancel", p)
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "gsxcancel", AnalysisWorkers: k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	arrived := 0
+	release := make(chan struct{})
+	m.beforeAnalysisTask = func(string) {
+		mu.Lock()
+		if arrived++; arrived == k {
+			cancel()
+			close(release)
+		}
+		mu.Unlock()
+		select {
+		case <-release:
+		case <-time.After(30 * time.Second):
+			t.Errorf("fewer than %d tasks entered", k)
+		}
+	}
+	out := m.Packages(ctx, dirs, nil)
+	m.beforeAnalysisTask = nil
+
+	ran, dropped := 0, 0
+	for _, dir := range dirs {
+		switch o := out[dir]; {
+		case o.Err == nil && o.Result != nil:
+			ran++
+		case errors.Is(o.Err, context.Canceled):
+			dropped++
+		default:
+			t.Errorf("%s: err=%v result=%v; want a result or the cancellation", filepath.Base(dir), o.Err, o.Result)
+		}
+	}
+	c := m.IndexCounters()
+	if ran != k || dropped != p-k || c.AnalysesNotStarted != p-k {
+		t.Fatalf("ran %d, dropped %d, AnalysesNotStarted %d; want %d, %d, %d", ran, dropped, c.AnalysesNotStarted, k, p-k, p-k)
+	}
+
+	var reports progressLog
+	before := c.GSXAnalyses
+	for dir, o := range m.Packages(context.Background(), dirs, reports.record) {
+		if o.Err != nil || o.Result == nil {
+			t.Fatalf("again: %s: err=%v", filepath.Base(dir), o.Err)
+		}
+	}
+	if got := m.IndexCounters().GSXAnalyses - before; got != p-k {
+		t.Errorf("the walk again analyzed %d packages, want the %d it dropped", got, p-k)
+	}
+	reports.check(t, p)
+}
+
+// TestGenerateDirsHardErrorIsEarliestInOrder pins GenerateDirs on the
+// scheduler (parallel analysis step 5): when several dirs fail hard, the error
+// returned is the earliest failing dir's in dependency order — the dir the
+// serial loop stopped at — whatever order the tasks ran in.
+func TestGenerateDirsHardErrorIsEarliestInOrder(t *testing.T) {
+	t.Parallel()
+	tmp := tempModule(t, "gsxharderr")
+	clauses := func(name string) string {
+		dir := makeSubPkg(t, tmp, name, "package "+name+"\n\ncomponent C() {\n\t<p>x</p>\n}\n")
+		if err := os.WriteFile(filepath.Join(dir, "other.gsx"), []byte("package other\n\ncomponent D() {\n\t<p>y</p>\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	ok := makeSubPkg(t, tmp, "ok", "package ok\n\ncomponent C() {\n\t<p>ok</p>\n}\n")
+	a, b := clauses("a"), clauses("b")
+	for _, workers := range []int{1, 4} {
+		for range 3 {
+			_, err := GenerateDirs(tmp, []string{ok, b, a}, Options{ModulePath: "gsxharderr", AnalysisWorkers: workers}, nil)
+			if err == nil || !strings.Contains(err.Error(), "generate "+b+":") {
+				t.Fatalf("workers=%d: err = %v; want b's, the earliest failing dir in order", workers, err)
+			}
+		}
+	}
+}
+
+// TestCancelledTaskWaitingForTokenDoesNotRun pins that a task of a cancelled
+// walk that was still waiting for a pool token — other walks share the pool —
+// does not run once it gets one: it is dropped (AnalysesNotStarted), not
+// analyzed. Not parallel: the test holds every token of the process-wide pool.
+func TestCancelledTaskWaitingForTokenDoesNotRun(t *testing.T) {
+	const k, p = 2, 4
+	root, dirs, _ := schedulerFixture(t, "gsxtokenwait", p)
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "gsxtokenwait", AnalysisWorkers: k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold every token, so the walk's first k tasks wait in acquire.
+	projectPool.grow(k)
+	projectPool.mu.Lock()
+	held := projectPool.size
+	projectPool.mu.Unlock()
+	for range held {
+		projectPool.acquire()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	walk := make(chan map[string]PackageOutcome)
+	go func() { walk <- m.Packages(ctx, dirs, nil) }()
+	// Once the walk has planned, its first k tasks launch and block in
+	// acquire. sync.Cond does not expose its waiters, so the test gives them
+	// a moment to get there; were they not there yet, the walk would drop
+	// them before launch, and the assertions would hold without testing the
+	// token wait (the mutant check in the plan's as-built notes shows they
+	// do get there).
+	deadline := time.Now().Add(30 * time.Second)
+	for m.IndexCounters().PlannedAnalyses != p {
+		if time.Now().After(deadline) {
+			t.Fatal("the walk never planned")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	for range held {
+		projectPool.release()
+	}
+	out := <-walk
+	for _, dir := range dirs {
+		if o := out[dir]; !errors.Is(o.Err, context.Canceled) {
+			t.Errorf("%s: err=%v result=%v; want the cancellation", filepath.Base(dir), o.Err, o.Result)
+		}
+	}
+	if c := m.IndexCounters(); c.GSXAnalyses != 0 || c.AnalysesNotStarted != p {
+		t.Errorf("GSXAnalyses = %d, AnalysesNotStarted = %d; want 0 and %d", c.GSXAnalyses, c.AnalysesNotStarted, p)
 	}
 }

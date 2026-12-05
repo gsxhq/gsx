@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -77,7 +78,7 @@ func (a *moduleRefsAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package,
 
 // ReferenceShards answers from scope, recording each shard it serves in
 // shardDirs exactly as PackageSymbolGraph does.
-func (a *moduleRefsAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *moduleRefsAnalyzer) ReferenceShards(_ context.Context, _ Progress, dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
 	a.mu.Lock()
 	a.scopeCalls = append(a.scopeCalls, referenceScopeCall{dir, key, gsxOnly})
 	scope, scopeErr := a.scope, a.scopeErr
@@ -115,10 +116,10 @@ func (a *moduleRefsAnalyzer) DeclarationSymbolGraph(dir string, key sourceintel.
 	}
 	return a.PackageSymbolGraph(dir)
 }
-func (a *moduleRefsAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *moduleRefsAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
-func (a *moduleRefsAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (a *moduleRefsAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	return nil, nil
 }
 func (a *moduleRefsAnalyzer) FormatSettings(string) gsxfmt.FormatSettings {

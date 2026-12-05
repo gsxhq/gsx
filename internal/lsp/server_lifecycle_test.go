@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"go/token"
@@ -27,7 +28,7 @@ func (nilAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, error) {
 	return nil, errors.New("not implemented")
 }
 func (nilAnalyzer) ClearOverride(string) ([]string, error) { return nil, nil }
-func (nilAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (nilAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (nilAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -36,10 +37,12 @@ func (nilAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) 
 func (nilAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (nilAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (nilAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
-func (nilAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) { return nil, nil }
+func (nilAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
+	return nil, nil
+}
 func (nilAnalyzer) FormatSettings(string) gsxfmt.FormatSettings {
 	return gsxfmt.FormatSettings{Width: 80, TabWidth: pretty.DefaultTabWidth}
 }

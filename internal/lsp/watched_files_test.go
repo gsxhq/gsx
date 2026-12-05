@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"go/token"
@@ -169,11 +170,11 @@ func (a *watchedFilesAnalyzer) Analyze(dir string, _ map[string][]byte) (*Packag
 	return &Package{}, nil
 }
 
-func (a *watchedFilesAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *watchedFilesAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return append([]ComponentParamRenameFact(nil), a.renameFacts...), nil
 }
 
-func (a *watchedFilesAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *watchedFilesAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	a.moduleCalls++
 	return nil, nil
 }
@@ -185,7 +186,7 @@ func (a *watchedFilesAnalyzer) DeclarationSymbolGraph(string, sourceintel.Object
 	return nil, nil
 }
 
-func (a *watchedFilesAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (a *watchedFilesAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	a.symbolCalls++
 	return nil, nil
 }

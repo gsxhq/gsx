@@ -151,7 +151,9 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 	defer spec.discard()
 
 	dirty := newWatchDirtySet()
+	startupStart := time.Now()
 	startup, err := sess.initialGenerate()
+	startupWall := time.Since(startupStart)
 	if err != nil {
 		fmt.Fprintf(stderr, "gsx dev: %v\n", err)
 		return 1
@@ -239,7 +241,7 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 	}
 
 	publishedStartup := publishableStartupResults(startup)
-	post(aggregateEvent(publishedStartup))
+	post(aggregateEvent(publishedStartup, startupWall))
 	reportHardErrors(gsxOut, publishedStartup)
 
 	// --- Vite (front door), unless --no-web ---
@@ -445,7 +447,7 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 		// Overlay state from this cycle. It replaces a shown .env error too, so
 		// note that first: the browser still has to reload to drop it.
 		envShown := envOverlay
-		post(aggregateEvent(results))
+		post(aggregateEvent(results, time.Since(cycleStart)))
 		reportHardErrors(gsxOut, results)
 		ok := true
 		wrote := false

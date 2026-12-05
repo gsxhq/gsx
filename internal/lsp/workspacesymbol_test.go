@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"go/token"
@@ -39,7 +40,7 @@ func (a *wsSymAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, erro
 	return nil, errors.New("not implemented")
 }
 func (a *wsSymAnalyzer) Analyze(string, map[string][]byte) (*Package, error) { return &Package{}, nil }
-func (a *wsSymAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *wsSymAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *wsSymAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -48,10 +49,10 @@ func (a *wsSymAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, er
 func (a *wsSymAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *wsSymAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *wsSymAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
-func (a *wsSymAnalyzer) ModuleSymbols(module string, overrides map[string][]byte) ([]Symbol, error) {
+func (a *wsSymAnalyzer) ModuleSymbols(_ context.Context, _ Progress, module string, overrides map[string][]byte) ([]Symbol, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++

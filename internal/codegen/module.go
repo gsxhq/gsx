@@ -146,7 +146,7 @@ type Options struct {
 //
 // Concurrency contract: the analysis gate (gate.go) orders every top-level
 // entry point. Analyses — Package, Generate, typesPackage, GoPackageIndex,
-// ReferenceScope and DependencyOrder — enter it shared, as tasks, and run side
+// ReferenceScope and a walk's planning — enter it shared, as tasks, and run side
 // by side. Everything that changes what analysis reads enters it exclusive, as
 // a mutation, and runs alone: an entry point's prologue (the fset rebuild,
 // applyDirty, the merger validation and the external importer's load, run
@@ -157,13 +157,17 @@ type Options struct {
 // typesPackageWith) never enters the gate: it runs on its entry point's, and
 // entering again would deadlock behind a pending mutation.
 //
-// A walk — Packages, ReferenceShards — is planned (plan.go) and run by a
-// scheduler (scheduler.go): each package of the plan is a task of its own,
-// entering the gate as one and holding a token of the process-wide analysis
-// pool, so independent packages are analyzed side by side, up to
+// A walk — Packages, ReferenceShards, GenerateAll — is planned (plan.go) and
+// run by a scheduler (scheduler.go): each package of the plan is a task of its
+// own, entering the gate as one and holding a token of the process-wide
+// analysis pool, so independent packages are analyzed side by side, up to
 // Options.AnalysisWorkers at a time. Tasks whose analysis could reach an
-// import cycle run one after another, in plan order. Generate's walks
-// (GenerateDirs, the watch batch) stay serial.
+// import cycle run one after another, in plan order. A walk's context is
+// checked before each task starts and again once it holds its pool token:
+// after a cancel no further package starts, the running ones finish (an
+// analysis itself is not cancellable), and the walk returns ctx.Err(), never
+// a partial answer. GenerateAll takes no context; its callers (GenerateDirs,
+// the watch batch) write files serially, in plan order, after the walk.
 //
 // Every per-package result is published through a slot (slot.go; parallel
 // analysis spec, section 4.1): pkgTypes, goPkgAnalyses, targetDeclTypes,
@@ -1647,6 +1651,14 @@ func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, err
 		return nil, nil, err
 	}
 	defer exit()
+	w := newWalk()
+	defer w.done()
+	return m.generateOn(dir, w)
+}
+
+// generateOn is Generate's work on walk w, inside the gate: a GenerateAll task
+// runs it on the task's walk.
+func (m *Module) generateOn(dir string, w *walk) (map[string][]byte, []diag.Diagnostic, error) {
 	if err := m.validateConfiguredMergers(); err != nil {
 		return nil, nil, err
 	}
@@ -1654,9 +1666,8 @@ func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, err
 	if err != nil {
 		return nil, nil, err
 	}
-	mi := newModuleImporter(m, ext)
-	defer mi.walk.done()
-	a, err := m.analyze(dir, mi, analysisGeneration, m.claimShippingRoot(dir, mi.walk))
+	mi := newModuleImporterOn(m, ext, w)
+	a, err := m.analyze(dir, mi, analysisGeneration, m.claimShippingRoot(dir, w))
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return map[string][]byte{}, diags, nil

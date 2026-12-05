@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"go/token"
@@ -39,7 +40,7 @@ func (a *countingAnalyzer) SetOverride(path string, _ []byte) ([]string, error) 
 	return []string{filepath.Dir(path)}, nil
 }
 
-func (a *countingAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *countingAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *countingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -48,11 +49,11 @@ func (a *countingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph,
 func (a *countingAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *countingAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *countingAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 
-func (a *countingAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (a *countingAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	return nil, nil
 }
 

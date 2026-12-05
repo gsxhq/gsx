@@ -1,6 +1,6 @@
 # Parallel package analysis
 
-Status: accepted 2026-12-04 (decisions in section 8); steps 1–3 landed. Step 3, the scheduler, halves the cold LSP walks at 8 workers with identical work (measured in the step 3 plan, "Measured"); steps 4 and 5 are next. The parallel-analysis half of the lazy world spec's open risk ("C5 cold stays unmet", `2026-12-02-lazy-world-loading-design.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
+Status: accepted 2026-12-04 (decisions in section 8); steps 1–5 landed. Step 3, the scheduler, halves the cold LSP walks at 8 workers with identical work (measured in the step 3 plan, "Measured"); steps 4 (cancellation, with progress) and 5 (`generate` and watch on the scheduler) landed together, waiving decision 3's release wait (steps 4–5 plan, "Measured"). The parallel-analysis half of the lazy world spec's open risk ("C5 cold stays unmet", `2026-12-02-lazy-world-loading-design.md`, section 6). Every number is measured in section 2 unless marked *estimate*.
 
 ## 1. Goal, non-goals, verdict
 
@@ -239,6 +239,7 @@ CI cannot observe concurrency by timing. The gates use a **rendezvous hook**: a 
 1. **C5 target:** re-set after step 3 is measured; persisted shards stay deferred with the on-disk cache.
 2. **Pool:** one process-wide pool capped at 8 workers, with an environment override.
 3. **generate, watch, dev:** one release after the LSP runs on the scheduler.
+   Waived 2026-12-05: the bugs a soak would catch are rare and slow to show, so steps 4 and 5 shipped in one PR and field reports drive fixes (steps 4–5 plan, decision 2).
 4. **Cancellation:** at package boundaries; `analyze` stays context-free.
 5. **Failed analyses:** not memoized, exactly as today.
 6. **C8:** measured at step 3 and re-set then, as after lazy world step 2. Done: 495 MB (step 3 plan, "Measured").

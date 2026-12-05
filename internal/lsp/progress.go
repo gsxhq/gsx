@@ -26,6 +26,34 @@ type work struct {
 	token string // work-done token, once created
 	begun bool   // the client has been told the work started
 	ended bool
+	// percent is the work's whole-percent progress, once a walk reported
+	// it (hasPercent): carried by the begin, and reported when it changes.
+	percent    int
+	hasPercent bool
+}
+
+// Progress receives a module-wide walk's progress: the packages done and the
+// packages planned so far.
+type Progress func(done, planned int)
+
+// reportWork records a walk's progress on w and, once its work-done progress
+// has begun, reports each rise of whole percent. The LSP's percentage only
+// rises; a walk planned again may plan more work than it had, so a lower
+// fraction keeps the percentage where it was. Run goroutine only; nil is a
+// no-op.
+func (s *Server) reportWork(w *work, done, planned int) error {
+	if w == nil || w.ended || planned <= 0 {
+		return nil
+	}
+	percent := min(100, done*100/planned)
+	if w.hasPercent && percent <= w.percent {
+		return nil
+	}
+	w.percent, w.hasPercent = percent, true
+	if !w.begun || w.token == "" {
+		return nil
+	}
+	return s.notify("$/progress", progressParams{Token: w.token, Value: workDoneProgressReport{Kind: "report", Percentage: percent}})
 }
 
 // beginWork starts tracking work; nothing reaches the client unless the work
@@ -54,9 +82,11 @@ func (s *Server) workDue(w *work) error {
 			return nil
 		}
 		w.begun = true
-		return s.notify("$/progress", progressParams{Token: w.token, Value: workDoneProgressBegin{
-			Kind: "begin", Title: "gsx: " + w.title, Message: w.message, Cancellable: w.cancellable,
-		}})
+		begin := workDoneProgressBegin{Kind: "begin", Title: "gsx: " + w.title, Message: w.message, Cancellable: w.cancellable}
+		if w.hasPercent {
+			begin.Percentage = &w.percent
+		}
+		return s.notify("$/progress", progressParams{Token: w.token, Value: begin})
 	})
 }
 
@@ -157,6 +187,12 @@ type workDoneProgressBegin struct {
 	Title       string `json:"title"`
 	Message     string `json:"message,omitempty"`
 	Cancellable bool   `json:"cancellable"`
+	Percentage  *int   `json:"percentage,omitempty"`
+}
+
+type workDoneProgressReport struct {
+	Kind       string `json:"kind"`
+	Percentage int    `json:"percentage"`
 }
 
 type workDoneProgressEnd struct {

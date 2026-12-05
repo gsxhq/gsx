@@ -43,13 +43,14 @@ func (s *snapshot) handleWorkspaceSymbol(f frame) error {
 	all := make([]workspaceSymbolResult, 0)
 	ambiguousPackages := make(map[string]map[string]struct{})
 	q := strings.ToLower(p.Query)
-	for _, module := range s.workspaceModules {
+	report := s.progress()
+	for i, module := range s.workspaceModules {
 		if s.failedModules[module] {
 			continue // its load failed: answer without it, never retry it here (U6)
 		}
 		cached, _ := s.indexes.cachedSymbols(s.indexGen, module)
 		if !cached.valid {
-			syms, err := s.analyzer.ModuleSymbols(module, sources.openGSXOverridesForModule(module, s.workspaceModules))
+			syms, err := s.analyzer.ModuleSymbols(s.ctx(), moduleProgress(report, i, len(s.workspaceModules)), module, sources.openGSXOverridesForModule(module, s.workspaceModules))
 			if err != nil {
 				return s.reply(f.ID, []SymbolInformation{})
 			}
@@ -186,4 +187,16 @@ func (s *snapshot) modulePackagePath(module, sourcePath string) string {
 		return modulePath
 	}
 	return strings.TrimSuffix(modulePath, "/") + "/" + filepath.ToSlash(rel)
+}
+
+// moduleProgress scales module i of n's walk progress into the request's: each
+// module is an equal share, so the request's percentage only grows as the
+// modules are walked in turn.
+func moduleProgress(report Progress, i, n int) Progress {
+	if report == nil {
+		return nil
+	}
+	return func(done, planned int) {
+		report(i*planned+done, n*planned)
+	}
 }

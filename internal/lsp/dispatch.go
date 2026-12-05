@@ -97,6 +97,10 @@ type request struct {
 
 	replied atomic.Bool
 
+	// progress posts a walk's progress to the request's work; set at
+	// dispatch, called from the request's goroutine.
+	progress Progress
+
 	// Run-goroutine state.
 	queued    bool
 	cancelled bool
@@ -376,6 +380,24 @@ func (x *moduleIndexes) storeSymbols(seen indexStamp, module string, cached modu
 	x.syms[module] = cached
 }
 
+// ctx is the request's context, done once the request is cancelled; a
+// snapshot built without a request (tests) is never cancelled.
+func (s *snapshot) ctx() context.Context {
+	if s.req == nil {
+		return context.Background()
+	}
+	return s.req.ctx
+}
+
+// progress reports a module-wide walk's progress to the request's work, or
+// nowhere for a snapshot built without a request.
+func (s *snapshot) progress() Progress {
+	if s.req == nil {
+		return nil
+	}
+	return s.req.progress
+}
+
 // newSnapshot captures the state a request runs against. Run goroutine only.
 func (s *Server) newSnapshot(r *request) *snapshot {
 	return &snapshot{
@@ -443,6 +465,9 @@ func (s *Server) startRequest(f frame) error {
 		return writeError(s.conn, f.ID, -32600, "duplicate request id "+r.key)
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
+	r.progress = func(done, planned int) {
+		s.post(func() error { return s.reportWork(r.work, done, planned) })
+	}
 	r.path = requestDocumentPath(f.Params)
 	if r.path != "" {
 		dir := filepath.Dir(r.path)

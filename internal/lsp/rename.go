@@ -134,7 +134,7 @@ func (s *snapshot) loadComponentParams(path string, offset int) error {
 		s.params = facts
 		return nil
 	}
-	facts, err := s.analyzer.ComponentParamFamilies(path, offset)
+	facts, err := s.analyzer.ComponentParamFamilies(s.ctx(), s.progress(), path, offset)
 	if err != nil {
 		return err
 	}

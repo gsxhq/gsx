@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
 	"go/token"
 	"go/types"
@@ -34,7 +35,7 @@ type renameAnalyzer struct {
 	calls int
 }
 
-func (a *renameAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *renameAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls++
