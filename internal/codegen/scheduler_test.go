@@ -416,3 +416,54 @@ func TestGenerateDirsHardErrorIsEarliestInOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestCancelledTaskWaitingForTokenDoesNotRun pins that a task of a cancelled
+// walk that was still waiting for a pool token — other walks share the pool —
+// does not run once it gets one: it is dropped (AnalysesNotStarted), not
+// analyzed. Not parallel: the test holds every token of the process-wide pool.
+func TestCancelledTaskWaitingForTokenDoesNotRun(t *testing.T) {
+	const k, p = 2, 4
+	root, dirs, _ := schedulerFixture(t, "gsxtokenwait", p)
+	m, err := Open(Options{ModuleRoot: root, ModulePath: "gsxtokenwait", AnalysisWorkers: k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold every token, so the walk's first k tasks wait in acquire.
+	projectPool.grow(k)
+	projectPool.mu.Lock()
+	held := projectPool.size
+	projectPool.mu.Unlock()
+	for range held {
+		projectPool.acquire()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	walk := make(chan map[string]PackageOutcome)
+	go func() { walk <- m.Packages(ctx, dirs, nil) }()
+	// Once the walk has planned, its first k tasks launch and block in
+	// acquire. sync.Cond does not expose its waiters, so the test gives them
+	// a moment to get there; were they not there yet, the walk would drop
+	// them before launch, and the assertions would hold without testing the
+	// token wait (the mutant check in the plan's as-built notes shows they
+	// do get there).
+	deadline := time.Now().Add(30 * time.Second)
+	for m.IndexCounters().PlannedAnalyses != p {
+		if time.Now().After(deadline) {
+			t.Fatal("the walk never planned")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	for range held {
+		projectPool.release()
+	}
+	out := <-walk
+	for _, dir := range dirs {
+		if o := out[dir]; !errors.Is(o.Err, context.Canceled) {
+			t.Errorf("%s: err=%v result=%v; want the cancellation", filepath.Base(dir), o.Err, o.Result)
+		}
+	}
+	if c := m.IndexCounters(); c.GSXAnalyses != 0 || c.AnalysesNotStarted != p {
+		t.Errorf("GSXAnalyses = %d, AnalysesNotStarted = %d; want 0 and %d", c.GSXAnalyses, c.AnalysesNotStarted, p)
+	}
+}

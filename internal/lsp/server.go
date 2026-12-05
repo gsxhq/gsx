@@ -62,9 +62,10 @@ type Analyzer interface {
 	// cursor's package alone).
 	//
 	// ReferenceShards, ComponentParamFamilies and ModuleSymbols are the
-	// module-wide walks. Once ctx is done a walk starts no new package (the
-	// result is then discarded: the request was answered cancelled); progress,
-	// when not nil, receives the walk's packages done and planned.
+	// module-wide walks. Once ctx is done a walk starts no new package and
+	// returns ctx.Err(), never a partial answer a caller could cache; the
+	// request was answered cancelled already. progress, when not nil, receives
+	// the walk's packages done and planned.
 	ReferenceShards(ctx context.Context, progress Progress, dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error)
 	// PackageSymbolGraph returns the symbol graph of the one package in dir — a
 	// gsx package's retained analysis or a Go-only package's index — without

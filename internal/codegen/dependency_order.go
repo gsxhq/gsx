@@ -1,65 +1,12 @@
 package codegen
 
 import (
-	"path/filepath"
 	"sort"
 )
 
-// DependencyOrder returns dirs reordered so that each dir follows every other
-// dir in dirs that it imports, directly or through module-local packages
-// outside dirs. Generate and Package cache the package they analyze, so
-// visiting a package before its importers lets them reuse it; in the reverse
-// order the importer type-checks it on import and the later visit checks it
-// again.
-//
-// The order changes only how much work is done, never any result. Edges
-// come from the same source analyze reads, through the shared parse cache, so
-// the pass does no work analysis would not repeat. A dir whose imports cannot
-// be read contributes no edges; its analysis reports the error, as does the
-// first analysis when the module cannot load, in which case dirs come back in
-// input order. The walk stops at cached packages, so a warm call costs only
-// the uncached part of the closure. Import cycles
-// are cut where the walk meets them. Ties keep the input order, and every
-// input spelling of a dir is returned as given.
-//
-// The order is the projection of the walk's plan (planShipping), which
-// visits exactly this closure. The same visit collects the external packages
-// the uncached closure imports
-// and starts typing them all in the background (prefetchExternal), so the
-// analyses that follow find their imports typed or in flight instead of
-// typing one import's closure at a time.
-func (m *Module) DependencyOrder(dirs []string) []string {
-	// Callers key results by the spelling they passed, so each clean dir maps
-	// back to every input spelling of it.
-	spellings := make(map[string][]string, len(dirs))
-	for _, dir := range dirs {
-		clean := filepath.Clean(dir)
-		spellings[clean] = append(spellings[clean], dir)
-	}
-	if len(spellings) <= 1 {
-		return append([]string(nil), dirs...)
-	}
-
-	p := prologueRefresh
-	if m.opts.Bundle == nil && !m.opts.SourceOnly {
-		// Companion imports need the source inventory. If it cannot load, the
-		// first analysis reports that; one failed load here is enough.
-		p |= prologueExternal
-	}
-	exit, err := m.enterTask(steps(p))
-	if err != nil {
-		return append([]string(nil), dirs...)
-	}
-	defer exit()
-
-	plan := m.planShipping(dirs)
-	m.prefetchExternal(plan.external)
-	return plan.order
-}
-
 // prefetchExternal starts typing roots' external closure in the background
-// (externalView.prefetch): the analyses that follow in dependency order then
-// find their imports typed or in flight. When the walk analyzes every dir, it
+// (externalView.prefetch): the walk's tasks then find their imports typed or
+// in flight. When the walk analyzes every dir, it
 // checks the same packages the walk would; a walk that stops early (a failed
 // configuration or analysis) leaves the rest of the plan typed, once per view.
 // A configured package is checked with bodies on its first check even when

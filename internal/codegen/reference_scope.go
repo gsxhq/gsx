@@ -241,8 +241,9 @@ func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, erro
 // (Packages), dependencies first so each package is type-checked once, and
 // each shard is built inside its package's task. A dir that cannot be
 // analyzed contributes nothing: references tolerate a partial answer. Once ctx
-// is done no new package is started, so the shards are those of the packages
-// that finished; progress, when not nil, receives the walk's progress.
+// is done no new package is started and ctx.Err() is returned: the packages
+// that finished stay retained, but the shards are not a complete answer.
+// progress, when not nil, receives the walk's progress.
 func (m *Module) ReferenceShards(ctx context.Context, exclude, importPath string, gsxOnly bool, progress Progress) ([]*sourceintel.SymbolGraph, error) {
 	dirs, err := m.ReferenceScope(importPath, gsxOnly)
 	if err != nil {
@@ -255,7 +256,11 @@ func (m *Module) ReferenceShards(ctx context.Context, exclude, importPath string
 			kept = append(kept, dir)
 		}
 	}
-	return m.referenceShardsOf(ctx, kept, progress), nil
+	shards := m.referenceShardsOf(ctx, kept, progress)
+	if err := ctx.Err(); err != nil {
+		return nil, err // a cancelled walk's shards are partial
+	}
+	return shards, nil
 }
 
 // referenceGraph is the module's reverse import graph, built once from facts

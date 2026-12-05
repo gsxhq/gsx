@@ -146,7 +146,7 @@ type Options struct {
 //
 // Concurrency contract: the analysis gate (gate.go) orders every top-level
 // entry point. Analyses — Package, Generate, typesPackage, GoPackageIndex,
-// ReferenceScope and DependencyOrder — enter it shared, as tasks, and run side
+// ReferenceScope and a walk's planning — enter it shared, as tasks, and run side
 // by side. Everything that changes what analysis reads enters it exclusive, as
 // a mutation, and runs alone: an entry point's prologue (the fset rebuild,
 // applyDirty, the merger validation and the external importer's load, run

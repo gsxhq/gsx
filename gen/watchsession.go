@@ -870,8 +870,8 @@ func (s *watchSession) regenDirs(dirs []string) []cycleResult {
 		}
 	}
 	// Each module generates its refreshed dirs on the analysis pool
-	// (Module.GenerateAll), then writes them one at a time dependencies-first
-	// (Module.DependencyOrder); results stay in input order. Every dir's
+	// (Module.GenerateAll), then writes them one at a time in the order it
+	// returns, dependencies first; results stay in input order. Every dir's
 	// orphans are swept before any generation, so none reads a stale .x.go.
 	positions := make(map[string][]int, len(dirs))
 	for i, dir := range dirs {

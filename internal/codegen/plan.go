@@ -18,8 +18,11 @@ import (
 type shippingPlan struct {
 	nodes []planNode
 	byDir map[string]int
-	// order is DependencyOrder's answer: the roots, every input spelling of
-	// each, dependencies first.
+	// order is the roots, every input spelling of each, each after every
+	// root it imports, directly or through module-local packages outside the
+	// roots (a cached package adds no edges: the walk stops at it). Import
+	// cycles are cut where the visit meets them, and ties keep the input
+	// order. GenerateAll returns it.
 	order []string
 	// external holds the external packages the uncached closure imports, for
 	// prefetchExternal; true: checked with bodies.
@@ -41,7 +44,7 @@ type planNode struct {
 	// is still one node, with the root's purpose, so its importers bind to the
 	// retained analysis (claimShippingRoot) exactly as they do in serial order.
 	root bool
-	// order is dir's position in DependencyOrder's visit (post-order):
+	// order is dir's position in the visit (post-order):
 	// the scheduler's priority. At one worker the tasks run in this order.
 	order int
 	// deps are the nodes dir imports.
@@ -62,9 +65,9 @@ type planNode struct {
 }
 
 // planShipping plans the shipping work of analyzing dirs. It visits exactly
-// what DependencyOrder always visited — the uncached closure, through
+// what the dependency order always visited — the uncached closure, through
 // shippingImports, deps in sorted order, roots in input order — so a node's
-// order is its DependencyOrder position. Assumes a task's entry.
+// order is its dependency order position. Assumes a task's entry.
 func (m *Module) planShipping(dirs []string) *shippingPlan {
 	p := &shippingPlan{
 		byDir:    map[string]int{},

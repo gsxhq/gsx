@@ -37,14 +37,16 @@ type work struct {
 type Progress func(done, planned int)
 
 // reportWork records a walk's progress on w and, once its work-done progress
-// has begun, reports each change of whole percent. Run goroutine only; nil is
-// a no-op.
+// has begun, reports each rise of whole percent. The LSP's percentage only
+// rises; a walk planned again may plan more work than it had, so a lower
+// fraction keeps the percentage where it was. Run goroutine only; nil is a
+// no-op.
 func (s *Server) reportWork(w *work, done, planned int) error {
 	if w == nil || w.ended || planned <= 0 {
 		return nil
 	}
 	percent := min(100, done*100/planned)
-	if w.hasPercent && percent == w.percent {
+	if w.hasPercent && percent <= w.percent {
 		return nil
 	}
 	w.percent, w.hasPercent = percent, true

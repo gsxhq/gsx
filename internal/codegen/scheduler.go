@@ -116,7 +116,9 @@ func (m *Module) noteAnalysis(w *walk, dir string) {
 
 // Progress receives a walk's progress: the tasks finished and the tasks
 // planned so far. A walk calls it from one goroutine, after planning and after
-// each finished task; planned grows only when a stale plan is made again.
+// each finished task. done never decreases; planned changes only when a stale
+// plan is made again, to the tasks done plus the new plan's, which may be more
+// or fewer than before.
 type Progress func(done, planned int)
 
 // PackageOutcome is one dir's Package result in a walk.
@@ -192,7 +194,7 @@ type walkWork struct {
 	// progress, when not nil, receives the walk's progress.
 	progress Progress
 	// planned, when not nil, receives the roots in the walk's first plan's
-	// order: DependencyOrder's answer, one entry per distinct root.
+	// order (shippingPlan.order), one entry per distinct root.
 	planned func(roots []string)
 }
 
@@ -288,11 +290,12 @@ func (p *shippingPlan) stale(m *Module) bool {
 	return !p.epochless && m.gate.mutations() != p.epoch
 }
 
-// taskDone reports a finished task to its walk's scheduler. stale: the task
-// entered after a mutation made its plan stale, and did not run.
+// taskDone reports a finished task to its walk's scheduler. skipped: the task
+// did not run — it entered after a mutation made its plan stale, or got its
+// pool token after the walk was cancelled.
 type taskDone struct {
 	node     int
-	stale    bool
+	skipped  bool
 	panicked any
 }
 
@@ -363,7 +366,7 @@ func (m *Module) runPlan(ctx context.Context, p *shippingPlan, work walkWork, do
 			yielding = false
 			v := heap.Pop(ready).(int)
 			inFlight++
-			go m.runTask(p, v, work, results)
+			go m.runTask(ctx, p, v, work, results)
 		}
 		if inFlight == 0 {
 			switch {
@@ -387,8 +390,8 @@ func (m *Module) runPlan(ctx context.Context, p *shippingPlan, work walkWork, do
 		}
 		result := <-results
 		inFlight--
-		if result.stale {
-			continue // not run: the plan is stale, and is made again
+		if result.skipped {
+			continue // not run: the plan is made again, or the walk is cancelled
 		}
 		remaining--
 		done++
@@ -417,7 +420,7 @@ func (m *Module) runPlan(ctx context.Context, p *shippingPlan, work walkWork, do
 // and that the purpose did not publish into its shipping slot — a dependency,
 // or a root that is not a gsx package — is type-checked into it, so its
 // importers bind to it instead of checking it inline.
-func (m *Module) runTask(p *shippingPlan, v int, work walkWork, done chan<- taskDone) {
+func (m *Module) runTask(ctx context.Context, p *shippingPlan, v int, work walkWork, done chan<- taskDone) {
 	result := taskDone{node: v}
 	defer func() {
 		result.panicked = recover()
@@ -438,11 +441,17 @@ func (m *Module) runTask(p *shippingPlan, v int, work walkWork, done chan<- task
 	// now a cycle member as a task of its own. No mutation runs while
 	// the task holds its entry, so the check holds for the whole task.
 	if p.stale(m) {
-		result.stale = true
+		result.skipped = true
 		return
 	}
 	projectPool.acquire()
 	defer projectPool.release()
+	// The token may have taken a while: other walks share the pool. A walk
+	// cancelled meanwhile starts nothing, this task included.
+	if ctx.Err() != nil {
+		result.skipped = true
+		return
+	}
 	w := newWalk()
 	w.task = &walkTask{plan: p, node: v}
 	defer w.done()

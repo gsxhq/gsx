@@ -788,10 +788,10 @@ func TestDevHTTPHelpersCloseConnections(t *testing.T) {
 func TestAggregateEvent(t *testing.T) {
 	results := []cycleResult{
 		{Dir: "a", Written: []string{"/x/a.x.go"}, OK: true, DurMs: 2},
-		{Dir: "b", Written: []string{"/x/b.x.go"}, OK: true, DurMs: 3},
+		{Dir: "b", Written: []string{"/x/b.x.go"}, OK: true, DurMs: 4},
 	}
 	var ev map[string]any
-	if err := json.Unmarshal(aggregateEvent(results), &ev); err != nil {
+	if err := json.Unmarshal(aggregateEvent(results, 5*time.Millisecond), &ev); err != nil {
 		t.Fatal(err)
 	}
 	if ev["event"] != "generated" || ev["ok"] != true {
@@ -800,6 +800,11 @@ func TestAggregateEvent(t *testing.T) {
 	w, _ := json.Marshal(ev["written"])
 	if !strings.Contains(string(w), "a.x.go") || !strings.Contains(string(w), "b.x.go") {
 		t.Errorf("written missing: %s", w)
+	}
+	// The batch's wall time, not the dirs' summed DurMs (2+3): dirs generate
+	// side by side, so their own times overlap.
+	if ev["durationMs"] != float64(5) {
+		t.Errorf("durationMs = %v, want the 5ms wall time given", ev["durationMs"])
 	}
 }
 
@@ -814,7 +819,7 @@ func TestAggregateEventReloadFirstNonEmptyWins(t *testing.T) {
 		{Dir: "c", OK: true, Reload: "package clause changed in other/other.gsx"},
 	}
 	var ev map[string]any
-	if err := json.Unmarshal(aggregateEvent(results), &ev); err != nil {
+	if err := json.Unmarshal(aggregateEvent(results, 5*time.Millisecond), &ev); err != nil {
 		t.Fatal(err)
 	}
 	if ev["reload"] != "changed Go source dep/dep.go" {
@@ -823,7 +828,7 @@ func TestAggregateEventReloadFirstNonEmptyWins(t *testing.T) {
 
 	noReload := []cycleResult{{Dir: "a", OK: true}, {Dir: "b", OK: true}}
 	var ev2 map[string]any
-	if err := json.Unmarshal(aggregateEvent(noReload), &ev2); err != nil {
+	if err := json.Unmarshal(aggregateEvent(noReload, 5*time.Millisecond), &ev2); err != nil {
 		t.Fatal(err)
 	}
 	if _, has := ev2["reload"]; has {
@@ -842,7 +847,7 @@ func TestAggregateEventSurfacesHardError(t *testing.T) {
 		{Dir: "a", OK: false, Err: errors.New("app.gsx:3:1: imports must appear before other declarations")},
 	}
 	var ev map[string]any
-	if err := json.Unmarshal(aggregateEvent(results), &ev); err != nil {
+	if err := json.Unmarshal(aggregateEvent(results, 5*time.Millisecond), &ev); err != nil {
 		t.Fatal(err)
 	}
 	if ev["ok"] != false {

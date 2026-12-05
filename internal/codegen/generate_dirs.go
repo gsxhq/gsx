@@ -28,7 +28,7 @@ type GenerateOutcome struct {
 
 // GenerateAll returns Generate's result for every dir, keyed by the spelling
 // it was given, and the dirs in dependency order: every spelling, each
-// distinct dir after the dirs it imports (DependencyOrder's answer). The dirs
+// distinct dir after the dirs it imports (the walk's plan order). The dirs
 // are planned and generated as tasks on the analysis pool, as Packages
 // analyzes them, so each package is type-checked once and independent
 // packages are generated side by side. Nothing cancels it.
@@ -64,7 +64,7 @@ func (m *Module) GenerateAll(dirs []string) (order []string, outcomes map[string
 }
 
 // GenerateDirs opens a fresh Module rooted at moduleRoot, applies any override
-// bytes, and calls Module.Generate on each dir. opts carries the codegen knobs;
+// bytes, and generates every dir (GenerateAll). opts carries the codegen knobs;
 // GenerateDirs fills opts.ModuleRoot from moduleRoot and derives opts.ModulePath
 // from go.mod only when the caller left it empty (callers that already know the
 // module path pass it to skip the re-read). The dirs are generated on the

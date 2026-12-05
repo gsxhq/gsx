@@ -65,8 +65,8 @@ func TestCancelledWalkStopsAtOnce(t *testing.T) {
 
 // TestWalkReportsPercentage is the U1 gate for module-wide walks: the walk's
 // progress reaches the client as whole percentages — carried by the begin when
-// the walk reported before it, then one report per change, duplicates dropped
-// — and the item ends once the walk does.
+// the walk reported before it, then one report per rise, repeats and falls
+// dropped — and the item ends once the walk does.
 func TestWalkReportsPercentage(t *testing.T) {
 	a := newWalkAnalyzer()
 	h := newHarness(t, a, true)
@@ -79,7 +79,9 @@ func TestWalkReportsPercentage(t *testing.T) {
 	}
 	token := h.answerProgressCreate()
 	h.await(func(m message) bool { return m.method() == "$/progress" })
-	for _, step := range [][2]int{{1, 4}, {2, 4}, {2, 4}, {4, 4}} {
+	// (3, 5) is a walk planned again with more work: 60% after 75% is not
+	// reported, since the LSP's percentage only rises.
+	for _, step := range [][2]int{{1, 4}, {2, 4}, {2, 4}, {3, 4}, {3, 5}, {5, 5}} {
 		a.steps <- step
 	}
 	close(a.steps)
@@ -111,7 +113,7 @@ func TestWalkReportsPercentage(t *testing.T) {
 		}
 		got = append(got, entry)
 	}
-	want := []string{"begin 0", "report 25", "report 50", "report 100", "end"}
+	want := []string{"begin 0", "report 25", "report 50", "report 75", "report 100", "end"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("progress = %v, want %v", got, want)
 	}

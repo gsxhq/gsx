@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -144,6 +145,13 @@ component Card() {
 	moduleSymbols, err := analyzer.ModuleSymbols(context.Background(), nil, filepath.Dir(pagePath), map[string][]byte{pagePath: []byte(source)})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A cancelled walk is never a (partial) answer: workspace/symbol caches
+	// what ModuleSymbols returns without an error.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if partial, err := analyzer.ModuleSymbols(cancelled, nil, filepath.Dir(pagePath), map[string][]byte{pagePath: []byte(source)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ModuleSymbols = %d symbols, err %v; want context.Canceled", len(partial), err)
 	}
 	containers := map[string]string{}
 	counts := map[string]int{}

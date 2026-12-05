@@ -1011,6 +1011,9 @@ func (a lspAnalyzer) ModuleSymbols(ctx context.Context, progress lsp.Progress, d
 		return nil, err
 	}
 	byDir := m.Packages(ctx, dirs, codegen.Progress(progress))
+	if err := ctx.Err(); err != nil {
+		return nil, err // a cancelled walk's symbols are partial
+	}
 	var syms []lsp.Symbol
 	for _, d := range dirs {
 		pr, err := byDir[d].Result, byDir[d].Err

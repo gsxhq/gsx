@@ -9,7 +9,7 @@ import (
 )
 
 // TestCachedPackageKeptAcrossEntryPoints pins #242 through the Module entry
-// points in the order DependencyOrder avoids: holder imports decl (caching it)
+// points in the order a walk's plan avoids: holder imports decl (caching it)
 // before decl is analyzed itself. The cached decl must be kept, so holder stays
 // cached and user sees one decl.T through holder and directly.
 func TestCachedPackageKeptAcrossEntryPoints(t *testing.T) {
@@ -60,12 +60,25 @@ func TestCachedPackageKeptAcrossEntryPoints(t *testing.T) {
 	}
 }
 
-// TestDependencyOrder pins that every dir follows the dirs it imports — through
-// .gsx imports, companion .go imports, and Go-only intermediaries outside the
-// input — that ties keep input order, that input spellings are returned as
-// given, and that an import cycle terminates. On the same Module it pins the
-// plan DependencyOrder projects (planShipping): its nodes, its import cycles,
-// and the waits the scheduler runs them by.
+// planOrder is a walk's plan order for dirs (shippingPlan.order), planned
+// under a task's entry as planWalk plans it.
+func planOrder(t *testing.T, m *Module, dirs []string) []string {
+	t.Helper()
+	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exit()
+	return m.planShipping(dirs).order
+}
+
+// TestDependencyOrder pins a walk's plan order (shippingPlan.order, which
+// GenerateAll returns): every dir follows the dirs it imports — through .gsx
+// imports, companion .go imports, and Go-only intermediaries outside the input
+// — ties keep input order, input spellings are returned as given, and an
+// import cycle terminates. On the same Module it pins the plan behind that
+// order: its nodes, its import cycles, and the waits the scheduler runs them
+// by.
 func TestDependencyOrder(t *testing.T) {
 	t.Parallel()
 	tmp := tempModule(t, "gsxorder")
@@ -101,14 +114,14 @@ func TestDependencyOrder(t *testing.T) {
 		t.Fatal("fixture: spelledD must differ from the clean dir")
 	}
 	input := []string{spelledD, dirC, dirX, dirY, dirZA, dirZB, dirZC, dirA, dirB, dirR}
-	got := m.DependencyOrder(input)
+	got := planOrder(t, m, input)
 	want := []string{dirZA, dirA, dirZB, dirB, spelledD, dirZC, dirC, dirY, dirX, dirR}
 	if !slices.Equal(got, want) {
-		t.Fatalf("DependencyOrder:\n got %v\nwant %v", got, want)
+		t.Fatalf("plan order:\n got %v\nwant %v", got, want)
 	}
 
 	// The plan behind that order: every uncached package of the closure, the
-	// Go-only shim included, in DependencyOrder's post-order.
+	// Go-only shim included, in the plan's post-order.
 	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +187,7 @@ func TestDependencyOrder(t *testing.T) {
 	}
 
 	// One distinct dir comes back as given, every spelling kept.
-	if got := m.DependencyOrder([]string{spelledD, dirD}); !slices.Equal(got, []string{spelledD, dirD}) {
+	if got := planOrder(t, m, []string{spelledD, dirD}); !slices.Equal(got, []string{spelledD, dirD}) {
 		t.Fatalf("single dir: got %v", got)
 	}
 
@@ -183,8 +196,8 @@ func TestDependencyOrder(t *testing.T) {
 	for _, dir := range got {
 		_, _, _ = m.Generate(dir)
 	}
-	warm := m.DependencyOrder(input)
+	warm := planOrder(t, m, input)
 	if !slices.Equal(slices.Sorted(slices.Values(warm)), slices.Sorted(slices.Values(input))) {
-		t.Fatalf("warm DependencyOrder lost or duplicated dirs:\n got %v\ninput %v", warm, input)
+		t.Fatalf("warm plan order lost or duplicated dirs:\n got %v\ninput %v", warm, input)
 	}
 }
