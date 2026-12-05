@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gsxhq/gsx/internal/sourceview"
 )
@@ -390,7 +391,8 @@ func decodeGraphEntry(data []byte) (graphEntry, bool) {
 // from manifest, equals the stored one, rebased onto goModDir. It reads only
 // the entry file; a variant whose witness is unavailable simply does not match.
 func lookupGraph(dir, key string, manifest *sourceview.Manifest, goModDir string) (sourceview.Graph, graphCacheOutcome) {
-	data, err := os.ReadFile(entryPath(filepath.Join(dir, graphEntrySubdir), key))
+	p := entryPath(filepath.Join(dir, graphEntrySubdir), key)
+	data, err := os.ReadFile(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, graphCacheOutcome{Reason: graphEntryMissing}
@@ -406,6 +408,7 @@ func lookupGraph(dir, key string, manifest *sourceview.Manifest, goModDir string
 		if err != nil || digest != variant.Digest {
 			continue
 		}
+		markUsed(p, time.Now())
 		return rebaseGraph(variant.Graph, goModDir), graphCacheOutcome{Reason: graphHit}
 	}
 	return nil, graphCacheOutcome{Reason: graphWitnessChanged}

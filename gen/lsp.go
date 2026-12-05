@@ -1201,6 +1201,7 @@ func runLSP(stdin io.Reader, stdout, stderr io.Writer, cfg config, args []string
 	if !ok {
 		return 2
 	}
+	defer trimPersistentCache()
 	srv := lsp.NewServer(stdin, stdout, newLSPAnalyzer(cfg, stderr))
 	if debounce >= 0 {
 		srv.SetDebounce(debounce)
