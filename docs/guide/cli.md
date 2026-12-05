@@ -353,6 +353,11 @@ to remove a directory that does not contain gsx's cache marker, which protects
 against an unsafe `GSXCACHE` value. A refusal or removal failure exits `1`;
 invalid flags exit `2`.
 
+You rarely need it: `gsx generate`, `gsx dev` and `gsx lsp` remove cache entries that have
+not been used for five days, checking at most once a day, the same policy as
+the Go build cache. Every new `gsx` binary writes its own entries, so without
+this the cache would only grow.
+
 ## `gsx lsp` {#lsp}
 
 Editors start the language server over standard input and output:

@@ -430,6 +430,9 @@ func runGenerate(args []string, stdout, stderr io.Writer, quiet, verbose, noCach
 	// absolute paths to discovery/codegen — so resolution never consults the
 	// process-global cwd.
 	paths = absPaths(workDir, paths)
+	if !nocacheFlag {
+		defer trimPersistentCache()
+	}
 	if watchFlag {
 		return runWatch(watchConfig{
 			paths: paths, format: formatFlag,

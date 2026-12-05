@@ -43,6 +43,9 @@ func genDevToken() (string, error) {
 // returns 0 on clean shutdown (SIGINT/SIGTERM), 1 on a fatal startup error.
 // runDev is the production entry: the session ends on SIGINT/SIGTERM.
 func runDev(args []string, stdout, stderr io.Writer, optCfg config, td *tomlDev, workDir string) int {
+	// Deferred first so it runs after stop: a second Ctrl-C during the trim
+	// still ends the process.
+	defer trimPersistentCache()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return runDevContext(ctx, args, stdout, stderr, optCfg, td, workDir)

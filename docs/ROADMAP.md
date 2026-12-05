@@ -877,6 +877,13 @@ pieces. Save → warm generate → build-then-swap Go server → browser reloads
   reuses the stored package graph when no witnessed header, file set, embed or
   `go.mod`/`go.sum` changed; workspaces, vendoring, `-modfile` and
   directory-replaced modules still run `go list`.
+- [x] **Persistent cache eviction** (2026-12-05,
+  `2026-12-05-cache-eviction-design.md`) - `gsx generate`, `gsx dev` and
+  `gsx lsp` drop generation and graph entries unused for 5 days as they exit,
+  scanning at most daily (Go build-cache policy; a hit refreshes the entry's
+  mtime at most hourly). Every rebuilt binary keys fresh entries, so the cache
+  had reached 9.3 GB in a month.
+  Follow-up: content-addressed `.x.go` blobs (measured ~6× fewer bytes).
 - [x] **Warm `.go`-edit dev cycles** (2026-08-12, Phase 1,
   `2026-08-12-warm-go-edit-watch-design.md`) - a `.go` save regenerates only the
   dependent package closure instead of reopening the whole session, and the

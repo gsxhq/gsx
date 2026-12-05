@@ -1,7 +1,7 @@
-# Persistent cache eviction (draft spec)
+# Persistent cache eviction
 
 **Date:** 2026-12-05
-**Status:** draft — no code yet
+**Status:** implemented (`gen/cachetrim.go`); see *Implementation results*
 **Scope:** `gen/cachestore.go`, `gen/graphcache.go`, `gen/cache_pipeline.go`, `gen/main.go` (`gsx clean`)
 
 ## Problem
@@ -149,20 +149,33 @@ clone extents are shared: treat 3.2 s as a lower bound for that one-time cost.
   fresh write, because its mtime is new. A `Chtimes` that hits a deleted file
   is ignored.
 
-### When it runs: off the hot path
+### When it runs: at the end of a command
 
-- **`gsx generate` (one-shot and `--watch`).** Where `prepareCache` resolves
-  `cacheDir()` with the cache admitted, start the trim in a goroutine. The
-  command waits for it before exiting, so no file is left half-deleted. The
-  walk is metadata I/O and overlaps the `go list` and package load that
-  dominate generate, so the expected wall cost on the once-a-day run is well
-  below the serial 80 ms. **This must be measured in the implementation**:
-  hyperfine, cached gsxui generate, trim forced (stale `trim.txt`) against
-  skipped. If the overlap doesn't hide it, fall back to running the trim
-  after the summary is printed. `--no-cache` and `GSXCACHE=off` never trim.
-- **LSP.** Start the same trim in a goroutine at server startup, when the
-  metadata graph source is created (`moduleMetadataGraphSource`). A long-lived
-  LSP process doesn't trim again; the next generate or LSP start will.
+The trim runs synchronously when a command finishes, the way the go command
+trims in its cache's `Close`. By then every hit of the run has refreshed its
+entry, so the trim can't delete an entry the same run is about to read.
+
+The draft ran it in a goroutine alongside generation instead. The
+adversarial review showed that was wrong. After a break of more than 5 days,
+the day's first run trimmed the project's own entries while it was looking
+them up. In the probe, 3,000 stale entries were looked up during a trim:
+2,538 hit, then 2,900 were deleted anyway, because the trim read the old
+mtime before `markUsed` refreshed it. The next run went cold. Trimming at
+exit costs the daily run the walk time (measured below) and removes the
+race.
+
+- **`gsx generate` (one-shot and `--watch`):** `defer trimPersistentCache()`
+  in `runGenerate`, after the summary is printed. `--no-cache` and
+  `GSXCACHE=off` never trim.
+- **`gsx dev`:** the same, in `runDev`. It is deferred before the signal
+  handler's `stop`, so a second Ctrl-C during a trim still ends the process.
+- **`gsx lsp`:** the same, in `runLSP`, when the server exits. If the editor
+  kills the server first, nothing is lost: the next command trims.
+- **Not trimming:** `gsx fmt` reads graph entries but doesn't trim. It is
+  short and frequent, and the commands above cover anyone who generates.
+- Another process's hit can still race a trim: it refreshes an entry between
+  the trim's stat and its remove. The go command has the same window. The
+  cost is one cold rebuild of that entry; correctness is unaffected.
 - **Not in tests.** Every test either runs with `GSXCACHE=off` (`gen`
   `TestMain`) or uses a temp dir, so the trim never reaches the user's cache
   from tests. Trim tests use an injected clock and a temp root.
@@ -191,9 +204,9 @@ Unit tests in `gen`, no `codegen.Module`, so no `packages.Load` cost:
 
 ## Rollout
 
-The first trim on an existing cache is the expensive one (3.2 s or more on
-the maintainer's 9.3 GB) and happens on whichever generate or LSP start comes
-first. That is acceptable for a one-time event. The alternative is telling
+The first trim on an existing cache is the expensive one (about 2.9 s on a
+copy of the maintainer's 9.3 GB cache). It happens when the first generate,
+dev or LSP session after the upgrade exits. That is acceptable for a one-time event. The alternative is telling
 users to run `gsx clean --cache` once; the release note can mention either.
 
 ## Follow-up (not in this change)
@@ -205,3 +218,31 @@ cut this month's generation bytes from 8.12 GB to 1.38 GB, and the five-day
 window from 2.26 GB to 0.39 GB. It changes the entry format (a version bump,
 one-time invalidation) and adds a second read per hit, so it needs its own
 spec and hit-path numbers. Graph entries would barely benefit (521 → 459).
+
+## Implementation results
+
+Code: `gen/cachetrim.go` (`markUsed`, `trimCache`, `trimPersistentCache`),
+called from `storeGet`, `lookupGraph`, `runGenerate`, `runDev` and `runLSP`.
+The trim never follows a shard that is a symlink: it checks each shard with
+`Lstat`. The review found that the trim followed them. Tests are in
+`gen/cachetrim_test.go`; they use temp dirs only and open no `codegen.Module`.
+
+Benchmark: cached `gsx generate .` on a clone of gsxui (1,252 `.gsx` files).
+The base binary is built from main at 6c867ad7. The cache is a synthetic copy
+of the measured one: the same 89,619 names, sizes and mtimes, plus both
+binaries' gsxui entries. The original had been cleared with
+`gsx clean --cache` by then. Wall times in ms, median of 15 runs after a
+warm-up, measured twice:
+
+| scenario | run 1 | run 2 |
+|---|---|---|
+| base binary, no trim code | 433 | 415 |
+| new binary, trim skipped (fresh `trim.txt`, every run but one a day) | 416 | 412 |
+| new binary, trim at exit on the steady-state cache (24k files, nothing to delete) | 493 | 484 |
+
+- **Use marking:** lost in run-to-run noise.
+- **Daily steady-state trim:** about +70 ms on the one run a day that does
+  it, in line with the 80 ms walk measured above.
+- **One-time trim of the full cache** (89,784 files; 65k files, 6.6 GB
+  deleted): 3,254–3,531 ms against 425–449 ms for the base binary, 3 runs
+  each, so about +2.9 s once.

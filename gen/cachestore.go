@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gsxhq/gsx/internal/diag"
 )
@@ -56,13 +57,15 @@ func entryPath(dir, key string) string {
 }
 
 func storeGet(dir, key string) (cacheEntry, cacheLookupStatus, error) {
-	data, err := os.ReadFile(entryPath(dir, key))
+	p := entryPath(dir, key)
+	data, err := os.ReadFile(p)
 	switch {
 	case err == nil:
 		entry, ok := decodeEntry(data)
 		if !ok {
 			return cacheEntry{}, cacheLookupCorrupt, nil
 		}
+		markUsed(p, time.Now())
 		return entry, cacheLookupHit, nil
 	case os.IsNotExist(err):
 		return cacheEntry{}, cacheLookupMissing, nil
