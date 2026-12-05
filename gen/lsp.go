@@ -2,6 +2,7 @@ package gen
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -742,12 +743,12 @@ func (a lspAnalyzer) WarmUp(path string) error {
 // for the whole scope: every scope dir belongs to dir's module, and resolving
 // it per dir would re-read go.mod and gsx.toml each time — and a nested
 // gsx.toml would name a different config identity and reopen the Module.
-func (a lspAnalyzer) ReferenceShards(dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
+func (a lspAnalyzer) ReferenceShards(ctx context.Context, progress lsp.Progress, dir string, key sourceintel.ObjectKey, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
 	m, abs, err := a.moduleForDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	return m.ReferenceShards(abs, key.PackagePath(), gsxOnly)
+	return m.ReferenceShards(ctx, abs, key.PackagePath(), gsxOnly, codegen.Progress(progress))
 }
 
 // PackageSymbolGraph returns the cached symbol-graph shard of the one package
@@ -816,7 +817,7 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 	for _, reference := range cursor.ComponentParamRefs {
 		declaring[reference.PackagePath] = true
 	}
-	return joinComponentParamFamilies(m, abs, slices.Sorted(maps.Keys(declaring)), func(key lsp.ComponentParamKey) bool {
+	return joinComponentParamFamilies(context.Background(), nil, m, abs, slices.Sorted(maps.Keys(declaring)), func(key lsp.ComponentParamKey) bool {
 		return declaring[key.PackagePath]
 	})
 }
@@ -826,7 +827,7 @@ func (a lspAnalyzer) AnalyzeModuleParams(dir string, _ map[string][]byte) ([]lsp
 // declaration, an invocation attribute or a body use — or nil when the cursor
 // names none. The join covers only that component's declaring package and the
 // packages that transitively import it.
-func (a lspAnalyzer) ComponentParamFamilies(path string, offset int) ([]lsp.ComponentParamRenameFact, error) {
+func (a lspAnalyzer) ComponentParamFamilies(ctx context.Context, progress lsp.Progress, path string, offset int) ([]lsp.ComponentParamRenameFact, error) {
 	m, abs, err := a.moduleForDir(filepath.Dir(path))
 	if err != nil {
 		return nil, err
@@ -842,7 +843,7 @@ func (a lspAnalyzer) ComponentParamFamilies(path string, offset int) ([]lsp.Comp
 	if !ok {
 		return nil, nil
 	}
-	return joinComponentParamFamilies(m, abs, []string{target.PackagePath}, func(key lsp.ComponentParamKey) bool {
+	return joinComponentParamFamilies(ctx, progress, m, abs, []string{target.PackagePath}, func(key lsp.ComponentParamKey) bool {
 		return key.PackagePath == target.PackagePath && key.ComponentKey == target.ComponentKey
 	})
 }
@@ -883,7 +884,7 @@ func componentParamKeyAt(result *codegen.PackageResult, path string, offset int)
 // families declared in declaringPaths. A ref without a GSX declaration family
 // is intentionally ignored: it belongs to a plain-Go callable or an
 // invalid/non-equivalent GSX family and is not a safe rename target.
-func joinComponentParamFamilies(m *codegen.Module, cursorDir string, declaringPaths []string, keep func(lsp.ComponentParamKey) bool) ([]lsp.ComponentParamRenameFact, error) {
+func joinComponentParamFamilies(ctx context.Context, progress lsp.Progress, m *codegen.Module, cursorDir string, declaringPaths []string, keep func(lsp.ComponentParamKey) bool) ([]lsp.ComponentParamRenameFact, error) {
 	scope := []string{cursorDir}
 	for _, packagePath := range declaringPaths {
 		dirs, err := m.ReferenceScope(packagePath, true)
@@ -894,7 +895,7 @@ func joinComponentParamFamilies(m *codegen.Module, cursorDir string, declaringPa
 	}
 	dirs := sortedUniqueDirs(scope)
 
-	byDir := m.Packages(dirs)
+	byDir := m.Packages(ctx, dirs, codegen.Progress(progress))
 	results := make([]*codegen.PackageResult, 0, len(dirs))
 	for _, packageDir := range dirs {
 		result, err := byDir[packageDir].Result, byDir[packageDir].Err
@@ -994,7 +995,7 @@ func sortTokenPositions(positions []token.Position) {
 // Module (the same instance every other method uses) and calls lsp.FileSymbols on
 // each package's parsed files. Un-analyzable dirs are skipped (partial results
 // tolerated). Serialized buffer transitions already updated the warm Module.
-func (a lspAnalyzer) ModuleSymbols(dir string, override map[string][]byte) ([]lsp.Symbol, error) {
+func (a lspAnalyzer) ModuleSymbols(ctx context.Context, progress lsp.Progress, dir string, override map[string][]byte) ([]lsp.Symbol, error) {
 	root, modPath, err := moduleRoot(dir)
 	if err != nil {
 		return nil, err
@@ -1009,7 +1010,7 @@ func (a lspAnalyzer) ModuleSymbols(dir string, override map[string][]byte) ([]ls
 	if err != nil {
 		return nil, err
 	}
-	byDir := m.Packages(dirs)
+	byDir := m.Packages(ctx, dirs, codegen.Progress(progress))
 	var syms []lsp.Symbol
 	for _, d := range dirs {
 		pr, err := byDir[d].Result, byDir[d].Err

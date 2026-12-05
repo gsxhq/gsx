@@ -2,6 +2,7 @@ package gen
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"go/token"
@@ -355,7 +356,7 @@ func TestReferencesNavigationMatrix(t *testing.T) {
 	// Card's parameter family is declared in card/, which nothing imports: the
 	// join is card alone, although card also invokes a components component.
 	t.Run("rename family is scoped to its component's closure", func(t *testing.T) {
-		facts, err := nav.analyzer.ComponentParamFamilies(nav.paths["card.gsx"], strings.Index(navCard, "tone string"))
+		facts, err := nav.analyzer.ComponentParamFamilies(context.Background(), nil, nav.paths["card.gsx"], strings.Index(navCard, "tone string"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +536,7 @@ func TestReferencesNavigationMatrix(t *testing.T) {
 		family := func(file, needle string, delta int) []string {
 			t.Helper()
 			offset := strings.Index(nav.files[file], needle) + delta
-			facts, err := nav.analyzer.ComponentParamFamilies(nav.paths[file], offset)
+			facts, err := nav.analyzer.ComponentParamFamilies(context.Background(), nil, nav.paths[file], offset)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -582,7 +583,7 @@ func TestReferencesNavigationMatrix(t *testing.T) {
 				t.Errorf("rename from %s %q = %v\nwant %v", tc.file, tc.needle, kept, tc.want)
 			}
 		}
-		if facts, err := nav.analyzer.ComponentParamFamilies(nav.paths["helper.go"], strings.Index(navHelper, "components.Input")+len("components.")); err != nil || facts != nil {
+		if facts, err := nav.analyzer.ComponentParamFamilies(context.Background(), nil, nav.paths["helper.go"], strings.Index(navHelper, "components.Input")+len("components.")); err != nil || facts != nil {
 			t.Errorf("rename from a .go component cursor = %+v, %v; want none", facts, err)
 		}
 	})

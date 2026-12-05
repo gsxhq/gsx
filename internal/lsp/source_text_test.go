@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -428,7 +429,7 @@ func (a *authoritativeLocationAnalyzer) Analyze(string, map[string][]byte) (*Pac
 	}
 	return &Package{}, nil
 }
-func (a *authoritativeLocationAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *authoritativeLocationAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -437,10 +438,10 @@ func (a *authoritativeLocationAnalyzer) PackageSymbolGraph(string) (*sourceintel
 func (a *authoritativeLocationAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return a.graph, nil
 }
-func (a *authoritativeLocationAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *authoritativeLocationAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
-func (a *authoritativeLocationAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (a *authoritativeLocationAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	return a.syms, nil
 }
 func (*authoritativeLocationAnalyzer) FormatSettings(string) gsxfmt.FormatSettings {

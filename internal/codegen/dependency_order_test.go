@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"context"
 	"go/types"
 	"path/filepath"
 	"slices"
@@ -167,7 +168,7 @@ func TestDependencyOrder(t *testing.T) {
 
 	// Run the plan: re-entering a cycle, rooted (x, y) or not (p, q), is
 	// planned work, and the plan is current, so nothing runs unplanned.
-	m.Packages(input)
+	m.Packages(context.Background(), input, nil)
 	if c := m.IndexCounters(); c.UnplannedImports != 0 || c.PlannedAnalyses != len(plan.tasks()) {
 		t.Errorf("UnplannedImports = %d, PlannedAnalyses = %d; want 0 and %d", c.UnplannedImports, c.PlannedAnalyses, len(plan.tasks()))
 	}

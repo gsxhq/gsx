@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"context"
 	"errors"
 	"go/token"
 	"io"
@@ -67,7 +68,7 @@ func (a *overrideLifetimeAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Pa
 	return nil, errors.New("not implemented")
 }
 
-func (a *overrideLifetimeAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *overrideLifetimeAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *overrideLifetimeAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -76,11 +77,11 @@ func (a *overrideLifetimeAnalyzer) PackageSymbolGraph(string) (*sourceintel.Symb
 func (a *overrideLifetimeAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *overrideLifetimeAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *overrideLifetimeAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 
-func (a *overrideLifetimeAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (a *overrideLifetimeAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	return nil, nil
 }
 
@@ -109,7 +110,7 @@ func (a *blockingAnalyzer) AnalyzeEphemeral(string, string, []byte) (*Package, e
 	return nil, errors.New("not implemented")
 }
 
-func (a *blockingAnalyzer) ReferenceShards(string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
+func (a *blockingAnalyzer) ReferenceShards(context.Context, Progress, string, sourceintel.ObjectKey, bool) ([]*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
 func (a *blockingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph, error) {
@@ -118,11 +119,11 @@ func (a *blockingAnalyzer) PackageSymbolGraph(string) (*sourceintel.SymbolGraph,
 func (a *blockingAnalyzer) DeclarationSymbolGraph(string, sourceintel.ObjectKey) (*sourceintel.SymbolGraph, error) {
 	return nil, nil
 }
-func (a *blockingAnalyzer) ComponentParamFamilies(string, int) ([]ComponentParamRenameFact, error) {
+func (a *blockingAnalyzer) ComponentParamFamilies(context.Context, Progress, string, int) ([]ComponentParamRenameFact, error) {
 	return nil, nil
 }
 
-func (a *blockingAnalyzer) ModuleSymbols(string, map[string][]byte) ([]Symbol, error) {
+func (a *blockingAnalyzer) ModuleSymbols(context.Context, Progress, string, map[string][]byte) ([]Symbol, error) {
 	return nil, nil
 }
 

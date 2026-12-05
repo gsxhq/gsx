@@ -2,6 +2,7 @@ package gen
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -77,7 +78,7 @@ func TestModuleSymbols(t *testing.T) {
 		"package ui\n\ncomponent Button() {\n\t<button/>\n}\n")
 
 	a := newLSPAnalyzer(config{}, io.Discard)
-	syms, err := a.ModuleSymbols(filepath.Join(root, "page"), nil)
+	syms, err := a.ModuleSymbols(context.Background(), nil, filepath.Join(root, "page"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

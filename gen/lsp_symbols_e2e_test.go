@@ -2,6 +2,7 @@ package gen
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -140,7 +141,7 @@ component Card() {
 	if _, err := analyzer.SetOverride(pagePath, []byte(source)); err != nil {
 		t.Fatal(err)
 	}
-	moduleSymbols, err := analyzer.ModuleSymbols(filepath.Dir(pagePath), map[string][]byte{pagePath: []byte(source)})
+	moduleSymbols, err := analyzer.ModuleSymbols(context.Background(), nil, filepath.Dir(pagePath), map[string][]byte{pagePath: []byte(source)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -55,6 +55,7 @@ func (a lspAnalyzer) Stats() map[string]int64 {
 		"UnplannedImports":           int64(w.UnplannedImports),
 		"SchedulerYields":            int64(w.SchedulerYields),
 		"DeclarationJoinWaits":       int64(w.DeclarationJoinWaits),
+		"AnalysesNotStarted":         int64(w.AnalysesNotStarted),
 		"ManifestWalks":              sourceview.ManifestWalks(),
 		"GSXDirWalks":                gsxDirWalks.Load(),
 	}

@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"container/heap"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -113,6 +114,11 @@ func (m *Module) noteAnalysis(w *walk, dir string) {
 	m.work.unplannedImports.Add(1)
 }
 
+// Progress receives a walk's progress: the tasks finished and the tasks
+// planned so far. A walk calls it from one goroutine, after planning and after
+// each finished task; planned grows only when a stale plan is made again.
+type Progress func(done, planned int)
+
 // PackageOutcome is one dir's Package result in a walk.
 type PackageOutcome struct {
 	Result *PackageResult
@@ -123,7 +129,11 @@ type PackageOutcome struct {
 // was given. The walk is planned (planShipping) and its packages analyzed as
 // tasks on the analysis pool, dependencies first, so each package is
 // type-checked once; independent packages run side by side.
-func (m *Module) Packages(dirs []string) map[string]PackageOutcome {
+//
+// Once ctx is done the walk starts no new task: the running ones finish and
+// keep their results, and every dir whose task never ran reports ctx.Err().
+// progress, when not nil, receives the walk's progress.
+func (m *Module) Packages(ctx context.Context, dirs []string, progress Progress) map[string]PackageOutcome {
 	byDir := make(map[string]PackageOutcome, len(dirs))
 	var mu sync.Mutex
 	set := func(dir string, outcome PackageOutcome) {
@@ -131,12 +141,13 @@ func (m *Module) Packages(dirs []string) map[string]PackageOutcome {
 		byDir[dir] = outcome
 		mu.Unlock()
 	}
-	m.runWalk(dirs, walkWork{
+	m.runWalk(ctx, dirs, walkWork{
 		root: func(dir string, w *walk) {
 			res, err := m.packageOn(dir, w)
 			set(dir, PackageOutcome{res, err})
 		},
-		failed: func(dir string, err error) { set(dir, PackageOutcome{nil, err}) },
+		failed:   func(dir string, err error) { set(dir, PackageOutcome{nil, err}) },
+		progress: progress,
 	})
 	out := make(map[string]PackageOutcome, len(dirs))
 	for _, dir := range dirs {
@@ -146,12 +157,12 @@ func (m *Module) Packages(dirs []string) map[string]PackageOutcome {
 }
 
 // referenceShardsOf returns the shards of dirs, each built inside its task:
-// a dir that cannot be analyzed contributes nothing. The shards come back in
-// dirs' order.
-func (m *Module) referenceShardsOf(dirs []string) []*sourceintel.SymbolGraph {
+// a dir that cannot be analyzed, or whose task a cancelled ctx never started,
+// contributes nothing. The shards come back in dirs' order.
+func (m *Module) referenceShardsOf(ctx context.Context, dirs []string, progress Progress) []*sourceintel.SymbolGraph {
 	byDir := map[string]*sourceintel.SymbolGraph{}
 	var mu sync.Mutex
-	m.runWalk(dirs, walkWork{
+	m.runWalk(ctx, dirs, walkWork{
 		root: func(dir string, w *walk) {
 			if shard, err := m.packageShardOn(dir, w); err == nil && shard != nil {
 				mu.Lock()
@@ -159,7 +170,8 @@ func (m *Module) referenceShardsOf(dirs []string) []*sourceintel.SymbolGraph {
 				mu.Unlock()
 			}
 		},
-		failed: func(string, error) {},
+		failed:   func(string, error) {},
+		progress: progress,
 	})
 	shards := make([]*sourceintel.SymbolGraph, 0, len(byDir))
 	for _, dir := range dirs {
@@ -174,13 +186,18 @@ func (m *Module) referenceShardsOf(dirs []string) []*sourceintel.SymbolGraph {
 type walkWork struct {
 	// root runs a root's purpose on its task's walk, inside the gate.
 	root func(dir string, w *walk)
-	// failed reports a root whose task could not enter: its prologue failed.
+	// failed reports a root whose task did not run: its prologue failed, or
+	// the walk was cancelled before it started (ctx.Err()).
 	failed func(dir string, err error)
+	// progress, when not nil, receives the walk's progress.
+	progress Progress
 }
 
-// runWalk plans dirs and runs the plan. A plan an eviction made stale is
-// planned again for the roots it had not finished.
-func (m *Module) runWalk(dirs []string, work walkWork) {
+// runWalk plans dirs and runs the plan. A plan a mutation made stale is
+// planned again for the roots it had not finished. Once ctx is done nothing is
+// planned or started again, and every root that did not run fails with
+// ctx.Err().
+func (m *Module) runWalk(ctx context.Context, dirs []string, work walkWork) {
 	var roots []string
 	seen := map[string]bool{}
 	for _, dir := range dirs {
@@ -189,8 +206,15 @@ func (m *Module) runWalk(dirs []string, work walkWork) {
 			roots = append(roots, clean)
 		}
 	}
+	done := 0
 	for len(roots) > 0 {
-		roots = m.runPlan(m.planWalk(roots), work)
+		if err := ctx.Err(); err != nil {
+			for _, dir := range roots {
+				work.failed(dir, err)
+			}
+			return
+		}
+		roots, done = m.runPlan(ctx, m.planWalk(roots), work, done)
 	}
 }
 
@@ -258,18 +282,30 @@ type taskDone struct {
 }
 
 // runPlan runs p's tasks on the analysis pool and returns the roots it did not
-// finish: none, unless a mutation made the plan stale (shippingPlan.epoch), in
-// which case it starts nothing more, drains the running tasks and returns the
-// rest to be planned again.
+// finish: none, unless a mutation made the plan stale (shippingPlan.epoch) or
+// ctx is done. Either way it starts nothing more, drains the running tasks and
+// returns the rest: to be planned again, or failed by runWalk. A cancelled
+// plan's unstarted tasks are counted (AnalysesNotStarted).
+//
+// done is the tasks the walk finished in earlier plans; runPlan returns it
+// with this plan's added, and reports progress as (done, done + this plan's
+// tasks).
 //
 // A task is ready once every task it waits on has finished; ready tasks start
 // in plan order, at most the Module's workers at a time. Before starting one,
 // the scheduler yields to a pending mutation (SchedulerYields): it starts
 // nothing until the running tasks have finished and the mutation has run.
 // A panic in a task is re-raised here once the running tasks have finished.
-func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
+func (m *Module) runPlan(ctx context.Context, p *shippingPlan, work walkWork, done int) ([]string, int) {
 	tasks := p.tasks()
 	m.work.plannedAnalyses.Add(int64(len(tasks)))
+	planned := done + len(tasks)
+	report := func() {
+		if work.progress != nil {
+			work.progress(done, planned)
+		}
+	}
+	report()
 	waiting := make([]int, len(p.nodes))
 	dependents := make([][]int, len(p.nodes))
 	ready := &taskQueue{plan: p}
@@ -284,14 +320,24 @@ func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
 	}
 	workers := m.workers
 	projectPool.grow(workers)
-	done := make(chan taskDone)
+	results := make(chan taskDone)
 	finished := make([]bool, len(p.nodes))
 	inFlight, remaining := 0, len(tasks)
 	var panicked any
 	yielding := false
+	unfinished := func() []string {
+		var rest []string
+		for v, node := range p.nodes {
+			if node.root && !finished[v] {
+				rest = append(rest, node.dir)
+			}
+		}
+		return rest
+	}
 	for remaining > 0 {
 		stale := p.stale(m)
-		for inFlight < workers && ready.Len() > 0 && panicked == nil && !stale {
+		cancelled := ctx.Err() != nil
+		for inFlight < workers && ready.Len() > 0 && panicked == nil && !stale && !cancelled {
 			if m.gate.mutationPending() {
 				if !yielding {
 					yielding = true
@@ -302,20 +348,18 @@ func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
 			yielding = false
 			v := heap.Pop(ready).(int)
 			inFlight++
-			go m.runTask(p, v, work, done)
+			go m.runTask(p, v, work, results)
 		}
 		if inFlight == 0 {
 			switch {
 			case panicked != nil:
 				panic(panicked)
+			case cancelled:
+				// Nothing runs: every task left never started.
+				m.work.analysesNotStarted.Add(int64(remaining))
+				return unfinished(), done
 			case stale:
-				var rest []string
-				for v, node := range p.nodes {
-					if node.root && !finished[v] {
-						rest = append(rest, node.dir)
-					}
-				}
-				return rest
+				return unfinished(), done
 			case yielding:
 				// Nothing runs: the mutation enters now. Wait it out.
 				m.gate.enterTask()
@@ -326,13 +370,17 @@ func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
 			}
 			continue
 		}
-		result := <-done
+		result := <-results
 		inFlight--
 		if result.stale {
 			continue // not run: the plan is stale, and is made again
 		}
 		remaining--
+		done++
 		finished[result.node] = true
+		if ctx.Err() == nil {
+			report()
+		}
 		if result.panicked != nil && panicked == nil {
 			panicked = result.panicked
 		}
@@ -345,7 +393,7 @@ func (m *Module) runPlan(p *shippingPlan, work walkWork) []string {
 	if panicked != nil {
 		panic(panicked)
 	}
-	return nil
+	return nil, done
 }
 
 // runTask runs plan node v as a task: it enters the gate (running its
