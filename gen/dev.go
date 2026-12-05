@@ -434,13 +434,20 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 		// buildOwed: a committed regeneration has not been built
 		// successfully. Set when a cycle starts a build, cleared when one
 		// succeeds, so a cancelled or failed build is built again by the
-		// next cycle even when it writes nothing.
-		buildOwed bool
+		// next cycle even when it writes nothing. A failed startup build
+		// is owed too.
+		buildOwed = buildErr != nil
 		// reloadOwed: the server was restarted on a build that newer changes
 		// had already superseded, so the browser was not reloaded onto it.
 		// The next cycle to finish reloads.
 		reloadOwed bool
 	)
+	// reloadNow reloads the browser onto the running server, which settles
+	// an owed reload too.
+	reloadNow := func() {
+		reload()
+		reloadOwed = false
+	}
 	buildDone := func() <-chan struct{} {
 		if inflight == nil {
 			return nil
@@ -532,9 +539,8 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 			return
 		}
 		if doReload {
-			reload()
+			reloadNow()
 		}
-		reloadOwed = false
 		overlayUp = false
 		// LastCycle settles before the terminal setPhase("idle") — see
 		// postStatus's declaration: exactly one post per terminal branch.
@@ -587,8 +593,7 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 			doReload = false
 		}
 		if doReload {
-			reload()
-			reloadOwed = false
+			reloadNow()
 		}
 		overlayUp = false
 		// LastCycle settles before the terminal setPhase("idle") — see
@@ -613,6 +618,72 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 		}
 		sess.consumeWarmup(dirty)
 		return true
+	}
+
+	// restartOnEnvChange applies a .env change: it restarts the server with
+	// fresh env (no rebuild) and reloads. A broken edit is reported and
+	// changes nothing; the fire's cycle runs either way, so a build the fire
+	// cancelled is still redone.
+	restartOnEnvChange := func() {
+		newEnv := mergeDotEnv(os.Environ(), loadDotEnv(workDir))
+		resolvedEnv, newViteURL, envWarning, envErr := resolveViteDevEnv(newEnv, dc.host, heldVite)
+		if envErr != nil {
+			// A broken .env edit (e.g. an explicit VITE_PORT that's now
+			// in use) must not crash a running dev loop OR corrupt
+			// env/viteURL: resolveViteDevEnv's failure return is the
+			// zero value for both, and env/viteURL are read by every
+			// later post()/reload()/pollCommands call in this
+			// function — assigning them here would silently and
+			// permanently break every future post (postBest treats an
+			// empty base URL as a same-origin path and no-ops). Keep
+			// both exactly as they were, log + overlay the error
+			// (mirrors the upErr handling just below: both are
+			// resolution failures from the same .env-fire path, and
+			// the browser should learn of either from the overlay,
+			// not just the terminal), and let the developer retry.
+			fmt.Fprintf(stderr, "gsx dev: %v\n", envErr)
+			postEnvError(envErr)
+			return
+		}
+		goEnv, newBind, goErr := resolveGoPort(resolvedEnv, tdUpstream != "", heldGo)
+		if goErr != nil {
+			// Same treatment as envErr/upErr: a broken GO_PORT edit
+			// must not crash the loop or corrupt the last-known-good
+			// env — log, overlay, keep everything as it was.
+			fmt.Fprintf(stderr, "gsx dev: %v\n", goErr)
+			postEnvError(goErr)
+			return
+		}
+		newOrigin, newHealthURL, newPort, upErr := resolveUpstream(tdUpstream, tdHealth, goEnv, newBind)
+		if upErr != nil {
+			// A broken [dev].upstream (e.g. a now-unset ${VAR}, or an
+			// env edit that produces a bare trailing ":") must not crash
+			// a running dev loop or corrupt the last-known-good probe
+			// target: log + overlay it and keep everything (server env,
+			// healthURL, status) exactly as it was — mirrors the
+			// envErr handling just above.
+			fmt.Fprintf(stderr, "gsx dev: %v\n", upErr)
+			postEnvError(upErr)
+			return
+		}
+		env, viteURL = goEnv, newViteURL
+		heldVite = envPort(env, "VITE_PORT", "")
+		heldGo = newBind
+		if envWarning != "" {
+			fmt.Fprintf(stderr, "gsx dev: %s\n", envWarning)
+		}
+		origin, healthURL, goPort = newOrigin, newHealthURL, newPort
+		// Vite reads .env itself (loadEnv + native .env watch), so only the Go server is restarted here.
+		srv.env = env
+		status.Server.Port = goPort
+		status.Server.Upstream = origin
+		srv.healthURL = healthURL
+		if envOverlay {
+			post(lastOverlay)
+		}
+		if err := srv.restartNoBuild(); err == nil && waitHealthy(ctx, healthURL, 10*time.Second) {
+			reloadNow()
+		}
 	}
 
 	for {
@@ -650,7 +721,7 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 				setPhase("starting")
 				if err := srv.restartNoBuild(); err == nil && waitHealthy(ctx, healthURL, 10*time.Second) {
 					status.Server.Healthy = true
-					reload()
+					reloadNow()
 				} else {
 					status.Server.Healthy = false
 				}
@@ -719,69 +790,9 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 			// Newer changes supersede a running build: stop it before the
 			// .env restart execs the binary and before the cycle builds again.
 			cancelBuild()
-			// .env change → restart server with fresh env (no rebuild) + reload.
 			if envDirty {
 				envDirty = false
-				newEnv := mergeDotEnv(os.Environ(), loadDotEnv(workDir))
-				resolvedEnv, newViteURL, envWarning, envErr := resolveViteDevEnv(newEnv, dc.host, heldVite)
-				if envErr != nil {
-					// A broken .env edit (e.g. an explicit VITE_PORT that's now
-					// in use) must not crash a running dev loop OR corrupt
-					// env/viteURL: resolveViteDevEnv's failure return is the
-					// zero value for both, and env/viteURL are read by every
-					// later post()/reload()/pollCommands call in this
-					// function — assigning them here would silently and
-					// permanently break every future post (postBest treats an
-					// empty base URL as a same-origin path and no-ops). Keep
-					// both exactly as they were, log + overlay the error
-					// (mirrors the upErr handling just below: both are
-					// resolution failures from the same .env-fire path, and
-					// the browser should learn of either from the overlay,
-					// not just the terminal), and let the developer retry.
-					fmt.Fprintf(stderr, "gsx dev: %v\n", envErr)
-					postEnvError(envErr)
-					continue
-				}
-				goEnv, newBind, goErr := resolveGoPort(resolvedEnv, tdUpstream != "", heldGo)
-				if goErr != nil {
-					// Same treatment as envErr/upErr: a broken GO_PORT edit
-					// must not crash the loop or corrupt the last-known-good
-					// env — log, overlay, keep everything as it was.
-					fmt.Fprintf(stderr, "gsx dev: %v\n", goErr)
-					postEnvError(goErr)
-					continue
-				}
-				newOrigin, newHealthURL, newPort, upErr := resolveUpstream(tdUpstream, tdHealth, goEnv, newBind)
-				if upErr != nil {
-					// A broken [dev].upstream (e.g. a now-unset ${VAR}, or an
-					// env edit that produces a bare trailing ":") must not crash
-					// a running dev loop or corrupt the last-known-good probe
-					// target: log + overlay it and keep everything (server env,
-					// healthURL, status) exactly as it was — mirrors the
-					// envErr handling just above.
-					fmt.Fprintf(stderr, "gsx dev: %v\n", upErr)
-					postEnvError(upErr)
-					continue
-				}
-				env, viteURL = goEnv, newViteURL
-				heldVite = envPort(env, "VITE_PORT", "")
-				heldGo = newBind
-				if envWarning != "" {
-					fmt.Fprintf(stderr, "gsx dev: %s\n", envWarning)
-				}
-				origin, healthURL, goPort = newOrigin, newHealthURL, newPort
-				// Vite reads .env itself (loadEnv + native .env watch), so only the Go server is restarted here.
-				srv.env = env
-				status.Server.Port = goPort
-				status.Server.Upstream = origin
-				srv.healthURL = healthURL
-				if envOverlay {
-					post(lastOverlay)
-				}
-				if err := srv.restartNoBuild(); err == nil && waitHealthy(ctx, healthURL, 10*time.Second) {
-					reload()
-				}
-				// fall through: an .env-only fire has no source dirtiness.
+				restartOnEnvChange()
 			}
 			cycle(false)
 

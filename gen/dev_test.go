@@ -3514,7 +3514,35 @@ func TestDevEditsDuringBuild(t *testing.T) {
 		noOverlap(t, r)
 	})
 
-	// (d) Ctrl-C while a loop build runs: gsx dev exits 0 and no build
+	// (d) A broken .env save during a build cancels the build, reports the
+	// error and changes nothing else, and the cancelled build is still redone:
+	// the server ends on it. The process environment's GO_PORT, which beats
+	// .env, is made invalid only for the .env fire; the build's own
+	// environment is the server's, which the broken edit leaves alone.
+	t.Run("broken_env_during_build_still_builds", func(t *testing.T) {
+		hold := filepath.Join(t.TempDir(), "hold")
+		release := filepath.Join(t.TempDir(), "release")
+		r := startServed(t, "DEV_SPEC_HOLD_ONCE="+hold, "DEV_SPEC_RELEASE="+release)
+		writeFile(t, filepath.Dir(hold), "hold", "")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "built")) == 2 })
+		t.Setenv("GO_PORT", "notaport")
+		writeFile(t, r.proj, ".env", "DEV_SPEC_UNUSED=1\n")
+		r.waitFor(t, "the cancelled build redone", func() bool { return len(devSpecLines(r.builds, "done")) == 2 })
+		r.waitFor(t, "the server on the redone build", func() bool {
+			got := devSpecLines(r.started, "")
+			return len(got) == 2 && got[1] == "go1 <b>gsx2</b>"
+		})
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if _, stderr := r.output(); !strings.Contains(stderr, "notaport") {
+			t.Fatalf("the broken .env edit was not reported:\n%s", stderr)
+		}
+		noOverlap(t, r)
+	})
+
+	// (e) Ctrl-C while a loop build runs: gsx dev exits 0 and no build
 	// process outlives it.
 	t.Run("ctrl_c_during_build", func(t *testing.T) {
 		r := startServed(t, "DEV_SPEC_HOLD_UNLESS=gsx1")

@@ -60,3 +60,22 @@ The last edit lands about one build after the last save. Today it lands at about
   - a panel `restart-server` during a build;
   - a build that ignores SIGTERM (`runBuild` kills the group at once);
   - shutdown during the health wait.
+
+## As built
+
+The adversarial review probed:
+- bursts of saves;
+- an `.env` save, a panel restart and shutdown during a build;
+- a build that ignores SIGTERM;
+- races, under `-race`.
+
+What it found, and what was done:
+
+- **Fixed (regression): a broken `.env` save during a build left the build cancelled and never redone.** The panel was left on "building". The `.env` restart is now a closure that returns on a resolution error, and the fire's cycle always runs. The cycle redoes the owed build, and source edits in the same fire are no longer deferred to the next event. Row `broken_env_during_build_still_builds` fails without the fix.
+- **Fixed: a held-back reload could go stale.** Every reload now goes through `reloadNow`, which settles `reloadOwed`. That includes the `.env` restart and the panel's `restart-server`.
+- **Fixed: a failed startup build is owed.** `buildOwed` starts as `buildErr != nil`, matching the rule that a failed build is built again by the next cycle.
+- **Accepted: a failed build is retried by the next unrelated fire** (an `.env` save, `restart-server`). It is what `buildOwed` means: the server is not on the current source.
+- **Known: a build child that escapes the process group delays a cancel by up to 2 s.** `runBuild` kills the whole group at once, but a child that left the group (`setpgrp`) and holds the output pipe keeps `Wait` until `WaitDelay` (2 s). That is `runBuild`'s existing bound, now also on the cancel path. Builds that detach children are not supported for cancellation beyond that bound.
+- **Wording: the binary is not always the old one.** A build cancelled after it wrote the binary leaves the new binary in place, so a restart in between (`.env`, `restart-server`) runs it. The owed build follows either way.
+
+The `superseded_build_does_not_reload` row widens the debounce through `devDebounce`, read once when the loop starts, so the newer edit's fire is reliably pending when the held build exits. It catches the mutant that removes the suppression.
