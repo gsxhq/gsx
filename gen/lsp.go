@@ -794,24 +794,6 @@ func (a lspAnalyzer) moduleForDir(dir string) (*codegen.Module, string, error) {
 	return m, abs, nil
 }
 
-// packageOutcome is one dir's Package result.
-type packageOutcome struct {
-	result *codegen.PackageResult
-	err    error
-}
-
-// packagesInDependencyOrder analyzes dirs dependencies-first so each package is
-// type-checked once (see Module.DependencyOrder); callers read the outcomes in
-// their own order.
-func packagesInDependencyOrder(m *codegen.Module, dirs []string) map[string]packageOutcome {
-	byDir := make(map[string]packageOutcome, len(dirs))
-	for _, dir := range m.DependencyOrder(dirs) {
-		result, err := m.Package(dir)
-		byDir[dir] = packageOutcome{result, err}
-	}
-	return byDir
-}
-
 // AnalyzeModuleParams returns the complete GSX-authored parameter families dir's
 // package declares or references (see joinComponentParamFamilies). The language
 // server asks for one family's component instead (ComponentParamFamilies).
@@ -912,10 +894,10 @@ func joinComponentParamFamilies(m *codegen.Module, cursorDir string, declaringPa
 	}
 	dirs := sortedUniqueDirs(scope)
 
-	byDir := packagesInDependencyOrder(m, dirs)
+	byDir := m.Packages(dirs)
 	results := make([]*codegen.PackageResult, 0, len(dirs))
 	for _, packageDir := range dirs {
-		result, err := byDir[packageDir].result, byDir[packageDir].err
+		result, err := byDir[packageDir].Result, byDir[packageDir].Err
 		if err != nil {
 			return nil, fmt.Errorf("analyze component parameter package %s: %w", packageDir, err)
 		}
@@ -1027,10 +1009,10 @@ func (a lspAnalyzer) ModuleSymbols(dir string, override map[string][]byte) ([]ls
 	if err != nil {
 		return nil, err
 	}
-	byDir := packagesInDependencyOrder(m, dirs)
+	byDir := m.Packages(dirs)
 	var syms []lsp.Symbol
 	for _, d := range dirs {
-		pr, err := byDir[d].result, byDir[d].err
+		pr, err := byDir[d].Result, byDir[d].Err
 		if err != nil || pr == nil {
 			continue
 		}

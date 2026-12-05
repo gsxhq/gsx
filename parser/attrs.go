@@ -312,7 +312,7 @@ func (p *parser) parseSpreadAttr() (ast.Attr, error) {
 // strings and raw strings must remain ordinary expression content.
 func hasGoToken(src string) bool {
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, []byte(src), func(token.Position, string) {}, 0)
 	_, tok, _ := s.Scan()
@@ -1019,7 +1019,7 @@ func (p *parser) parseOrderedAttrsLiteral(name string, attrStartPos token.Pos) (
 // within the original source (used to set the span on each OrderedPair).
 func (p *parser) splitOrderedPairs(src string, base int) ([]ast.OrderedPair, error) {
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, []byte(src), func(token.Position, string) {}, scanner.ScanComments)
 

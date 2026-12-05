@@ -78,15 +78,18 @@ func (r *sourceDeclResolver) packageForDir(dir string) (_ *types.Package, err er
 	}
 	if r.loading[dir] {
 		r.m.mu.Unlock()
-		return nil, fmt.Errorf("import cycle through %s", dir)
+		return nil, fmt.Errorf("import cycle through %s", r.m.importCycleMember(dir))
 	}
 	claim, joined := joinLocked(&r.m.mu, r.table, dir, r.walk)
 	r.m.mu.Unlock()
+	if joined == joinWaited {
+		r.m.work.declarationJoinWaits.Add(1)
+	}
 	switch joined {
 	case joinFilled, joinWaited:
 		return claim.value, claim.err
 	case joinCycle:
-		return nil, fmt.Errorf("import cycle through %s", dir)
+		return nil, fmt.Errorf("import cycle through %s", r.m.importCycleMember(dir))
 	}
 	defer func() {
 		panicked := recover()

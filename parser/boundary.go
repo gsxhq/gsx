@@ -286,7 +286,7 @@ func scanToBlockBrace(src string, from int, keyword string) (int, bool) {
 	base := from
 	for base < len(src) {
 		fset := token.NewFileSet()
-		file := fset.AddFile("", fset.Base(), len(src)-base)
+		file := fset.AddFile("", -1, len(src)-base)
 		var s scanner.Scanner
 		s.Init(file, []byte(src[base:]), func(token.Position, string) {}, scanner.ScanComments)
 		resumed := false
@@ -376,7 +376,7 @@ func scanToCaseColonBounded(src string, from int) (int, bool) {
 func scanToCaseColonIn(src string, from, to int) (int, bool) {
 	sub := src[from:to]
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(sub))
+	file := fset.AddFile("", -1, len(sub))
 	var s scanner.Scanner
 	s.Init(file, []byte(sub), func(token.Position, string) {}, scanner.ScanComments)
 
@@ -406,7 +406,7 @@ func scanToCaseColonIn(src string, from, to int) (int, bool) {
 func valueSwitchArmEnd(src string, from int) (int, bool) {
 	sub := src[from:]
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(sub))
+	file := fset.AddFile("", -1, len(sub))
 	var s scanner.Scanner
 	s.Init(file, []byte(sub), func(token.Position, string) {}, scanner.ScanComments)
 
@@ -444,7 +444,7 @@ func valueSwitchArmEnd(src string, from int) (int, bool) {
 func delimEnd(src string, open int, close token.Token, stop map[token.Token]bool) (int, bool) {
 	sub := src[open:]
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(sub))
+	file := fset.AddFile("", -1, len(sub))
 	var s scanner.Scanner
 	s.Init(file, []byte(sub), nil, scanner.ScanComments)
 

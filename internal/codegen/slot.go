@@ -34,6 +34,9 @@ type walk struct {
 	// depth counts the analyses running on this walk, nested inline
 	// (Module.enterAnalysis).
 	depth int
+	// task is the plan node a scheduler task runs on this walk; nil for an
+	// entry point's own walk.
+	task *walkTask
 }
 
 // newWalk starts an entry point's walk.
@@ -274,7 +277,56 @@ func runClaimedLocked[V any](mu *sync.Mutex, table *slotTable[V], key string, s 
 }
 
 // importCycleError reports an import cycle through dir, in the text the
-// shipping importer has always used.
+// shipping importer has always used. dir is the cycle's canonical member
+// (importCycleMember), not the one an analysis happened to enter first.
 type importCycleError struct{ dir string }
+
+// importCycle is the error for an import cycle met at dir.
+func (m *Module) importCycle(dir string) error {
+	return &importCycleError{dir: m.importCycleMember(dir)}
+}
+
+// importCycleMember names the import cycle met at dir canonically: the
+// smallest dir of dir's strongly connected component in the module's source
+// import graph (shippingImports' edges). The member an analysis enters first
+// depends on where it started and, with analyses running side by side, on
+// their interleaving; the component does not, so every analysis that meets
+// the cycle names it alike. It runs only on the error path. Assumes a task's
+// entry, and not m.mu.
+func (m *Module) importCycleMember(dir string) string {
+	external := map[string]bool{}
+	imports := map[string][]string{}
+	for stack := []string{dir}; len(stack) > 0; {
+		d := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, seen := imports[d]; seen {
+			continue
+		}
+		deps := m.shippingImports(d, external)
+		imports[d] = deps
+		stack = append(stack, deps...)
+	}
+	importers := map[string][]string{}
+	for d, deps := range imports {
+		for _, dep := range deps {
+			importers[dep] = append(importers[dep], d)
+		}
+	}
+	// dir's component: what dir reaches (imports' keys) that reaches dir.
+	member := dir
+	reached := map[string]bool{dir: true}
+	for stack := []string{dir}; len(stack) > 0; {
+		d := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		member = min(member, d)
+		for _, importer := range importers[d] {
+			if !reached[importer] {
+				reached[importer] = true
+				stack = append(stack, importer)
+			}
+		}
+	}
+	return member
+}
 
 func (e *importCycleError) Error() string { return "import cycle through " + e.dir }

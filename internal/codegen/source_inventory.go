@@ -137,8 +137,8 @@ func inspectGsxSourceInventory(path string, source []byte, present bool) (gsxSou
 // that also need invalidation should use RefreshDiskSourcesAndInvalidate so no
 // analysis can observe refreshed saved bytes through stale retained facts.
 func (m *Module) RefreshDiskSources(dirs ...string) error {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	_, err := m.refreshDiskSources(dirs...)
 	return err
 }
@@ -196,8 +196,8 @@ type reloadAttribution struct {
 // transition: returning affected dirs from the same critical section prevents a
 // concurrent Package call from republishing facts from the pre-refresh view.
 func (m *Module) RefreshDiskSourcesAndInvalidate(dirs ...string) ([]string, RefreshVerdict, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	verdict, err := m.refreshDiskSources(dirs...)
 	if err != nil {
 		return nil, RefreshVerdict{}, err
@@ -231,8 +231,8 @@ func (m *Module) RefreshDiskSourcesAndInvalidate(dirs ...string) ([]string, Refr
 //     through, so the complete closure is returned unfiltered, mirroring
 //     Dependents' fallback.
 func (m *Module) RefreshGoSourcesAndInvalidate(dirs ...string) ([]string, RefreshVerdict, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 
 	m.mu.Lock()
 	scope := m.affectedLocked(dirs)
@@ -278,7 +278,7 @@ func (m *Module) RefreshGoSourcesAndInvalidate(dirs ...string) ([]string, Refres
 // or a package that already carries load errors all need cmd/go. A dir whose
 // authored Go files are all byte-unchanged is a trivially safe no-op, and so is
 // a header-preserving edit to a file cmd/go does not compile. Assumes
-// analysisMu and m.mu.
+// the analysis gate held exclusive, and m.mu.
 //
 // before is the effective (saved+override) helper-Go manifest whose bytes the
 // retained syntax was parsed from; the after side is the one the caller just
@@ -431,7 +431,7 @@ func (m *Module) refreshGoSyntaxLocked(before *sourceview.Manifest, dirs []strin
 // that began from the previous bytes retries.
 //
 // With a published world the transition is deferred to settleGoOverrides,
-// which runs before the next analysis under analysisMu: the notification stays
+// which runs before the next analysis as a prologue mutation: the notification stays
 // cheap, a burst of edits costs one parse, and the swap happens under the same
 // locks as a disk refresh. Before the first load, or with a reload already
 // scheduled, the next cold load reads the override with everything else.
@@ -455,7 +455,8 @@ func (m *Module) goOverrideChangedLocked(path string) {
 // a changed load header, an added or removed file, a parse error — schedules
 // the authoritative reload, exactly as a disk refresh does. SetOverride and
 // ClearOverride already marked each dir dirty, so applyDirty evicts the edited
-// packages and their reverse closure. Assumes analysisMu.
+// packages and their reverse closure. Assumes the analysis gate held
+// exclusive.
 func (m *Module) settleGoOverrides() {
 	for {
 		m.mu.Lock()

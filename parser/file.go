@@ -59,7 +59,7 @@ func ParseFileWithClassifier(fset *token.FileSet, filename string, src any, mode
 		return nil, []Error{{Pos: token.NoPos, Msg: fmt.Sprintf("parser.ParseFile: invalid src type %T", src)}}
 	}
 
-	file := fset.AddFile(filename, fset.Base(), len(srcBytes))
+	file := fset.AddFile(filename, -1, len(srcBytes))
 	// Register line offsets so that file.Position can resolve line/column correctly.
 	// go/scanner does this automatically when scanning; our markup parser does not,
 	// so we register all newlines here before any parsing begins.
@@ -129,7 +129,7 @@ func ParseFileWithClassifier(fset *token.FileSet, filename string, src any, mode
 // On error, pkgKwPos may be token.NoPos (if the package keyword was never found).
 func scanPackage(file *token.File, src []byte) (name string, kwPos token.Pos, end int, err error) {
 	localFset := token.NewFileSet()
-	localFile := localFset.AddFile("", localFset.Base(), len(src))
+	localFile := localFset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(localFile, src, nil, 0)
 	for {
@@ -172,7 +172,7 @@ func nextTopLevelComponent(src string, from int) (int, bool) {
 	expectOperand := true
 	for base < len(src) {
 		localFset := token.NewFileSet()
-		localFile := localFset.AddFile("", localFset.Base(), len(src)-base)
+		localFile := localFset.AddFile("", -1, len(src)-base)
 		var s scanner.Scanner
 		s.Init(localFile, []byte(src[base:]), nil, scanner.ScanComments)
 

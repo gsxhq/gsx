@@ -22,7 +22,9 @@ import (
 // are cut where the walk meets them. Ties keep the input order, and every
 // input spelling of a dir is returned as given.
 //
-// The same walk collects the external packages the uncached closure imports
+// The order is the projection of the walk's plan (planShipping), which
+// visits exactly this closure. The same visit collects the external packages
+// the uncached closure imports
 // and starts typing them all in the background (prefetchExternal), so the
 // analyses that follow find their imports typed or in flight instead of
 // typing one import's closure at a time.
@@ -38,46 +40,21 @@ func (m *Module) DependencyOrder(dirs []string) []string {
 		return append([]string(nil), dirs...)
 	}
 
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	m.maybeRebuildFset()
-	m.applyDirty()
+	p := prologueRefresh
 	if m.opts.Bundle == nil && !m.opts.SourceOnly {
 		// Companion imports need the source inventory. If it cannot load, the
 		// first analysis reports that; one failed load here is enough.
-		if _, err := m.externalImporter(); err != nil {
-			return append([]string(nil), dirs...)
-		}
+		p |= prologueExternal
 	}
+	exit, err := m.enterTask(steps(p))
+	if err != nil {
+		return append([]string(nil), dirs...)
+	}
+	defer exit()
 
-	order := make([]string, 0, len(dirs))
-	visited := map[string]bool{}
-	external := map[string]bool{} // external roots of the uncached closure; true: checked with bodies
-	var visit func(string)
-	visit = func(dir string) {
-		if visited[dir] {
-			return
-		}
-		visited[dir] = true
-		// A cached package needs no import-time check, and neither do its
-		// dependencies: invalidating a dependency drops its importers too, so
-		// they are all cached.
-		m.mu.Lock()
-		cached := m.pkgTypes.has(dir)
-		m.mu.Unlock()
-		if !cached {
-			deps := m.shippingImports(dir, external)
-			for _, dep := range deps {
-				visit(dep)
-			}
-		}
-		order = append(order, spellings[dir]...)
-	}
-	for _, dir := range dirs {
-		visit(filepath.Clean(dir))
-	}
-	m.prefetchExternal(external)
-	return order
+	plan := m.planShipping(dirs)
+	m.prefetchExternal(plan.external)
+	return plan.order
 }
 
 // prefetchExternal starts typing roots' external closure in the background
@@ -107,8 +84,8 @@ func (m *Module) prefetchExternal(roots map[string]bool) {
 // typesPackageWith does, and adds the external packages its analysis imports to
 // external: its own non-local imports and, for a GSX package, the runtime and
 // the configured packages, which are checked with bodies (configured). A
-// main-module path among them is skipped by externalView.prefetch. Assumes
-// analysisMu.
+// main-module path among them is skipped by externalView.prefetch. Assumes a
+// task's entry.
 func (m *Module) shippingImports(dir string, external map[string]bool) []string {
 	m.mu.Lock()
 	ready := m.sourceInventoryReady

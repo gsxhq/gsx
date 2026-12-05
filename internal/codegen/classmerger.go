@@ -31,20 +31,20 @@ type ClassMergerRef struct {
 // memoized on m (the classMergers once-cell), so a later Generate's own defense-in-depth
 // call is a no-op.
 //
-// Holds analysisMu, like every other top-level entry point and like the
+// Runs as a mutation (the analysis gate held exclusive), like the
 // package-level ValidateClassMerger below: validation resolves the merger
 // through configuredSourcePackages, which reaches externalImporter and can
 // therefore reach rebuildFset — the one operation that swaps m.fset and drops
 // the cached importer, and which every analysis assumes is serialized against
 // it.
 //
-// In-package callers use the unexported form. Package/Generate/
-// analyzeEphemeralLocked already hold analysisMu when they do. GenerateDirs
-// does not, and does not need to: it validates once on a Module it just
-// opened, before any concurrent entry point can exist, on a single goroutine.
+// In-package callers already inside the gate use the unexported form: a
+// prologue's mutation (runPrologue), analyzeEphemeralLocked, and the tasks
+// after it, which find the verdict memoized. GenerateDirs calls this one, so
+// the merger's load runs as a mutation like every other.
 func (m *Module) ValidateConfiguredMergers() error {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	return m.validateConfiguredMergers()
 }
 
@@ -69,8 +69,8 @@ func ValidateClassMerger(dir string, ref *ClassMergerRef) error {
 	if err != nil {
 		return fmt.Errorf("class_merger: open module: %w", err)
 	}
-	module.analysisMu.Lock()
-	defer module.analysisMu.Unlock()
+	module.gate.enterMutation()
+	defer module.gate.exitMutation()
 	return module.validateConfiguredMergers()
 }
 

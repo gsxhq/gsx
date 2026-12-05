@@ -212,7 +212,7 @@ func (m *Module) snapshotSharedFset() *token.FileSet {
 }
 
 // positionFor is the during-analysis resolver (filter harvest and friends run
-// under analysisMu, where m.fset is stable). Both fields are read under m.mu;
+// in a task, where m.fset is stable: only a mutation replaces it). Both fields are read under m.mu;
 // snapshots published to callers that outlive the analysis must use
 // positionResolver instead.
 func (m *Module) positionFor(pos token.Pos) token.Position {

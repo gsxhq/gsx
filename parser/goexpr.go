@@ -99,7 +99,7 @@ func scanGoExpr(src string, from int) goExprScan {
 
 	for base < len(buf) {
 		fset := token.NewFileSet()
-		file := fset.AddFile("", fset.Base(), len(buf)-base)
+		file := fset.AddFile("", -1, len(buf)-base)
 		var s scanner.Scanner
 		s.Init(file, buf[base:], nil, scanner.ScanComments)
 
@@ -253,7 +253,7 @@ func scanGoElementMarks(src string) []goElemMark {
 	expectOperand := true
 	for base < len(buf) {
 		fset := token.NewFileSet()
-		file := fset.AddFile("", fset.Base(), len(buf)-base)
+		file := fset.AddFile("", -1, len(buf)-base)
 		var s scanner.Scanner
 		s.Init(file, buf[base:], nil, scanner.ScanComments)
 
@@ -327,7 +327,7 @@ func scanGoParts(src string) []goSplitItem {
 	expectOperand := true
 	for base < len(buf) {
 		fset := token.NewFileSet()
-		file := fset.AddFile("", fset.Base(), len(buf)-base)
+		file := fset.AddFile("", -1, len(buf)-base)
 		var s scanner.Scanner
 		s.Init(file, buf[base:], nil, scanner.ScanComments)
 
@@ -541,7 +541,7 @@ func containsEmbeddedLiteralPrefix(s string) bool {
 // needing to know where it ends.
 func ContainsEmbeddedLiteral(src string) (int, bool) {
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, []byte(src), nil, 0)
 	for {
@@ -1003,7 +1003,7 @@ func leadingImportEnd(src string) int {
 // at the first non-import token, which always precedes any embedded element.
 func lastLeadingImportEnd(src string) int {
 	fset := token.NewFileSet()
-	file := fset.AddFile("", fset.Base(), len(src))
+	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
 	s.Init(file, []byte(src), nil, 0) // mode 0: skip comments
 

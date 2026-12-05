@@ -576,7 +576,10 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   without persisted shards). Step 1 landed (the external closure of a scope
   walk is planned and checked up front); step 2 landed (every per-package
   result is published once through a slot, and each package's errors are its
-  own imports'). Analysis is still serial; step 3, the scheduler, is next.
+  own imports'); step 3 landed (a walk's packages run as tasks on a pool of
+  8 workers, `GSX_ANALYSIS_WORKERS`: cold references, rename and
+  workspace/symbol take 3.2-3.9 s, down from 6.3-7.3 s, with identical work).
+  Steps 4 and 5 are next. `generate`, `watch` and `dev` still analyze serially.
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.

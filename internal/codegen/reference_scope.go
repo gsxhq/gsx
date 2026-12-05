@@ -48,6 +48,20 @@ type IndexCounters struct {
 	// (a high-water mark): 1 while analysis is serial. A walk counts once
 	// however deep its inline dependency analyses nest.
 	AnalysesInFlightMax int
+	// PlannedAnalyses counts the tasks walks planned (planShipping): one per
+	// package a walk analyzes as its own task.
+	PlannedAnalyses int
+	// UnplannedImports counts analyses a scheduler task ran for a package its
+	// plan did not schedule there: a dependency a stale plan missed. Zero
+	// when every plan is current.
+	UnplannedImports int
+	// SchedulerYields counts the times a walk's scheduler held back its next
+	// task for a pending mutation (an edit's prologue, an ephemeral analysis).
+	SchedulerYields int
+	// DeclarationJoinWaits counts declaration-universe joins that waited on
+	// another walk's in-flight check: how often declaration checks, which
+	// walks do not plan, land on a walk's critical path.
+	DeclarationJoinWaits int
 }
 
 // Add returns the counters of c and o together: sums, and the larger
@@ -66,6 +80,10 @@ func (c IndexCounters) Add(o IndexCounters) IndexCounters {
 		MaxPackagesInvalidated: max(c.MaxPackagesInvalidated, o.MaxPackagesInvalidated),
 		EphemeralLockDeclines:  c.EphemeralLockDeclines + o.EphemeralLockDeclines,
 		AnalysesInFlightMax:    max(c.AnalysesInFlightMax, o.AnalysesInFlightMax),
+		PlannedAnalyses:        c.PlannedAnalyses + o.PlannedAnalyses,
+		UnplannedImports:       c.UnplannedImports + o.UnplannedImports,
+		SchedulerYields:        c.SchedulerYields + o.SchedulerYields,
+		DeclarationJoinWaits:   c.DeclarationJoinWaits + o.DeclarationJoinWaits,
 	}
 }
 
@@ -87,6 +105,10 @@ func (m *Module) IndexCounters() IndexCounters {
 		MaxPackagesInvalidated: int(m.work.maxInvalidated.Load()),
 		AnalysesInFlightMax:    int(m.work.analysesInFlightMax.Load()),
 		EphemeralLockDeclines:  int(m.work.ephemeralDeclines.Load()),
+		PlannedAnalyses:        int(m.work.plannedAnalyses.Load()),
+		UnplannedImports:       int(m.work.unplannedImports.Load()),
+		SchedulerYields:        int(m.work.schedulerYields.Load()),
+		DeclarationJoinWaits:   int(m.work.declarationJoinWaits.Load()),
 	}
 }
 
@@ -106,32 +128,56 @@ func (m *Module) PackageShard(dir string) (*sourceintel.SymbolGraph, error) {
 	dir = filepath.Clean(dir)
 	if m.isGsxPackage(dir) {
 		result, err := m.Package(dir)
-		if err != nil || result == nil || result.SourceIndex == nil || result.Types == nil {
-			return nil, err
-		}
-		return m.cachedShard(&result.shard, result.SourceIndex, result.Types)
+		return m.resultShard(result, err)
 	}
 	analysis, err := m.goPackageIndexAnalysis(dir)
+	return m.analysisShard(analysis, err)
+}
+
+// packageShardOn is PackageShard on walk w, inside the gate: a scheduler task
+// builds its root's shard on its own walk.
+func (m *Module) packageShardOn(dir string, w *walk) (*sourceintel.SymbolGraph, error) {
+	if m.isGsxPackage(dir) {
+		result, err := m.packageOn(dir, w)
+		return m.resultShard(result, err)
+	}
+	if err := m.requireGoPackageIndex(dir); err != nil {
+		return nil, err
+	}
+	analysis, err := m.goPackageIndexAnalysisOn(dir, w)
+	return m.analysisShard(analysis, err)
+}
+
+// resultShard is the shard of a gsx package's retained analysis; nil for a
+// result with only diagnostics.
+func (m *Module) resultShard(result *PackageResult, err error) (*sourceintel.SymbolGraph, error) {
+	if err != nil || result == nil || result.SourceIndex == nil || result.Types == nil {
+		return nil, err
+	}
+	return m.cachedShard(&result.shard, result.SourceIndex, result.Types)
+}
+
+// analysisShard is the shard of a Go-only package's index.
+func (m *Module) analysisShard(analysis *goPackageAnalysis, err error) (*sourceintel.SymbolGraph, error) {
 	if err != nil {
 		return nil, err
 	}
 	return m.cachedShard(&analysis.shard, analysis.index, analysis.pkg)
 }
 
-// cachedShard returns *slot, keying index into it on first use. slot is a
-// field of the analysis index and pkg come from, which is what ties the
-// shard's lifetime to that analysis.
-func (m *Module) cachedShard(slot **sourceintel.SymbolGraph, index *sourceintel.Index, pkg *types.Package) (*sourceintel.SymbolGraph, error) {
-	m.shardMu.Lock()
-	defer m.shardMu.Unlock()
-	if *slot != nil {
-		return *slot, nil
-	}
-	*slot = sourceintel.NewPackageShard(index, sourceintel.NewKeyer(pkg))
+// cachedShard returns cell's shard, keying index into it once: concurrent
+// callers share one build. cell is a field of the analysis index and pkg come
+// from, which is what ties the shard's lifetime to that analysis.
+func (m *Module) cachedShard(cell *slotTable[*sourceintel.SymbolGraph], index *sourceintel.Index, pkg *types.Package) (*sourceintel.SymbolGraph, error) {
 	m.mu.Lock()
-	m.shardBuilds++
-	m.mu.Unlock()
-	return *slot, nil
+	defer m.mu.Unlock()
+	return onceLocked(&m.mu, cell, cellKey, &walk{}, func() (*sourceintel.SymbolGraph, error) {
+		shard := sourceintel.NewPackageShard(index, sourceintel.NewKeyer(pkg))
+		m.mu.Lock()
+		m.shardBuilds++
+		m.mu.Unlock()
+		return shard, nil
+	}, keepAlways[*sourceintel.SymbolGraph])
 }
 
 // ReferenceScope returns the sorted dirs whose shards can hold an occurrence of
@@ -157,15 +203,11 @@ func (m *Module) cachedShard(slot **sourceintel.SymbolGraph, index *sourceintel.
 // gsxOnly keeps only packages that author .gsx: the caller answering a .go
 // cursor wants .gsx locations alone, and only gsx packages index .gsx files.
 func (m *Module) ReferenceScope(importPath string, gsxOnly bool) ([]string, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	return m.referenceScopeLocked(importPath, gsxOnly)
-}
-
-// referenceScopeLocked is ReferenceScope. Assumes analysisMu.
-func (m *Module) referenceScopeLocked(importPath string, gsxOnly bool) ([]string, error) {
-	m.maybeRebuildFset()
-	m.applyDirty()
+	exit, err := m.enterTask(steps(prologueRefresh | prologueExternal))
+	if err != nil {
+		return nil, err
+	}
+	defer exit()
 	if _, err := m.externalImporter(); err != nil {
 		return nil, err
 	}
@@ -188,26 +230,24 @@ func (m *Module) referenceScopeLocked(importPath string, gsxOnly bool) ([]string
 }
 
 // ReferenceShards returns the shards of every ReferenceScope dir except
-// exclude (the caller's cursor package, whose shard it already holds). The
-// scope is analyzed dependencies-first (DependencyOrder) so each package is
-// type-checked once. A dir that cannot be analyzed contributes nothing:
-// references tolerate a partial answer.
+// exclude (the caller's cursor package, whose shard it already holds), in
+// scope order. The scope is planned and analyzed on the analysis pool
+// (Packages), dependencies first so each package is type-checked once, and
+// each shard is built inside its package's task. A dir that cannot be
+// analyzed contributes nothing: references tolerate a partial answer.
 func (m *Module) ReferenceShards(exclude, importPath string, gsxOnly bool) ([]*sourceintel.SymbolGraph, error) {
 	dirs, err := m.ReferenceScope(importPath, gsxOnly)
 	if err != nil {
 		return nil, err
 	}
 	exclude = filepath.Clean(exclude)
-	shards := make([]*sourceintel.SymbolGraph, 0, len(dirs))
-	for _, dir := range m.DependencyOrder(dirs) {
-		if dir == exclude {
-			continue
-		}
-		if shard, err := m.PackageShard(dir); err == nil && shard != nil {
-			shards = append(shards, shard)
+	kept := dirs[:0:0]
+	for _, dir := range dirs {
+		if dir != exclude {
+			kept = append(kept, dir)
 		}
 	}
-	return shards, nil
+	return m.referenceShardsOf(kept), nil
 }
 
 // referenceGraph is the module's reverse import graph, built once from facts
@@ -251,14 +291,22 @@ func (g *referenceGraph) closure(seeds []string) []string {
 	return out
 }
 
-// cachedReferenceGraph returns the reverse import graph, building it when an
-// invalidation dropped it. Assumes analysisMu and a ready inventory.
+// cachedReferenceGraph returns the reverse import graph, building it once when
+// an invalidation dropped it: concurrent scopes share one build. Assumes a
+// task's entry and a ready inventory.
 func (m *Module) cachedReferenceGraph() *referenceGraph {
 	m.mu.Lock()
-	if graph := m.refGraph; graph != nil {
-		m.mu.Unlock()
-		return graph
-	}
+	defer m.mu.Unlock()
+	graph, _ := onceLocked(&m.mu, &m.refGraph, cellKey, &walk{}, func() (*referenceGraph, error) {
+		return m.buildReferenceGraph(), nil
+	}, keepAlways)
+	return graph
+}
+
+// buildReferenceGraph builds the reverse import graph from the source
+// inventory and every package's import dirs.
+func (m *Module) buildReferenceGraph() *referenceGraph {
+	m.mu.Lock()
 	gsxPaths := map[string][]string{}
 	incomplete := map[string]bool{}
 	// A dir is a gsx package exactly when isGsxPackage says so: it holds any
@@ -296,7 +344,6 @@ func (m *Module) cachedReferenceGraph() *referenceGraph {
 		}
 	}
 	m.mu.Lock()
-	m.refGraph = graph
 	m.refGraphBuilds++
 	m.mu.Unlock()
 	return graph
@@ -306,8 +353,9 @@ func (m *Module) cachedReferenceGraph() *referenceGraph {
 // with the dir's analysis (invalidateScopeLocked), which also drops the
 // reverse graph: only an edit to dir's own sources changes its import specs,
 // and an edit's affected set always contains the edited dir. A world reload
-// (rebuildFset) or a whole-scope invalidation drops every entry. Assumes
-// analysisMu.
+// (rebuildFset) or a whole-scope invalidation drops every entry. Assumes a
+// task's entry; concurrent tasks asking for one dir may both compute it, and
+// write the same answer.
 func (m *Module) cachedImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
 	m.mu.Lock()
 	entry, ok := m.importDirs[dir]
@@ -337,7 +385,7 @@ type importDirsEntry struct {
 // files' imports and its configured imports — what recordImports records once
 // the package is analyzed. For a Go-only package they are its retained syntax
 // imports. No .gsx is parsed; a package's Go syntax is parsed here if nothing
-// used it before (project_syntax.go). Assumes analysisMu.
+// used it before (project_syntax.go). Assumes a task's entry.
 func (m *Module) referenceImportDirs(dir string, gsxPaths []string, factsIncomplete bool) ([]string, bool) {
 	known := !factsIncomplete
 	var paths []string

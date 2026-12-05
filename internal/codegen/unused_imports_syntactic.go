@@ -103,8 +103,8 @@ type packageSkeletons struct {
 // classifiable. Package-wide syntax or JavaScript preprocessing failure omits
 // the whole package because no complete registry exists.
 func (m *Module) buildPackageSkeletons(dir string) (*packageSkeletons, error) {
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
+	m.gate.enterMutation()
+	defer m.gate.exitMutation()
 	m.maybeRebuildFset()
 	m.applyDirty()
 	fset := m.fset

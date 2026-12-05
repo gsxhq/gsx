@@ -94,7 +94,7 @@ func blockFormBraces(src string) string {
 // hold a /*…*/ comment, and a comma inside one is not a terminating comma.
 func hasCommaToken(src string) bool {
 	fset := gotoken.NewFileSet()
-	f := fset.AddFile("", fset.Base(), len(src))
+	f := fset.AddFile("", -1, len(src))
 	var sc goscanner.Scanner
 	sc.Init(f, []byte(src), func(gotoken.Position, string) {}, goscanner.ScanComments)
 	for {
