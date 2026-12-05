@@ -2811,6 +2811,19 @@ func (r *devSpecRun) idleStatusPosted() bool {
 	return false
 }
 
+// idleStatuses counts the terminal idle statuses (the ones carrying
+// lastCycle) that reached the front door: one per finished cycle.
+func (r *devSpecRun) idleStatuses() int {
+	n := 0
+	for _, l := range devSpecLines(r.events, "") {
+		var ev map[string]any
+		if json.Unmarshal([]byte(l), &ev) == nil && ev["event"] == "status" && ev["phase"] == "idle" && ev["lastCycle"] != nil {
+			n++
+		}
+	}
+	return n
+}
+
 // reloads counts the browser reloads gsx dev pushed.
 func (r *devSpecRun) reloads() int {
 	n := 0
@@ -3464,7 +3477,44 @@ func TestDevEditsDuringBuild(t *testing.T) {
 		noOverlap(t, r)
 	})
 
-	// (c) Ctrl-C while a loop build runs: gsx dev exits 0 and no build
+	// (c) A build that exits while a newer edit's fire is pending: the
+	// server restarts onto it, but the browser is not reloaded onto it; the
+	// newer edit's cycle builds and reloads once. The debounce (read when the
+	// loop starts) is widened to 2 s so the edit is read, and its fire still
+	// pending, when the held build is released.
+	t.Run("superseded_build_does_not_reload", func(t *testing.T) {
+		devDebounce = 2 * time.Second
+		t.Cleanup(func() { devDebounce = 120 * time.Millisecond })
+		hold := filepath.Join(t.TempDir(), "hold")
+		release := filepath.Join(t.TempDir(), "release")
+		r := startServed(t, "DEV_SPEC_HOLD_ONCE="+hold, "DEV_SPEC_RELEASE="+release)
+		writeFile(t, filepath.Dir(hold), "hold", "")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "built")) == 2 })
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx3"))
+		time.Sleep(300 * time.Millisecond) // the loop reads the edit; its fire is pending
+		idle := r.idleStatuses()
+		writeFile(t, filepath.Dir(release), "release", "")
+		r.waitFor(t, "the server on the superseded gsx2 build", func() bool { return len(devSpecLines(r.started, "")) == 2 })
+		r.waitFor(t, "the superseded build's cycle to finish", func() bool { return r.idleStatuses() > idle })
+		if n := r.reloads(); n != 1 {
+			t.Fatalf("reloads = %d after the superseded build, want 1 (startup only)", n)
+		}
+		r.waitFor(t, "the gsx3 server", func() bool { return len(devSpecLines(r.started, "")) == 3 })
+		r.waitFor(t, "the gsx3 reload", func() bool { return r.reloads() == 2 })
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if got := devSpecLines(r.started, ""); got[1] != "go1 <b>gsx2</b>" || got[2] != "go1 <b>gsx3</b>" {
+			t.Fatalf("started = %q, want startup, gsx2, gsx3", got)
+		}
+		if n := r.reloads(); n != 2 {
+			t.Fatalf("reloads = %d, want 2 (startup, gsx3)", n)
+		}
+		noOverlap(t, r)
+	})
+
+	// (d) Ctrl-C while a loop build runs: gsx dev exits 0 and no build
 	// process outlives it.
 	t.Run("ctrl_c_during_build", func(t *testing.T) {
 		r := startServed(t, "DEV_SPEC_HOLD_UNLESS=gsx1")

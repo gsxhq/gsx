@@ -408,7 +408,7 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 
 	var (
 		envDirty bool
-		debounce = newDebouncer(120 * time.Millisecond)
+		debounce = newDebouncer(devDebounce)
 		// firePending: a debounced fire is scheduled and not yet handled, so
 		// a cycle over newer changes is coming.
 		firePending bool
@@ -807,6 +807,10 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 		}
 	}
 }
+
+// devDebounce is gsx dev's quiet period before a cycle. A test widens it to
+// hold a cycle's fire pending while a build exits.
+var devDebounce = 120 * time.Millisecond
 
 // devTomlFor re-reads the [dev] table from the discovered gsx.toml. The codegen
 // config path (loadConfig) deliberately ignores [dev]; runDev needs it, so we
