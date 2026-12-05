@@ -348,6 +348,45 @@ func cancelWaiting(r *run) (time.Duration, error) {
 	}
 }
 
+// cancelWalkAfter is how long cancelWalk lets a cold references request run
+// before cancelling it: past the module load (about 2.5 s on the 231-package
+// module), inside the walk, which takes several seconds at one worker.
+const cancelWalkAfter = 3500 * time.Millisecond
+
+// cancelWalk cancels a cold references request once its walk is under way and
+// times how long the server takes to go idle after the cancel (criteria C7,
+// U5): with cancellable walks, the analyses already running; without, the
+// rest of the walk. Run it at GSX_ANALYSIS_WORKERS=1, where the walk is long
+// enough to cancel inside.
+func cancelWalk(r *run) (time.Duration, error) {
+	params, err := r.at(r.probes.References)
+	if err != nil {
+		return 0, err
+	}
+	params["context"] = map[string]any{"includeDeclaration": true}
+	ch, id, err := r.c.sendID("textDocument/references", params)
+	if err != nil {
+		return 0, err
+	}
+	time.Sleep(cancelWalkAfter)
+	start := time.Now()
+	if err := r.c.notify("$/cancelRequest", map[string]any{"id": id}); err != nil {
+		return 0, err
+	}
+	select {
+	case resp := <-ch:
+		if resp.Error == nil || resp.Error.Code != -32800 {
+			return 0, fmt.Errorf("references finished before the cancel at %s; raise cancelWalkAfter's margin", cancelWalkAfter)
+		}
+	case <-time.After(requestTimeout):
+		return 0, errors.New("no reply to the cancelled references")
+	}
+	if _, err := r.c.stats(false); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
+}
+
 // quietDebounce keeps the debounced background analysis of one sample's edit
 // from running inside the next sample, so warm after-edit samples measure
 // the query alone (as the CI counter gate does). Contention with background
@@ -362,6 +401,7 @@ var Scenarios = []Scenario{
 	{Name: "first-reply-gsx/cold", Cold: true, measure: firstReply(gsxProbeFile, func(p Probes) Position { return p.DefGSXToGSX }, "textDocument/definition")},
 	{Name: "progress-shown/cold", Cold: true, measure: progressShown},
 	{Name: "cancel-waiting/cold", Cold: true, measure: cancelWaiting},
+	{Name: "cancel-walk/cold", Cold: true, measure: cancelWalk},
 	{Name: "definition-go-gsx/warm", setup: openGoProbe, measure: definitionGoToGSX},
 	{Name: "definition-gsx-gsx/cold", Cold: true, measure: coldOpen(gsxProbeFile, definitionGSXToGSX)},
 	{Name: "definition-gsx-gsx/warm", setup: openGSXProbe, measure: definitionGSXToGSX},
