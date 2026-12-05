@@ -585,6 +585,11 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   `watch` and `dev` run on the scheduler: cold `generate` takes 4.7 s at 8
   workers, down from 9.0 s, with byte-identical output). All steps landed;
   C5 cold p50 still needs persisted shards (deferred with the on-disk cache).
+- [ ] **Persisted reference shards** - cold references and rename read
+  unchanged packages' shards from disk, keyed exactly by package key and
+  generator identity: `docs/superpowers/specs/2026-12-05-persisted-shards-design.md`
+  (draft; probed on a 231-package module: 290 shards analyze in 2.4-2.7 s and
+  decode from disk in 55-85 ms, 34 MB; waits on cache eviction).
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.
