@@ -70,12 +70,12 @@ That waives spec decision 3's "one release after the LSP". The gate is the same 
 - **`Module.GenerateAll(dirs)`** generates dirs on the scheduler, through `runWalk` with a `generateOn(dir, w)` root: `Generate`'s body on the task's walk. It returns one outcome per dir: files, diagnostics, error. It takes no context, since nothing cancels `generate`.
 - **`GenerateDirs` calls it.**
   - Results are unchanged, keyed by the dirs given.
-  - **A hard error** (not diagnostics) is now the error of the earliest failing dir in `DependencyOrder`, reported after the walk. The serial loop stopped at that same dir. The walk instead runs the rest, so the error stays the same whatever the interleaving. Hard errors are internal or configuration failures, so the extra work is on a failure path only.
+  - **A hard error** (not diagnostics) is now the error of the earliest failing dir in the plan's order (as built: `GenerateAll`'s returned order), reported after the walk. The serial loop stopped at that same dir. The walk instead runs the rest, so the error stays the same whatever the interleaving. Hard errors are internal or configuration failures, so the extra work is on a failure path only.
 - **The watch batch** (`watchSession.regenDirs`) splits `generateDir` around `Generate`, per module:
   1. Refresh, as today.
   2. Sweep every dir's orphans before the walk, so no generation reads a stale `.x.go`.
   3. Run `GenerateAll` over the dirs that refreshed.
-  4. Poison and write each dir's files serially, in `DependencyOrder`, as today.
+  4. Poison and write each dir's files serially, in the plan's order, as today.
 
   `DurMs` becomes the dir's own task time plus its write.
 - **What stays serial:** `cache_pipeline`'s cache and writes, and the corpus harness. Both only call `GenerateDirs`.
@@ -91,7 +91,7 @@ That waives spec decision 3's "one release after the LSP". The gate is the same 
 | T5 | Measure on the 231-package module, step 3 against step 4: a new `gsx-lspbench` scenario cancels a cold references walk after 1 s, then sends a cold definition `.gsx` → `.gsx` and times it | the definition no longer waits for the walk; `GSXPackagesAnalyzed` stops growing within one package's analysis of the cancel |
 | T6 | codegen progress: `(done, planned)` from `runPlan`, re-planning included | a scheduler test: the reports are monotonic, end at `(P, P)`, and re-planning raises `planned` |
 | T7 | LSP progress: `Progress` in the three `Analyzer` methods; `report` with `percentage` | a transcript test: a fake walk reports 1..N; the client sees begin, monotonic `report` percentages ending at 100, then end; a log-message client sees only its two messages |
-| T8 | `GenerateAll`, and `GenerateDirs` on it; hard error = earliest in `DependencyOrder` | a test: two dirs fail hard, and the earlier one's error is returned at 1 and 4 workers; the corpus and examples drift pass unchanged |
+| T8 | `GenerateAll`, and `GenerateDirs` on it; hard error = earliest in plan order | a test: two dirs fail hard, and the earlier one's error is returned at 1 and 4 workers; the corpus and examples drift pass unchanged |
 | T9 | Watch batch on `GenerateAll` | the existing watch tests pass at 1 and 4 workers; a test pins that orphans are swept before generation |
 | T10 | Measure `generate`: cold on the 231-package module at 1 and 8 workers against main, wall and CPU (the spec's "after a `generate` profile"); byte identity of files and diagnostics at both | n/a |
 | T11 | Docs: the concurrency contract (`module.go`), ROADMAP, spec status, the plan's as-built section | n/a |
@@ -108,3 +108,40 @@ That waives spec decision 3's "one release after the LSP". The gate is the same 
 
 1. **Progress is in this plan** (maintainer, 2026-12-05: one plan, one PR).
 2. **Step 5 is in this plan**, waiving spec decision 3's release wait.
+3. **No release soak** (maintainer, 2026-12-05): the bugs a soak would catch (nondeterministic output, races between tasks) are rare and slow to surface, so one release would likely show nothing. Ship and fix from field reports.
+
+## As built
+
+- **A cancelled walk returns `ctx.Err()`**, never a partial answer (adversarial review). Otherwise workspace/symbol could cache a cancelled walk's symbols as complete.
+- **A task that gets its pool token after its walk was cancelled does not run** (review). Tasks keep waiting for tokens across a cancel, so the check after `acquire` is the one that bounds the work. `TestCancelledTaskWaitingForTokenDoesNotRun` holds every token to pin it; it fails with the check removed.
+- **The LSP percentage only rises** (review): a walk planned again with more work keeps the percentage where it was instead of going back.
+- **The dev server's `generated` event reports the batch's wall time** (review): dirs now generate side by side, so the sum of their own times overstates the batch.
+- **`DependencyOrder` is removed.** It had no production caller once `GenerateAll` returned the plan's order; its tests pin that order through `planWalk`.
+- **T5's scenario measures time to idle, not a following request.** `cancel-walk/cold` cancels a cold references walk 3.5 s in (past the 2.5 s module load, inside the walk at one worker) and times from the cancel until the server is idle (a settled `gsx/stats`). That is what C7 and U5 ask, and it does not depend on which request comes next.
+- **T9's orphan-sweep test was not written.** The sweep now runs before `GenerateAll` for every dir; the existing watch tests that delete a `.gsx` and expect its `.x.go` gone cover it at 1 and 4 workers.
+- **Review finding 6 is left as is**: cached roots keep input order rather than plan order in `runPlan`'s result. It predates this plan and changes no output.
+
+## Measured (T5, T10, 2026-12-05)
+
+The same 231-package module and machine as step 3. Main is `79a4039c`; the branch is built from `b609f0ef`.
+
+**Cancellation, at `GSX_ANALYSIS_WORKERS=1`** (`gsx-lspbench -scenarios cancel-walk,references -count 5`):
+
+| Scenario | main p50 | branch p50 | branch p95 |
+|---|---|---|---|
+| cancel-walk/cold (cancel → idle) | 3.97 s | 17 ms | 168 ms |
+| references/cold | 7.44 s | 7.46 s | 7.55 s |
+| references/warm | 11 ms | 12 ms | 12 ms |
+
+- After a cancel, main finishes the walk: 234 `.gsx` packages analyzed, 2.8 GB RSS. The branch stops after about 124, at 1.5 GB RSS.
+- Uncancelled walks do identical work (234 / 496 / 764 / 291 analyzed, Go-checked, declaration-checked, shards). `AnalysesNotStarted` is 0 in every uncancelled run and 390–728 in the cancelled ones.
+
+**`gsx generate`, cold**, 5 rounds interleaved (wall, user CPU, peak RSS; medians):
+
+| Variant | wall | user | RSS |
+|---|---|---|---|
+| main | 8.96 s | 26.6 s | 1576 MB |
+| branch, 1 worker | 8.83 s | 26.6 s | 1560 MB |
+| branch, 8 workers | 4.68 s | 28.0 s | 1656 MB |
+
+Output files and diagnostics are byte-identical to main at both worker counts. At 8 workers, `generate` takes half the wall time for 5% more CPU and 5% more peak memory.

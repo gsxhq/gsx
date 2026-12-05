@@ -569,7 +569,7 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   2026-12-03; steps 1-3 landed: metadata graph, external world with body-less
   checks, lazy project parsing; step 4, the metadata-versus-content split, is
   next).
-- [ ] **Parallel package analysis** - independent packages analyzed
+- [x] **Parallel package analysis** - independent packages analyzed
   concurrently, dependencies first, on a bounded pool, for the LSP walks and
   `generate`: `docs/superpowers/specs/2026-12-04-parallel-analysis-design.md`
   (profiled on a 231-package module: cold C5 p95 is reachable, p50 is not
@@ -579,7 +579,12 @@ In-process LSP over JSON-RPC on stdio (`internal/lsp`, wired at `gen/main.go`
   own imports'); step 3 landed (a walk's packages run as tasks on a pool of
   8 workers, `GSX_ANALYSIS_WORKERS`: cold references, rename and
   workspace/symbol take 3.2-3.9 s, down from 6.3-7.3 s, with identical work).
-  Steps 4 and 5 are next. `generate`, `watch` and `dev` still analyze serially.
+  Step 4 landed (a cancelled walk starts no further package: the server is
+  idle 17 ms after cancelling a cold references walk, down from 4 s) with
+  progress percentages for the three walks; step 5 landed (`generate`,
+  `watch` and `dev` run on the scheduler: cold `generate` takes 4.7 s at 8
+  workers, down from 9.0 s, with byte-identical output). All steps landed;
+  C5 cold p50 still needs persisted shards (deferred with the on-disk cache).
 - [x] **Diagnostics** (`textDocument/publishDiagnostics`) - positioned parse +
   type errors (Start/End, severity, code, help) from the shared `internal/diag`
   bag; re-analyses on every change; semantic multi-error + component-boundary recovery.

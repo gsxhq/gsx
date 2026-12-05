@@ -157,13 +157,17 @@ type Options struct {
 // typesPackageWith) never enters the gate: it runs on its entry point's, and
 // entering again would deadlock behind a pending mutation.
 //
-// A walk — Packages, ReferenceShards — is planned (plan.go) and run by a
-// scheduler (scheduler.go): each package of the plan is a task of its own,
-// entering the gate as one and holding a token of the process-wide analysis
-// pool, so independent packages are analyzed side by side, up to
+// A walk — Packages, ReferenceShards, GenerateAll — is planned (plan.go) and
+// run by a scheduler (scheduler.go): each package of the plan is a task of its
+// own, entering the gate as one and holding a token of the process-wide
+// analysis pool, so independent packages are analyzed side by side, up to
 // Options.AnalysisWorkers at a time. Tasks whose analysis could reach an
-// import cycle run one after another, in plan order. Generate's walks
-// (GenerateDirs, the watch batch) stay serial.
+// import cycle run one after another, in plan order. A walk's context is
+// checked before each task starts and again once it holds its pool token:
+// after a cancel no further package starts, the running ones finish (an
+// analysis itself is not cancellable), and the walk returns ctx.Err(), never
+// a partial answer. GenerateAll takes no context; its callers (GenerateDirs,
+// the watch batch) write files serially, in plan order, after the walk.
 //
 // Every per-package result is published through a slot (slot.go; parallel
 // analysis spec, section 4.1): pkgTypes, goPkgAnalyses, targetDeclTypes,
