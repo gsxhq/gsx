@@ -946,8 +946,12 @@ pieces. Save → warm generate → build-then-swap Go server → browser reloads
   500ms/2s/5s; three failed attempts gives up and suspends pushes), verifying
   a respawn is really our plugin via the `x-gsx` response header on
   `/__gsx/cmd` before resuming pushes. Docs: `guide/dev-loop.md` §Dev panel.
-- [ ] **Edits during an in-flight rebuild** (2026-07-24,
-  `2026-07-24-dev-edits-during-rebuild-design.md`) - the 100/120ms debounce
+- [x] **Edits during an in-flight rebuild** (2026-07-24,
+  `2026-07-24-dev-edits-during-rebuild-design.md`; landed 2026-12-05,
+  `docs/superpowers/plans/2026-12-05-dev-edits-during-rebuild.md`: the build
+  runs off the event loop and a newer change cancels it; the browser is never
+  reloaded onto a superseded build; both loops debounce on one `time.Timer`,
+  which drops a fire from before the latest schedule) - the 100/120ms debounce
   covers save bursts, but `cycle()` runs generate→build→health-wait
   synchronously on the event loop, so saves made during a ~20s build are
   neither folded into it nor able to cancel it: the doomed build completes and

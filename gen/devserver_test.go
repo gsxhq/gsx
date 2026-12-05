@@ -919,9 +919,12 @@ func TestDevServerBuildsInDir(t *testing.T) {
 		run:       []string{bin},
 		out:       io.Discard,
 	}
-	// rebuild must succeed even though the test's cwd is NOT proj.
-	if out, err := d.rebuild(context.Background()); err != nil {
-		t.Fatalf("rebuild in dir failed: %v\n%s", err, out)
+	// The build must succeed even though the test's cwd is NOT proj.
+	if out, err := d.build(context.Background()); err != nil {
+		t.Fatalf("build in dir failed: %v\n%s", err, out)
+	}
+	if err := d.restartNoBuild(); err != nil {
+		t.Fatalf("start in dir failed: %v", err)
 	}
 	d.stop()
 	if _, err := os.Stat(bin); err != nil {

@@ -90,6 +90,12 @@ Other project files have slightly different behavior:
 - A `.env` change restarts the existing backend with fresh environment values,
   then reloads. It does not regenerate or rebuild.
 
+Saving while a build is running stops that build: its output is already out of
+date. `gsx dev` prints `build superseded by newer changes`, regenerates, and
+builds again. Go's build cache keeps the packages the stopped build finished,
+so the new build resumes rather than starting over. The browser is never
+reloaded onto a superseded build, so the next reload shows your latest save.
+
 A `.go` save regenerates only the packages that depend on it and performs one
 in-place world reload rather than reopening the whole project. The reason
 appears in the terminal and the dev panel, e.g. `full reload: changed Go

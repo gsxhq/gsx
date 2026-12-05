@@ -154,21 +154,9 @@ func runWatchWithStop(cfg watchConfig, stop <-chan struct{}) int {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sig)
 
-	var timer *time.Timer
-	const debounce = 100 * time.Millisecond
-	fire := make(chan struct{}, 1)
-
-	schedule := func() {
-		if timer != nil {
-			timer.Stop()
-		}
-		timer = time.AfterFunc(debounce, func() {
-			select {
-			case fire <- struct{}{}:
-			default:
-			}
-		})
-	}
+	debounce := newDebouncer(100 * time.Millisecond)
+	defer debounce.stop()
+	schedule := debounce.schedule
 
 	for {
 		select {
@@ -195,7 +183,7 @@ func runWatchWithStop(cfg watchConfig, stop <-chan struct{}) int {
 			if sess.consumeWarmup(dirty) {
 				schedule()
 			}
-		case <-fire:
+		case <-debounce.C():
 			// Regeneration uses the Module, so it waits for the warm-up;
 			// stopping does not.
 			if pending := sess.warmupPending(); pending != nil {

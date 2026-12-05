@@ -2649,7 +2649,8 @@ echo "done $$" >> "$log"
 
 // devSpecFrontDoorGo is the fake front door: it binds VITE_PORT, then creates
 // $DEV_SPEC_READY, and appends every /__gsx/event body to $DEV_SPEC_EVENTS,
-// one per line. /__gsx/cmd long-polls with nothing queued.
+// one per line, and {"event":"reload"} for every /__reload. /__gsx/cmd
+// long-polls with nothing queued.
 const devSpecFrontDoorGo = `package main
 
 import (
@@ -2681,8 +2682,11 @@ func main() {
 			case <-r.Context().Done():
 			case <-time.After(20 * time.Second):
 			}
-		case "/__gsx/event":
+		case "/__gsx/event", "/__reload":
 			b, _ := io.ReadAll(r.Body)
+			if r.URL.Path == "/__reload" {
+				b = []byte(` + "`" + `{"event":"reload"}` + "`" + `)
+			}
 			mu.Lock()
 			if f, err := os.OpenFile(os.Getenv("DEV_SPEC_EVENTS"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 				f.Write(append(b, '\n'))
@@ -2805,6 +2809,30 @@ func (r *devSpecRun) idleStatusPosted() bool {
 		}
 	}
 	return false
+}
+
+// idleStatuses counts the terminal idle statuses (the ones carrying
+// lastCycle) that reached the front door: one per finished cycle.
+func (r *devSpecRun) idleStatuses() int {
+	n := 0
+	for _, l := range devSpecLines(r.events, "") {
+		var ev map[string]any
+		if json.Unmarshal([]byte(l), &ev) == nil && ev["event"] == "status" && ev["phase"] == "idle" && ev["lastCycle"] != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// reloads counts the browser reloads gsx dev pushed.
+func (r *devSpecRun) reloads() int {
+	n := 0
+	for _, l := range devSpecLines(r.events, "") {
+		if l == `{"event":"reload"}` {
+			n++
+		}
+	}
+	return n
 }
 
 // buildProcesses lists live processes running this fixture's build script.
@@ -3360,4 +3388,175 @@ func TestDevCtrlCDuringWarmup(t *testing.T) {
 		t.Fatal("the warm-up finished while held")
 	default:
 	}
+}
+
+// TestDevEditsDuringBuild pins the edits-during-rebuild design: a loop
+// build runs off the event loop, a newer change cancels it, and the browser
+// is never reloaded onto output newer changes superseded. Each row runs gsx
+// dev in-process against the dev-spec fixture; its build script holds a
+// build whose app.x.go lacks DEV_SPEC_HOLD_UNLESS, standing in for a slow
+// build, until gsx dev kills it.
+//
+// Serial (t.Setenv): gsx dev reads its ports and the hooks from the process
+// environment.
+func TestDevEditsDuringBuild(t *testing.T) {
+	fixture, warm, start := devSpecSetup(t)
+	// startServed starts gsx dev on a warmed fixture and waits until the
+	// startup's server runs and its reload was pushed.
+	startServed := func(t *testing.T, env ...string) *devSpecRun {
+		proj := fixture(t, "")
+		warm(t, proj)
+		r := start(t, proj, env...)
+		r.waitFor(t, "the startup server", func() bool { return len(devSpecLines(r.started, "")) == 1 })
+		r.waitFor(t, "the startup reload", func() bool { return r.reloads() == 1 })
+		r.waitFor(t, "the startup idle status", r.idleStatusPosted)
+		return r
+	}
+	noOverlap := func(t *testing.T, r *devSpecRun) {
+		t.Helper()
+		if got := devSpecLines(r.builds, "overlap"); len(got) != 0 {
+			t.Fatalf("two builds ran at once: %q", devSpecLines(r.builds, ""))
+		}
+	}
+
+	// (a) An edit while a stale build runs cancels it: the stale build never
+	// finishes, never reports, and the server and browser go straight to the
+	// newer edit, with one reload.
+	t.Run("edit_cancels_stale_build", func(t *testing.T) {
+		r := startServed(t, "DEV_SPEC_HOLD_UNLESS=gsx[13]")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "stale")) == 1 })
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx3"))
+		r.waitFor(t, "the gsx3 server", func() bool { return len(devSpecLines(r.started, "")) == 2 })
+		r.waitFor(t, "the gsx3 reload", func() bool { return r.reloads() == 2 })
+		if p := r.buildProcesses(); p != "" {
+			t.Fatalf("the superseded build is still running:\n%s", p)
+		}
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if got := devSpecLines(r.started, ""); got[1] != "go1 <b>gsx3</b>" {
+			t.Fatalf("started = %q, want the startup server then gsx3", got)
+		}
+		if got := devSpecLines(r.builds, "done"); len(got) != 2 {
+			t.Fatalf("builds = %q, want 2 done (startup, gsx3)", devSpecLines(r.builds, ""))
+		}
+		if got := r.buildErrorEvents(); len(got) != 0 {
+			t.Fatalf("the cancelled build posted an error: %q", got)
+		}
+		if n := r.reloads(); n != 2 {
+			t.Fatalf("reloads = %d, want 2 (startup, gsx3)", n)
+		}
+		if stdout, _ := r.output(); !strings.Contains(stdout, "build superseded by newer changes") {
+			t.Fatalf("no superseded notice:\n%s", stdout)
+		}
+		noOverlap(t, r)
+	})
+
+	// (b) A build that a change cancels is still owed: a following cycle that
+	// writes nothing (a .env edit) builds again, and the server ends on it.
+	t.Run("cancelled_build_is_owed", func(t *testing.T) {
+		hold := filepath.Join(t.TempDir(), "hold")
+		release := filepath.Join(t.TempDir(), "release")
+		r := startServed(t, "DEV_SPEC_HOLD_ONCE="+hold, "DEV_SPEC_RELEASE="+release)
+		writeFile(t, filepath.Dir(hold), "hold", "")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "built")) == 2 })
+		writeFile(t, r.proj, ".env", "DEV_SPEC_UNUSED=1\n")
+		r.waitFor(t, "the owed build", func() bool { return len(devSpecLines(r.builds, "done")) == 2 })
+		r.waitFor(t, "the server on the owed build", func() bool {
+			got := devSpecLines(r.started, "")
+			return len(got) >= 3 && got[len(got)-1] == "go1 <b>gsx2</b>"
+		})
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if got := devSpecLines(r.builds, "start"); len(got) != 3 {
+			t.Fatalf("builds = %q, want 3 starts (startup, cancelled, owed)", devSpecLines(r.builds, ""))
+		}
+		noOverlap(t, r)
+	})
+
+	// (c) A build that exits while a newer edit's fire is pending: the
+	// server restarts onto it, but the browser is not reloaded onto it; the
+	// newer edit's cycle builds and reloads once. The debounce (read when the
+	// loop starts) is widened to 2 s so the edit is read, and its fire still
+	// pending, when the held build is released.
+	t.Run("superseded_build_does_not_reload", func(t *testing.T) {
+		devDebounce = 2 * time.Second
+		t.Cleanup(func() { devDebounce = 120 * time.Millisecond })
+		hold := filepath.Join(t.TempDir(), "hold")
+		release := filepath.Join(t.TempDir(), "release")
+		r := startServed(t, "DEV_SPEC_HOLD_ONCE="+hold, "DEV_SPEC_RELEASE="+release)
+		writeFile(t, filepath.Dir(hold), "hold", "")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "built")) == 2 })
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx3"))
+		time.Sleep(300 * time.Millisecond) // the loop reads the edit; its fire is pending
+		idle := r.idleStatuses()
+		writeFile(t, filepath.Dir(release), "release", "")
+		r.waitFor(t, "the server on the superseded gsx2 build", func() bool { return len(devSpecLines(r.started, "")) == 2 })
+		r.waitFor(t, "the superseded build's cycle to finish", func() bool { return r.idleStatuses() > idle })
+		if n := r.reloads(); n != 1 {
+			t.Fatalf("reloads = %d after the superseded build, want 1 (startup only)", n)
+		}
+		r.waitFor(t, "the gsx3 server", func() bool { return len(devSpecLines(r.started, "")) == 3 })
+		r.waitFor(t, "the gsx3 reload", func() bool { return r.reloads() == 2 })
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if got := devSpecLines(r.started, ""); got[1] != "go1 <b>gsx2</b>" || got[2] != "go1 <b>gsx3</b>" {
+			t.Fatalf("started = %q, want startup, gsx2, gsx3", got)
+		}
+		if n := r.reloads(); n != 2 {
+			t.Fatalf("reloads = %d, want 2 (startup, gsx3)", n)
+		}
+		noOverlap(t, r)
+	})
+
+	// (d) A broken .env save during a build cancels the build, reports the
+	// error and changes nothing else, and the cancelled build is still redone:
+	// the server ends on it. The process environment's GO_PORT, which beats
+	// .env, is made invalid only for the .env fire; the build's own
+	// environment is the server's, which the broken edit leaves alone.
+	t.Run("broken_env_during_build_still_builds", func(t *testing.T) {
+		hold := filepath.Join(t.TempDir(), "hold")
+		release := filepath.Join(t.TempDir(), "release")
+		r := startServed(t, "DEV_SPEC_HOLD_ONCE="+hold, "DEV_SPEC_RELEASE="+release)
+		writeFile(t, filepath.Dir(hold), "hold", "")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "built")) == 2 })
+		t.Setenv("GO_PORT", "notaport")
+		writeFile(t, r.proj, ".env", "DEV_SPEC_UNUSED=1\n")
+		r.waitFor(t, "the cancelled build redone", func() bool { return len(devSpecLines(r.builds, "done")) == 2 })
+		r.waitFor(t, "the server on the redone build", func() bool {
+			got := devSpecLines(r.started, "")
+			return len(got) == 2 && got[1] == "go1 <b>gsx2</b>"
+		})
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if _, stderr := r.output(); !strings.Contains(stderr, "notaport") {
+			t.Fatalf("the broken .env edit was not reported:\n%s", stderr)
+		}
+		noOverlap(t, r)
+	})
+
+	// (e) Ctrl-C while a loop build runs: gsx dev exits 0 and no build
+	// process outlives it.
+	t.Run("ctrl_c_during_build", func(t *testing.T) {
+		r := startServed(t, "DEV_SPEC_HOLD_UNLESS=gsx1")
+		writeFile(t, r.proj, "app.gsx", fmt.Sprintf(devSpecStampGsx, "gsx2"))
+		r.waitFor(t, "the gsx2 build to hold", func() bool { return len(devSpecLines(r.builds, "stale")) == 1 })
+		if code := r.stop(t); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if p := r.buildProcesses(); p != "" {
+			t.Fatalf("a build outlived gsx dev:\n%s", p)
+		}
+		if got := r.buildErrorEvents(); len(got) != 0 {
+			t.Fatalf("the cut-short build posted an error: %q", got)
+		}
+		noOverlap(t, r)
+	})
 }

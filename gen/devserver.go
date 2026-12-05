@@ -622,17 +622,6 @@ type devServer struct {
 	cmd *exec.Cmd
 }
 
-// rebuild builds the server; on build failure the currently-running server is
-// LEFT RUNNING (go build does not replace the binary on failure) and the build
-// error is returned along with captured compiler output. On success it stops the
-// old server and starts the new one.
-func (d *devServer) rebuild(ctx context.Context) (string, error) {
-	if out, err := d.build(ctx); err != nil {
-		return out, err
-	}
-	return "", d.restartNoBuild()
-}
-
 // build runs the build command and, on failure, writes the build error to the
 // build output and returns it along with the captured compiler output.
 func (d *devServer) build(ctx context.Context) (string, error) {

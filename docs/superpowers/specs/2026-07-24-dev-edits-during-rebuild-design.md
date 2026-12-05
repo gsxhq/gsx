@@ -1,5 +1,11 @@
 # Edits during an in-flight rebuild
 
+Status: implemented 2026-12-05, both layers and the secondary defect
+(`docs/superpowers/plans/2026-12-05-dev-edits-during-rebuild.md`). Its open
+questions were settled by measurement: no minimum-progress guard, since a
+cancelled `go build` keeps its finished compiles in the build cache; `gsx dev`
+only, with the timer fix shared by `gsx generate --watch`.
+
 Real projects rebuild slowly — ~20s on one-learning today, minutes on bigger
 trees. Saving two or three times inside that window is normal editing, not an
 edge case. This documents what the dev loop does with those saves today, why

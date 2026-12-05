@@ -408,109 +408,197 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 
 	var (
 		envDirty bool
-		timer    *time.Timer
-		fire     = make(chan struct{}, 1)
+		debounce = newDebouncer(devDebounce)
+		// firePending: a debounced fire is scheduled and not yet handled, so
+		// a cycle over newer changes is coming.
+		firePending bool
 	)
 	schedule := func() {
-		if timer != nil {
-			timer.Stop()
-		}
-		timer = time.AfterFunc(120*time.Millisecond, func() {
-			select {
-			case fire <- struct{}{}:
-			default:
-			}
-		})
+		firePending = true
+		debounce.schedule()
 	}
 
-	// cycle runs one generate→build→reload pass over the current dirty set.
-	// force (set by the panel's "rebuild" command) rebuilds+reloads even when
-	// nothing is dirty on disk. Every exit path threads status/postStatus so
-	// the panel always reflects the outcome of the cycle it triggered.
+	// A cycle's build runs off the loop goroutine, so events keep draining
+	// while it runs and a newer change can cancel it (edits-during-rebuild
+	// design). Everything else, the regenerate, the restart and the health
+	// wait, stays on the loop goroutine.
+	type cycleBuild struct {
+		*pendingBuild
+		start    time.Time
+		results  []cycleResult
+		doReload bool
+	}
+	var (
+		// inflight is the running build, nil when none.
+		inflight *cycleBuild
+		// buildOwed: a committed regeneration has not been built
+		// successfully. Set when a cycle starts a build, cleared when one
+		// succeeds, so a cancelled or failed build is built again by the
+		// next cycle even when it writes nothing. A failed startup build
+		// is owed too.
+		buildOwed = buildErr != nil
+		// reloadOwed: the server was restarted on a build that newer changes
+		// had already superseded, so the browser was not reloaded onto it.
+		// The next cycle to finish reloads.
+		reloadOwed bool
+	)
+	// reloadNow reloads the browser onto the running server, which settles
+	// an owed reload too.
+	reloadNow := func() {
+		reload()
+		reloadOwed = false
+	}
+	buildDone := func() <-chan struct{} {
+		if inflight == nil {
+			return nil
+		}
+		return inflight.done
+	}
+	// cancelBuild stops the in-flight build and waits for its process group
+	// to exit, so nothing writes the binary once it returns. buildOwed stays
+	// set. Called before anything that restarts the server or cycles again.
+	cancelBuild := func() {
+		if inflight == nil {
+			return
+		}
+		inflight.cancel()
+		<-inflight.done
+		inflight = nil
+		fmt.Fprintln(stdout, "gsx dev: build superseded by newer changes")
+	}
+
+	// cycle runs one generate→build→reload pass over the current dirty set,
+	// and over a build still owed by an earlier cycle. force (set by the
+	// panel's "rebuild" command) rebuilds+reloads even when nothing is dirty
+	// on disk. A build is started here and finished by finishBuild when it
+	// exits. Every terminal path threads status/postStatus so the panel
+	// always reflects the outcome of the cycle it triggered.
 	cycle := func(force bool) {
-		if dirty.empty() {
+		if dirty.empty() && !buildOwed {
 			return
 		}
 		cycleStart := time.Now()
-		setPhase("generating")
-		results, goChanged, rerr := dirty.regenerate(sess.regenPending)
-		if rerr != nil {
-			fmt.Fprintf(serverOut, "regen failed: %v\n", rerr)
-			post(buildErrorEvent("regen failed: " + rerr.Error()))
-			overlayUp = true
-			// LastCycle settles before the terminal setPhase("idle") — see
-			// postStatus's declaration: exactly one post per terminal branch.
-			// No Reload here: dirty.regenerate returns a nil results slice on
-			// this path (see watchDirtySet.regenerate's rerr branch), so
-			// firstReload would always be "" — nothing to thread.
-			status.LastCycle = &cycleStat{OK: false, Errors: 1, At: time.Now(), DurationMs: time.Since(cycleStart).Milliseconds()}
-			setPhase("idle")
-			return // retained dirty state is retried on the next relevant event
-		}
-		// Overlay state from this cycle. It replaces a shown .env error too, so
-		// note that first: the browser still has to reload to drop it.
+		// Overlay state from before this cycle. A cycle's event replaces a
+		// shown .env error, so note it first: the browser still has to reload
+		// to drop it.
 		envShown := envOverlay
-		post(aggregateEvent(results, time.Since(cycleStart)))
-		reportHardErrors(gsxOut, results)
-		ok := true
-		wrote := false
-		errs := 0
-		for _, r := range results {
-			ok = ok && r.OK
-			wrote = wrote || len(r.Written) > 0 || len(r.Removed) > 0
-			for _, d := range r.Diags {
-				if d.Severity == diag.Error {
-					errs++
+		var results []cycleResult
+		goChanged, wrote := false, false
+		if !dirty.empty() {
+			setPhase("generating")
+			var rerr error
+			results, goChanged, rerr = dirty.regenerate(sess.regenPending)
+			if rerr != nil {
+				fmt.Fprintf(serverOut, "regen failed: %v\n", rerr)
+				post(buildErrorEvent("regen failed: " + rerr.Error()))
+				overlayUp = true
+				// LastCycle settles before the terminal setPhase("idle") — see
+				// postStatus's declaration: exactly one post per terminal branch.
+				// No Reload here: dirty.regenerate returns a nil results slice on
+				// this path (see watchDirtySet.regenerate's rerr branch), so
+				// firstReload would always be "" — nothing to thread.
+				status.LastCycle = &cycleStat{OK: false, Errors: 1, At: time.Now(), DurationMs: time.Since(cycleStart).Milliseconds()}
+				setPhase("idle")
+				return // retained dirty state is retried on the next relevant event
+			}
+			post(aggregateEvent(results, time.Since(cycleStart)))
+			reportHardErrors(gsxOut, results)
+			ok := true
+			errs := 0
+			for _, r := range results {
+				ok = ok && r.OK
+				wrote = wrote || len(r.Written) > 0 || len(r.Removed) > 0
+				for _, d := range r.Diags {
+					if d.Severity == diag.Error {
+						errs++
+					}
 				}
 			}
-		}
-		if !ok {
-			overlayUp = true
-			// LastCycle settles before the terminal setPhase("idle") — see
-			// postStatus's declaration: exactly one post per terminal branch.
-			// Reload is threaded here too: cycleStat.Reload documents "omitted
-			// when the cycle stayed warm", not "omitted when not OK" — a
-			// failing reload cycle is exactly when "why was this slow/why did
-			// this reload" matters most to a developer watching the panel.
-			status.LastCycle = &cycleStat{OK: false, Errors: errs, At: time.Now(), DurationMs: time.Since(cycleStart).Milliseconds(), Reload: firstReload(results)}
-			setPhase("idle")
-			return // keep last-good server up; overlay shows the error
-		}
-		// Successful cycle. Rebuild when code changed (or the panel forced it);
-		// reload the browser if we rebuilt OR we're recovering from a shown
-		// error overlay — the latter must clear even when nothing was written
-		// (fixed .gsx → identical .x.go).
-		doReload := overlayUp || envShown || force
-		if goChanged || wrote || force {
-			setPhase("building")
-			if out, err := srv.rebuild(ctx); err != nil {
-				post(buildErrorEvent(buildFailureMessage(out, err)))
+			if !ok {
 				overlayUp = true
-				// Healthy and LastCycle both settle BEFORE the terminal
-				// setPhase("idle") — see postStatus's declaration: exactly
-				// one post per terminal branch. results is in scope and
-				// already committed by dirty.regenerate, so its reload note
-				// (if any) still describes why this build was triggered.
-				status.Server.Healthy = false
-				status.LastCycle = &cycleStat{OK: false, Errors: 1, At: time.Now(), DurationMs: time.Since(cycleStart).Milliseconds(), Reload: firstReload(results)}
+				// LastCycle settles before the terminal setPhase("idle") — see
+				// postStatus's declaration: exactly one post per terminal branch.
+				// Reload is threaded here too: cycleStat.Reload documents "omitted
+				// when the cycle stayed warm", not "omitted when not OK" — a
+				// failing reload cycle is exactly when "why was this slow/why did
+				// this reload" matters most to a developer watching the panel.
+				status.LastCycle = &cycleStat{OK: false, Errors: errs, At: time.Now(), DurationMs: time.Since(cycleStart).Milliseconds(), Reload: firstReload(results)}
 				setPhase("idle")
-				return
+				return // keep last-good server up; overlay shows the error
 			}
-			setPhase("starting")
-			if waitHealthy(ctx, healthURL, 10*time.Second) {
-				doReload = true
-				status.Server.Healthy = true
-			} else {
-				status.Server.Healthy = false
-			}
+		}
+		// Successful regeneration. Build when code changed, the panel forced
+		// it, or an earlier build is owed; reload the browser if we rebuilt OR
+		// we're recovering from a shown error overlay — the latter must clear
+		// even when nothing was written (fixed .gsx → identical .x.go).
+		doReload := overlayUp || envShown || force || reloadOwed
+		if goChanged || wrote || force || buildOwed {
+			setPhase("building")
+			buildOwed = true
+			inflight = &cycleBuild{pendingBuild: srv.startBuild(ctx), start: cycleStart, results: results, doReload: doReload}
+			return
 		}
 		if doReload {
-			reload()
+			reloadNow()
 		}
 		overlayUp = false
 		// LastCycle settles before the terminal setPhase("idle") — see
 		// postStatus's declaration: exactly one post per terminal branch.
 		status.LastCycle = &cycleStat{OK: true, Errors: 0, At: time.Now(), DurationMs: time.Since(cycleStart).Milliseconds(), Reload: firstReload(results)}
+		setPhase("idle")
+	}
+
+	// finishBuild finishes the cycle whose build just exited: it reports a
+	// failure, or restarts the server onto the new binary and reloads. A
+	// build that newer changes superseded while it ran (their fire is still
+	// pending) restarts the server but does not reload the browser onto it.
+	finishBuild := func() {
+		b := inflight
+		inflight = nil
+		if ctx.Err() != nil {
+			return // shutting down: a build it cut short is not a build error
+		}
+		fail := func(msg string) {
+			post(buildErrorEvent(msg))
+			overlayUp = true
+			// Healthy and LastCycle both settle BEFORE the terminal
+			// setPhase("idle") — see postStatus's declaration: exactly one
+			// post per terminal branch. b.results is already committed by
+			// dirty.regenerate, so its reload note (if any) still describes
+			// why this build was triggered.
+			status.Server.Healthy = false
+			status.LastCycle = &cycleStat{OK: false, Errors: 1, At: time.Now(), DurationMs: time.Since(b.start).Milliseconds(), Reload: firstReload(b.results)}
+			setPhase("idle")
+		}
+		if b.err != nil {
+			srv.reportBuildFailure(b.out, b.err)
+			fail(buildFailureMessage(b.out, b.err))
+			return
+		}
+		buildOwed = false
+		if err := srv.restartNoBuild(); err != nil {
+			fail(buildFailureMessage("", err))
+			return
+		}
+		doReload := b.doReload
+		setPhase("starting")
+		if waitHealthy(ctx, healthURL, 10*time.Second) {
+			doReload = true
+			status.Server.Healthy = true
+		} else {
+			status.Server.Healthy = false
+		}
+		if firePending {
+			reloadOwed = reloadOwed || doReload
+			doReload = false
+		}
+		if doReload {
+			reloadNow()
+		}
+		overlayUp = false
+		// LastCycle settles before the terminal setPhase("idle") — see
+		// postStatus's declaration: exactly one post per terminal branch.
+		status.LastCycle = &cycleStat{OK: true, Errors: 0, At: time.Now(), DurationMs: time.Since(b.start).Milliseconds(), Reload: firstReload(b.results)}
 		setPhase("idle")
 	}
 
@@ -532,12 +620,81 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 		return true
 	}
 
+	// restartOnEnvChange applies a .env change: it restarts the server with
+	// fresh env (no rebuild) and reloads. A broken edit is reported and
+	// changes nothing; the fire's cycle runs either way, so a build the fire
+	// cancelled is still redone.
+	restartOnEnvChange := func() {
+		newEnv := mergeDotEnv(os.Environ(), loadDotEnv(workDir))
+		resolvedEnv, newViteURL, envWarning, envErr := resolveViteDevEnv(newEnv, dc.host, heldVite)
+		if envErr != nil {
+			// A broken .env edit (e.g. an explicit VITE_PORT that's now
+			// in use) must not crash a running dev loop OR corrupt
+			// env/viteURL: resolveViteDevEnv's failure return is the
+			// zero value for both, and env/viteURL are read by every
+			// later post()/reload()/pollCommands call in this
+			// function — assigning them here would silently and
+			// permanently break every future post (postBest treats an
+			// empty base URL as a same-origin path and no-ops). Keep
+			// both exactly as they were, log + overlay the error
+			// (mirrors the upErr handling just below: both are
+			// resolution failures from the same .env-fire path, and
+			// the browser should learn of either from the overlay,
+			// not just the terminal), and let the developer retry.
+			fmt.Fprintf(stderr, "gsx dev: %v\n", envErr)
+			postEnvError(envErr)
+			return
+		}
+		goEnv, newBind, goErr := resolveGoPort(resolvedEnv, tdUpstream != "", heldGo)
+		if goErr != nil {
+			// Same treatment as envErr/upErr: a broken GO_PORT edit
+			// must not crash the loop or corrupt the last-known-good
+			// env — log, overlay, keep everything as it was.
+			fmt.Fprintf(stderr, "gsx dev: %v\n", goErr)
+			postEnvError(goErr)
+			return
+		}
+		newOrigin, newHealthURL, newPort, upErr := resolveUpstream(tdUpstream, tdHealth, goEnv, newBind)
+		if upErr != nil {
+			// A broken [dev].upstream (e.g. a now-unset ${VAR}, or an
+			// env edit that produces a bare trailing ":") must not crash
+			// a running dev loop or corrupt the last-known-good probe
+			// target: log + overlay it and keep everything (server env,
+			// healthURL, status) exactly as it was — mirrors the
+			// envErr handling just above.
+			fmt.Fprintf(stderr, "gsx dev: %v\n", upErr)
+			postEnvError(upErr)
+			return
+		}
+		env, viteURL = goEnv, newViteURL
+		heldVite = envPort(env, "VITE_PORT", "")
+		heldGo = newBind
+		if envWarning != "" {
+			fmt.Fprintf(stderr, "gsx dev: %s\n", envWarning)
+		}
+		origin, healthURL, goPort = newOrigin, newHealthURL, newPort
+		// Vite reads .env itself (loadEnv + native .env watch), so only the Go server is restarted here.
+		srv.env = env
+		status.Server.Port = goPort
+		status.Server.Upstream = origin
+		srv.healthURL = healthURL
+		if envOverlay {
+			post(lastOverlay)
+		}
+		if err := srv.restartNoBuild(); err == nil && waitHealthy(ctx, healthURL, 10*time.Second) {
+			reloadNow()
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			fmt.Fprintln(stdout, "\ngsx dev: shutting down…")
-			if timer != nil {
-				timer.Stop()
+			debounce.stop()
+			if inflight != nil {
+				// Its context is a child of ctx: the build is already being
+				// killed. Wait so no build outlives gsx dev.
+				<-inflight.done
 			}
 			shutdownProcesses()
 			return 0
@@ -549,6 +706,7 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 				if !warmed() {
 					continue
 				}
+				cancelBuild()
 				dirty.depDirty = true
 				cycle(true)
 			case "restart-server":
@@ -557,17 +715,26 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 				// setPhase("idle") below — see postStatus's declaration:
 				// exactly one post per terminal branch (no LastCycle here,
 				// unlike cycle()'s terminal paths).
+				// The binary is never exec'd while a build may write it: the
+				// build is cancelled, and the cycle that owes it is scheduled.
+				cancelBuild()
 				setPhase("starting")
 				if err := srv.restartNoBuild(); err == nil && waitHealthy(ctx, healthURL, 10*time.Second) {
 					status.Server.Healthy = true
-					reload()
+					reloadNow()
 				} else {
 					status.Server.Healthy = false
 				}
 				setPhase("idle")
+				if buildOwed {
+					schedule()
+				}
 			default:
 				fmt.Fprintf(stderr, "gsx dev: unknown panel command %q\n", c)
 			}
+
+		case <-buildDone():
+			finishBuild()
 
 		case fs := <-fdCh:
 			status.FrontDoor = fs
@@ -613,75 +780,19 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 				schedule()
 			}
 
-		case <-fire:
+		case <-debounce.C():
+			firePending = false
 			// The .env restart and the cycle both wait for the warm-up: the
 			// server must not restart onto a binary the warm-up is outdating.
 			if !warmed() {
 				continue
 			}
-			// .env change → restart server with fresh env (no rebuild) + reload.
+			// Newer changes supersede a running build: stop it before the
+			// .env restart execs the binary and before the cycle builds again.
+			cancelBuild()
 			if envDirty {
 				envDirty = false
-				newEnv := mergeDotEnv(os.Environ(), loadDotEnv(workDir))
-				resolvedEnv, newViteURL, envWarning, envErr := resolveViteDevEnv(newEnv, dc.host, heldVite)
-				if envErr != nil {
-					// A broken .env edit (e.g. an explicit VITE_PORT that's now
-					// in use) must not crash a running dev loop OR corrupt
-					// env/viteURL: resolveViteDevEnv's failure return is the
-					// zero value for both, and env/viteURL are read by every
-					// later post()/reload()/pollCommands call in this
-					// function — assigning them here would silently and
-					// permanently break every future post (postBest treats an
-					// empty base URL as a same-origin path and no-ops). Keep
-					// both exactly as they were, log + overlay the error
-					// (mirrors the upErr handling just below: both are
-					// resolution failures from the same .env-fire path, and
-					// the browser should learn of either from the overlay,
-					// not just the terminal), and let the developer retry.
-					fmt.Fprintf(stderr, "gsx dev: %v\n", envErr)
-					postEnvError(envErr)
-					continue
-				}
-				goEnv, newBind, goErr := resolveGoPort(resolvedEnv, tdUpstream != "", heldGo)
-				if goErr != nil {
-					// Same treatment as envErr/upErr: a broken GO_PORT edit
-					// must not crash the loop or corrupt the last-known-good
-					// env — log, overlay, keep everything as it was.
-					fmt.Fprintf(stderr, "gsx dev: %v\n", goErr)
-					postEnvError(goErr)
-					continue
-				}
-				newOrigin, newHealthURL, newPort, upErr := resolveUpstream(tdUpstream, tdHealth, goEnv, newBind)
-				if upErr != nil {
-					// A broken [dev].upstream (e.g. a now-unset ${VAR}, or an
-					// env edit that produces a bare trailing ":") must not crash
-					// a running dev loop or corrupt the last-known-good probe
-					// target: log + overlay it and keep everything (server env,
-					// healthURL, status) exactly as it was — mirrors the
-					// envErr handling just above.
-					fmt.Fprintf(stderr, "gsx dev: %v\n", upErr)
-					postEnvError(upErr)
-					continue
-				}
-				env, viteURL = goEnv, newViteURL
-				heldVite = envPort(env, "VITE_PORT", "")
-				heldGo = newBind
-				if envWarning != "" {
-					fmt.Fprintf(stderr, "gsx dev: %s\n", envWarning)
-				}
-				origin, healthURL, goPort = newOrigin, newHealthURL, newPort
-				// Vite reads .env itself (loadEnv + native .env watch), so only the Go server is restarted here.
-				srv.env = env
-				status.Server.Port = goPort
-				status.Server.Upstream = origin
-				srv.healthURL = healthURL
-				if envOverlay {
-					post(lastOverlay)
-				}
-				if err := srv.restartNoBuild(); err == nil && waitHealthy(ctx, healthURL, 10*time.Second) {
-					reload()
-				}
-				// fall through: an .env-only fire has no source dirtiness.
+				restartOnEnvChange()
 			}
 			cycle(false)
 
@@ -707,6 +818,10 @@ func runDevContext(ctx context.Context, args []string, stdout, stderr io.Writer,
 		}
 	}
 }
+
+// devDebounce is gsx dev's quiet period before a cycle. A test widens it to
+// hold a cycle's fire pending while a build exits.
+var devDebounce = 120 * time.Millisecond
 
 // devTomlFor re-reads the [dev] table from the discovered gsx.toml. The codegen
 // config path (loadConfig) deliberately ignores [dev]; runDev needs it, so we
