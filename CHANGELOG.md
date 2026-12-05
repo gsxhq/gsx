@@ -4,14 +4,44 @@ Tagged releases of `github.com/gsxhq/gsx`. Before 1.0, a minor bump may change
 syntax or APIs; a patch bump does not. See
 [Releases and versioning](docs/guide/status.md#releases-and-versioning).
 
-## Unreleased
+## v0.5.1 — 2026-12-05
 
+- **The language server answers module-wide queries much faster.** References
+  and rename look only at the declaring package and the packages that import
+  it, analyze those packages in parallel, and keep per-package results so an
+  edit recomputes only what it affects. On a 230-package module, cold
+  references went from 11–13 s to 3–4 s, and warm answers take milliseconds.
+- **The language server loads less.** It reads the module's package graph
+  without type-checking it, type-checks dependencies on demand without their
+  function bodies, and parses a package's Go files only when it is used. An
+  unsaved `.go` edit that keeps the file's package clause and imports is
+  applied in place instead of reloading the module.
+- **The language server stays responsive.** Requests run concurrently and
+  honour `$/cancelRequest`; cancelling a references, rename or symbol search
+  stops its analysis at the next package. The module loads in the background
+  on the first open, and long requests report progress with a percentage.
+  Requests no longer answer empty while an analysis is busy.
+- **`gsx generate` is about twice as fast on a cold run.** Independent
+  packages are generated in parallel, dependencies first: 9.0 s to 4.7 s on a
+  230-package module, with byte-identical output. `gsx dev` and
+  `gsx generate --watch` regenerate the same way.
+- **`gsx dev` no longer reloads onto a stale build.** Saving while the server
+  builds stops that build and starts a new one; Go's build cache keeps what
+  the stopped build finished. The browser reloads once, with your latest
+  save, instead of after a stale build and then again. Both `gsx dev` and
+  `gsx generate --watch` no longer start an extra cycle right after a slow
+  one.
+- **The cache trims itself.** `gsx generate`, `gsx dev` and `gsx lsp` remove
+  cache entries unused for 5 days, at most once a day, when they exit.
+  `gsx clean --cache` still clears it all.
+- **Fixes:** the `go list` graph cache now works when a cgo file is excluded
+  by its build constraint; a Go-only package is type-checked once, into one
+  package identity.
 - **Language-server performance is measurable.** `gsx lsp` answers a hidden
   `gsx/stats` request with its analysis counters, heap, and per-method
   latency histograms, and logs them at shutdown. `make bench-lsp` runs the
   server as a subprocess through cold and warm scenarios on generated modules
   or your own (`MODULE=/path`), with benchstat output.
-
 - **The language server stays light on `.go` files.** Opening a Go file in a
   package with no `.gsx` no longer analyzes anything (it loaded and
   type-checked the whole module). Go-to-definition from a `.go` file checks
