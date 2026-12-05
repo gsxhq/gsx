@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -388,4 +389,30 @@ func TestAnalysisSchedulerCancel(t *testing.T) {
 		t.Errorf("the walk again analyzed %d packages, want the %d it dropped", got, p-k)
 	}
 	reports.check(t, p)
+}
+
+// TestGenerateDirsHardErrorIsEarliestInOrder pins GenerateDirs on the
+// scheduler (parallel analysis step 5): when several dirs fail hard, the error
+// returned is the earliest failing dir's in dependency order — the dir the
+// serial loop stopped at — whatever order the tasks ran in.
+func TestGenerateDirsHardErrorIsEarliestInOrder(t *testing.T) {
+	t.Parallel()
+	tmp := tempModule(t, "gsxharderr")
+	clauses := func(name string) string {
+		dir := makeSubPkg(t, tmp, name, "package "+name+"\n\ncomponent C() {\n\t<p>x</p>\n}\n")
+		if err := os.WriteFile(filepath.Join(dir, "other.gsx"), []byte("package other\n\ncomponent D() {\n\t<p>y</p>\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	ok := makeSubPkg(t, tmp, "ok", "package ok\n\ncomponent C() {\n\t<p>ok</p>\n}\n")
+	a, b := clauses("a"), clauses("b")
+	for _, workers := range []int{1, 4} {
+		for range 3 {
+			_, err := GenerateDirs(tmp, []string{ok, b, a}, Options{ModulePath: "gsxharderr", AnalysisWorkers: workers}, nil)
+			if err == nil || !strings.Contains(err.Error(), "generate "+b+":") {
+				t.Fatalf("workers=%d: err = %v; want b's, the earliest failing dir in order", workers, err)
+			}
+		}
+	}
 }

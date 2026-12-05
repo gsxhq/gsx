@@ -869,8 +869,10 @@ func (s *watchSession) regenDirs(dirs []string) []cycleResult {
 			dirErrMs[dir] = time.Since(dt).Milliseconds()
 		}
 	}
-	// Each module generates its dirs dependencies-first (see
-	// Module.DependencyOrder); results stay in input order.
+	// Each module generates its refreshed dirs on the analysis pool
+	// (Module.GenerateAll), then writes them one at a time dependencies-first
+	// (Module.DependencyOrder); results stay in input order. Every dir's
+	// orphans are swept before any generation, so none reads a stale .x.go.
 	positions := make(map[string][]int, len(dirs))
 	for i, dir := range dirs {
 		if modules[i] != nil {
@@ -878,15 +880,30 @@ func (s *watchSession) regenDirs(dirs []string) []cycleResult {
 		}
 	}
 	for _, m := range batchOrder {
-		charged := false
-		for _, dir := range m.DependencyOrder(batchDirs[m]) {
-			i := positions[dir][0]
-			positions[dir] = positions[dir][1:]
+		var generate []string
+		for _, dir := range batchDirs[m] {
 			if err := dirErr[dir]; err != nil {
+				i := positions[dir][0]
+				positions[dir] = positions[dir][1:]
 				results[i] = cycleResult{Dir: dir, Err: err, DurMs: dirErrMs[dir]}
 				continue
 			}
-			results[i] = s.generateDir(m, dir)
+			generate = append(generate, dir)
+		}
+		swept := make(map[string]orphanSweep, len(generate))
+		for _, dir := range generate {
+			if _, done := swept[dir]; !done {
+				start := time.Now()
+				removed, err := removeOrphanXgo(dir)
+				swept[dir] = orphanSweep{removed: removed, err: err, dur: time.Since(start)}
+			}
+		}
+		order, outcomes := m.GenerateAll(generate)
+		charged := false
+		for _, dir := range order {
+			i := positions[dir][0]
+			positions[dir] = positions[dir][1:]
+			results[i] = s.writeGenerated(dir, swept[dir], outcomes[dir])
 			// Fold this dir's share of refresh time into its result so aggregate
 			// durations (aggregateEvent sums per-dir DurMs) cover the whole
 			// cycle's work: the batch refresh is charged to the module's first
@@ -911,17 +928,26 @@ func (s *watchSession) regenDir(dir string) cycleResult {
 	return s.regenDirs([]string{dir})[0]
 }
 
-// generateDir runs the post-refresh half of one dir's regeneration: orphan
-// sweep, Module.Generate, poison-on-error, and the hash-gated write. Callers
-// must have refreshed and invalidated dir's saved disk facts first (see
-// regenDirs).
-func (s *watchSession) generateDir(m *codegen.Module, dir string) cycleResult {
+// orphanSweep is one dir's orphan sweep before its generation: a .gsx sibling
+// deletion in dir is independent of what this cycle regenerates for the .gsx
+// files still present, so it runs unconditionally (mirrors writeDirOutcome in
+// gen/cache.go).
+type orphanSweep struct {
+	removed []string
+	err     error
+	dur     time.Duration
+}
+
+// writeGenerated runs the post-generation half of one dir's regeneration:
+// poison-on-error and the hash-gated write, reporting the dir's sweep,
+// generation and write. Callers must have refreshed and invalidated dir's
+// saved disk facts and swept its orphans before generating it (see
+// regenDirs). DurMs is the dir's own work: its sweep, its generation task
+// and its write.
+func (s *watchSession) writeGenerated(dir string, sweep orphanSweep, generated codegen.GenerateOutcome) cycleResult {
 	start := time.Now()
-	// Dir-scoped orphan sweep: a .gsx sibling deletion in dir is independent
-	// of what this cycle regenerates for the .gsx files still present, so it
-	// runs unconditionally (mirrors writeDirOutcome in gen/cache.go).
-	removed, remErr := removeOrphanXgo(dir)
-	out, diags, gerr := m.Generate(dir)
+	removed, remErr := sweep.removed, sweep.err
+	out, diags, gerr := generated.Files, generated.Diags, generated.Err
 	gerr = s.annotateModuleError(gerr, dir)
 	files := make(map[string][]byte, len(out))
 	for gsxPath, b := range out {
@@ -961,7 +987,7 @@ func (s *watchSession) generateDir(m *codegen.Module, dir string) cycleResult {
 		Diags:   diags,
 		OK:      gerr == nil && !anyErrorDiag(diags) && werr == nil && remErr == nil,
 		Err:     finalErr,
-		DurMs:   time.Since(start).Milliseconds(),
+		DurMs:   (sweep.dur + generated.Elapsed + time.Since(start)).Milliseconds(),
 	}
 }
 

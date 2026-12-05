@@ -231,7 +231,8 @@ func TestReopenConsumerModulesRegeneratesLinkedConsumer(t *testing.T) {
 	}
 
 	// The reopened module must now observe the removed alias.
-	result := sess.generateDir(sess.modules[gammaRoot], viewsDir)
+	_, generated := sess.modules[gammaRoot].GenerateAll([]string{viewsDir})
+	result := sess.writeGenerated(viewsDir, orphanSweep{}, generated[viewsDir])
 	if result.OK || len(result.Diags) == 0 {
 		t.Fatalf("gamma/views regen against the reopened module should observe the removed alias, got OK=%v diags=%v", result.OK, result.Diags)
 	}

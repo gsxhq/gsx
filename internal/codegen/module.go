@@ -1647,6 +1647,14 @@ func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, err
 		return nil, nil, err
 	}
 	defer exit()
+	w := newWalk()
+	defer w.done()
+	return m.generateOn(dir, w)
+}
+
+// generateOn is Generate's work on walk w, inside the gate: a GenerateAll task
+// runs it on the task's walk.
+func (m *Module) generateOn(dir string, w *walk) (map[string][]byte, []diag.Diagnostic, error) {
 	if err := m.validateConfiguredMergers(); err != nil {
 		return nil, nil, err
 	}
@@ -1654,9 +1662,8 @@ func (m *Module) Generate(dir string) (map[string][]byte, []diag.Diagnostic, err
 	if err != nil {
 		return nil, nil, err
 	}
-	mi := newModuleImporter(m, ext)
-	defer mi.walk.done()
-	a, err := m.analyze(dir, mi, analysisGeneration, m.claimShippingRoot(dir, mi.walk))
+	mi := newModuleImporterOn(m, ext, w)
+	a, err := m.analyze(dir, mi, analysisGeneration, m.claimShippingRoot(dir, w))
 	if err != nil {
 		if diags, ok := diagnosticsFromSourceError(err); ok {
 			return map[string][]byte{}, diags, nil

@@ -191,6 +191,9 @@ type walkWork struct {
 	failed func(dir string, err error)
 	// progress, when not nil, receives the walk's progress.
 	progress Progress
+	// planned, when not nil, receives the roots in the walk's first plan's
+	// order: DependencyOrder's answer, one entry per distinct root.
+	planned func(roots []string)
 }
 
 // runWalk plans dirs and runs the plan. A plan a mutation made stale is
@@ -207,6 +210,7 @@ func (m *Module) runWalk(ctx context.Context, dirs []string, work walkWork) {
 		}
 	}
 	done := 0
+	first := true
 	for len(roots) > 0 {
 		if err := ctx.Err(); err != nil {
 			for _, dir := range roots {
@@ -214,7 +218,18 @@ func (m *Module) runWalk(ctx context.Context, dirs []string, work walkWork) {
 			}
 			return
 		}
-		roots, done = m.runPlan(ctx, m.planWalk(roots), work, done)
+		p := m.planWalk(roots)
+		if first && work.planned != nil {
+			var order []string
+			for _, node := range p.nodes {
+				if node.root {
+					order = append(order, node.dir)
+				}
+			}
+			work.planned(order)
+		}
+		first = false
+		roots, done = m.runPlan(ctx, p, work, done)
 	}
 }
 
